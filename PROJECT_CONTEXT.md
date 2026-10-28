@@ -1,0 +1,732 @@
+# NetDock — 项目需求与技术架构
+
+版本：v0.4（开发环境迁移至自有 VM）  
+状态：Phase 1 实施计划已确认，当前目标为 Task 1（Go 进程骨架与可复现工具链），尚未开始业务编码；开发环境已迁移至自有 VM（见第 17 节）  
+项目类型：自托管代理服务端管理平台
+
+---
+
+## 1. 项目背景
+
+NetDock 是一套基于 Go + React 开发的代理服务端管理平台，目标是替代 3x-ui、3m-ui 等现有 Web 面板，提供更可靠的配置管理、更直观的运行状态、更完善的网络诊断和更灵活的多节点扩展能力。
+
+### 现有工具存在的问题
+
+1. 3x-ui 修改配置后，难以直观确认是否已经真正应用到运行中的代理内核。
+2. 配置保存、内核重启、端口监听和实际协议可用性之间缺乏明确的状态反馈。
+3. 当 VPS 端口无法连接时，现有面板缺少完整的网络诊断流程。
+4. 配置发布失败后，需要可靠的自动回滚机制。
+5. 希望未来通过一个 Web 控制台统一管理多台 VPS。
+
+### 产品定位
+
+NetDock 是管理平台，不是新的代理协议，也不是新的代理内核。
+
+**核心原则：**
+
+- 不重新实现 VLESS、Trojan、WireGuard 等协议。
+- 不 Fork sing-box 或 Xray-core，除非后续存在明确且无法通过扩展解决的需求。
+- NetDock V1 默认使用官方 Xray-core `v26.10.21`。
+- sing-box 保留为未来第二适配器，本阶段不实现 SingBoxAdapter。
+- 自研 Web Console、Go Backend、配置管理、用户管理和运行状态管理。
+- 第一阶段只开发服务端，不涉及 macOS、Windows、Linux、iOS、Android 客户端。
+
+---
+
+## 2. 竞品参考
+
+| 项目 | 内核 | 重点参考 |
+|---|---|---|
+| 3x-ui | Xray-core | 入站、用户、流量配额、订阅管理 |
+| 3m-ui | Mihomo | 配置校验、发布和回滚 |
+| sing-box Dashboard | sing-box | 实时连接、日志、流量和运行状态 |
+| Marzban | Xray-core | 多节点、用户生命周期、API |
+| s-ui | sing-box | sing-box 服务端管理方式 |
+
+参考项目：
+
+- https://github.com/SagerNet/sing-box
+- https://github.com/SagerNet/sing-box-dashboard
+- https://github.com/XTLS/Xray-core
+- https://github.com/MHSanaei/3x-ui
+- https://github.com/kazeyukiro/3m-ui
+- https://github.com/Gozargah/Marzban
+
+正式开发前应核对最新源码、API、版本兼容性和许可证。
+
+---
+
+## 3. 第一阶段开发范围
+
+### 3.1 Web Console
+
+前端技术：React + TypeScript + Vite。
+
+功能包括：
+
+- 管理员登录、退出。
+- Dashboard 首页。
+- Xray-core 运行状态。
+- 入站管理（Inbound）。
+- 用户管理。
+- 配置管理。
+- 配置发布历史。
+- 实时日志。
+- 连接与流量监控。
+- 网络诊断。
+- 系统设置。
+
+界面要求：
+
+- 简洁、现代、响应式。
+- 支持深色和浅色模式。
+- 支持中文，预留英文国际化。
+- 明确区分配置已保存、待发布、发布中、运行成功、发布失败和回滚成功等状态。
+- 不直接依赖任何内核自带 Dashboard 的前端页面。
+
+### 3.2 入站管理
+
+第一阶段优先支持：
+
+- Trojan + TLS
+- VLESS + TLS
+- VLESS + REALITY（完成兼容性验证后实现）
+
+支持操作：
+
+- 新增入站。
+- 编辑入站。
+- 删除入站。
+- 启用和禁用入站。
+- 配置监听 IP、端口、协议参数。
+- 配置 TLS 证书。
+- 查看关联用户。
+- 检查端口监听状态。
+- 查看入站运行状态。
+
+后续扩展：
+
+- Hysteria2
+- TUIC
+- Shadowsocks
+- WireGuard Endpoint
+
+不同协议的用户和认证模型必须分别实现，不能强行使用完全相同的字段结构。
+
+### 3.3 用户管理
+
+功能：
+
+- 创建用户。
+- 编辑用户。
+- 删除用户。
+- 启用和禁用用户。
+- 设置凭证。
+- 设置到期时间。
+- 设置流量配额。
+- 查看用户上下行流量。
+- 重置流量统计。
+- 查看用户关联入站。
+- 生成用户订阅。
+
+注意：
+
+按用户流量统计、动态用户增删和限额执行能力必须先验证内核支持情况。
+
+Xray-core 的内存统计不得直接视为永久账本；必须持久化后才能用于配额。
+
+### 3.4 订阅管理
+
+第一阶段支持：
+
+- 生成用户专属订阅。
+- 生成常见代理分享链接。
+- 订阅令牌生成和轮换。
+- 订阅过期控制。
+- 用户禁用后停止分发有效订阅。
+
+注意：撤销订阅令牌并不等于撤销已经分发的代理凭证。禁用用户时还必须同步撤销内核中的有效凭证。
+
+### 3.5 配置管理
+
+这是 NetDock 的核心功能。
+
+要求：
+
+1. 所有配置先保存为草稿。
+2. 生成完整的 Xray-core 配置文件。
+3. 校验配置格式和语义。
+4. 调用固定版本 Xray 二进制执行 `xray run -test -c <candidate>`。
+5. 生成配置差异。
+6. 备份当前可用版本。
+7. 原子发布新配置。
+8. 完整配置通过 systemd 受控重启；用户增删优先使用已经验证的 HandlerService 动态接口。
+9. 检查进程状态。
+10. 检查端口监听。
+11. 执行协议级健康检查。
+12. 发布失败时自动回滚。
+13. 记录完整操作日志。
+
+需要防止并发发布、配置版本冲突和发布中途进程崩溃。
+
+### 3.6 运行监控
+
+优先复用 Xray-core 官方 HandlerService、StatsService 和系统运行状态接口。
+
+目标功能：
+
+- 内核运行状态。
+- 内核版本。
+- 运行时间。
+- CPU、内存。
+- 实时上下行流量。
+- 当前连接。
+- 实时日志。
+- 入站监听状态。
+
+每项指标必须标明来源。
+
+内核 API 不支持的指标，可以通过 Linux 系统接口补充。
+
+### 3.7 网络诊断
+
+目标是改善 VPS 端口无法访问时的排查体验。
+
+第一阶段：
+
+- TCP 端口监听检查。
+- UDP 监听检查。
+- systemd 状态检查。
+- TLS 证书有效期。
+- TLS 握手检查。
+- DNS 解析。
+- Linux 防火墙规则检查。
+- 本机出站连通性检查。
+- 关联日志展示。
+
+后续：
+
+- 远程探针。
+- 不同运营商连通性测试。
+- 网络延迟和丢包测试。
+- 端口可达性历史记录。
+
+不得仅凭本机端口监听成功就判断公网可访问。
+
+---
+
+## 4. 技术选型
+
+| 组件 | 技术 |
+|---|---|
+| Web 前端 | React + TypeScript + Vite |
+| UI 组件 | Ant Design |
+| 后端 | Go + Gin |
+| 数据库 | SQLite |
+| 数据访问 | database/sql + SQL 查询层 |
+| 代理内核 | Xray-core `v26.10.21`；sing-box 为未来第二适配器 |
+| 运行状态接口 | Xray-core HandlerService、StatsService；Linux/systemd 补充 |
+| 系统服务 | systemd |
+| 配置格式 | JSON |
+| API | REST + OpenAPI |
+| 实时数据 | SSE 或 WebSocket |
+| 日志 | 结构化日志 |
+| 部署环境 | Ubuntu 24.04 LTS |
+
+第一阶段使用单机部署，不引入 Kubernetes、Redis、消息队列或微服务架构。
+
+---
+
+## 5. 系统架构
+
+```text
+                 Browser
+                    |
+                  HTTPS
+                    |
+           NetDock Web Console
+             React + Vite
+                    |
+                 REST API
+                    |
+             NetDock Backend
+                  Go/Gin
+                    |
+       +------------+------------+
+       |            |            |
+    SQLite     Config Manager   Monitoring
+       |            |            |
+       |       Core Adapter      |
+       |            |            |
+       |       +----+----+       |
+       |       |         |       |
+       |    Xray      Future     |
+       |   Adapter    Adapter    |
+       |       |         |       |
+       |  Xray-core  sing-box    |
+       |       |                 |
+       +-------+-----------------+
+```
+
+第一阶段仅实现 XrayAdapter。
+
+SingBoxAdapter 只保留接口扩展边界，本阶段不实现。
+
+---
+
+## 6. 核心适配器设计
+
+不要将 Xray JSON 字段或 protobuf 类型直接散落在业务代码中。
+
+建议定义独立接口：
+
+```go
+type CoreAdapter interface {
+    Name() string
+    Version(ctx context.Context) (string, error)
+
+    ValidateConfig(
+        ctx context.Context,
+        config []byte,
+    ) error
+
+    RenderConfig(
+        ctx context.Context,
+        desired DesiredConfig,
+    ) ([]byte, error)
+
+    ApplyConfig(
+        ctx context.Context,
+        config []byte,
+    ) error
+
+    Status(ctx context.Context) (CoreStatus, error)
+}
+```
+
+说明：
+
+- `DesiredConfig` 是 NetDock 内部配置模型。
+- `CoreStatus` 是统一运行状态模型。
+- 运行时连接、日志和统计能力可以通过独立的可选接口扩展。
+- 不能假设不同内核具有相同的动态管理能力。
+- 适配器需要声明其支持的功能和版本范围。
+- `ApplyConfig` 的实现必须满足发布事务与回滚设计，不应只是简单重启命令。
+
+---
+
+## 7. 配置发布状态机
+
+```text
+DRAFT
+  |
+  v
+VALIDATING
+  |
+  +---- validation failed ---> REJECTED
+  |
+  v
+READY
+  |
+  v
+APPLYING
+  |
+  v
+VERIFYING
+  |
+  +---- success -------------> ACTIVE
+  |
+  +---- failure -------------> ROLLING_BACK
+                                  |
+                                  v
+                              ROLLED_BACK
+                                  |
+                                  +-- recovery failed
+                                         |
+                                         v
+                                    DEGRADED
+```
+
+关键要求：
+
+- 同一节点同时只能执行一个发布任务。
+- 配置版本具有唯一编号和内容哈希。
+- 发布操作必须具备幂等性或可恢复机制。
+- 回滚失败必须明确告警。
+- 数据库中的期望配置与内核实际运行配置必须分别记录。
+- 服务异常重启后能够恢复或核对发布状态。
+- 禁止通过 Web 请求直接拼接 shell 命令。
+
+---
+
+## 8. 数据模型
+
+建议第一阶段包含：
+
+```text
+admins
+nodes
+inbounds
+users
+user_credentials
+subscriptions
+config_revisions
+deployments
+usage_records
+audit_logs
+system_settings
+```
+
+重要关系：
+
+```text
+Node
+  ├── Inbound
+  │     └── UserCredential
+  │             └── User
+  ├── ConfigRevision
+  └── Deployment
+
+User
+  ├── UserCredential
+  ├── Subscription
+  └── UsageRecord
+```
+
+敏感凭证不得明文记录到普通日志中。
+
+数据库设计必须考虑：
+
+- 唯一性约束。
+- 外键。
+- 数据库迁移。
+- 凭证加密与密钥管理。
+- 配置版本与发布版本关联。
+- 删除用户后的凭证撤销。
+- 配额和统计数据一致性。
+
+---
+
+## 9. 初始 API 设计
+
+```text
+/api/v1/auth/login
+/api/v1/auth/logout
+/api/v1/auth/me
+
+/api/v1/system/status
+/api/v1/system/version
+
+/api/v1/nodes
+/api/v1/nodes/:id
+
+/api/v1/inbounds
+/api/v1/inbounds/:id
+
+/api/v1/users
+/api/v1/users/:id
+
+/api/v1/subscriptions
+/api/v1/subscriptions/:id
+
+/api/v1/config/draft
+/api/v1/config/validate
+/api/v1/config/diff
+/api/v1/config/deploy
+/api/v1/config/revisions
+/api/v1/config/rollback
+
+/api/v1/runtime/status
+/api/v1/runtime/connections
+/api/v1/runtime/traffic
+/api/v1/runtime/logs
+
+/api/v1/diagnostics
+/api/v1/diagnostics/:id
+
+/api/v1/audit-logs
+```
+
+以上为拟定 API，不代表已经实现。
+
+所有修改操作必须鉴权，并记录审计日志。
+
+---
+
+## 10. 安全要求
+
+必须满足：
+
+- 管理端默认只监听本地或受控管理网络。
+- 通过 HTTPS 访问 Web 管理界面。
+- 密码使用 Argon2id 等适当的密码哈希算法。
+- 使用安全 Session Cookie。
+- 防止 CSRF、XSS 和暴力登录。
+- Xray gRPC 管理 API 只绑定本机受控地址，不直接暴露公网。
+- 后端以非 root 用户运行。
+- 需要系统权限的操作通过最小权限的受控接口执行。
+- 不允许任意命令执行。
+- 配置文件权限最小化。
+- 证书私钥和用户凭证安全存储。
+- 配置差异和审计日志中隐藏敏感字段。
+- 所有依赖和内核版本锁定并进行安全更新。
+- 审查 Xray-core、sing-box 及相关依赖的许可证义务。
+
+---
+
+## 11. 第一阶段代码结构
+
+```text
+netdock/
+├── cmd/
+│   └── netdock/
+│       └── main.go
+│
+├── internal/
+│   ├── api/
+│   ├── auth/
+│   ├── database/
+│   ├── models/
+│   ├── inbound/
+│   ├── user/
+│   ├── subscription/
+│   ├── config/
+│   ├── deployment/
+│   ├── runtime/
+│   ├── monitoring/
+│   ├── diagnostics/
+│   └── core/
+│       ├── adapter.go
+│       └── xray/
+│
+├── web/
+│   ├── src/
+│   ├── package.json
+│   └── vite.config.ts
+│
+├── migrations/
+├── deploy/
+│   └── systemd/
+│
+├── tests/
+│   ├── integration/
+│   └── e2e/
+│
+├── docs/
+├── go.mod
+└── README.md
+```
+
+---
+
+## 12. 必须先完成的技术验证
+
+正式实现完整业务功能前，先做以下 PoC。
+
+### PoC 1：sing-box 基础服务端
+
+- 安装官方稳定版 sing-box。
+- 创建 Trojan + TLS 入站。
+- 验证客户端可以连接。
+- 验证服务正常监听。
+- 验证配置校验命令。
+
+### PoC 2：动态用户管理
+
+测试：
+
+- 新增用户。
+- 删除用户。
+- 修改密码。
+- 禁用用户。
+- 修改入站端口。
+
+记录：
+
+- 是否支持动态操作。
+- 是否需要重启内核。
+- 现有连接是否中断。
+- 新配置生效延迟。
+- 失败后的恢复行为。
+
+### PoC 3：流量统计
+
+测试：
+
+- 总上下行流量。
+- 按入站统计。
+- 按用户统计。
+- 连接关闭后的统计一致性。
+- 重启后的统计行为。
+
+必须验证数据来源和统计精度。
+
+### PoC 4：官方管理 API
+
+研究 sing-box Dashboard 和 API 源码。
+
+输出：
+
+- API 方法清单。
+- Protobuf 服务定义。
+- 认证方式。
+- 实时连接接口。
+- 日志接口。
+- 流量接口。
+- 可用的运行时操作。
+- 不支持的功能。
+- 对应的最低内核版本。
+
+### PoC 5：Xray-core 对照测试
+
+仅验证关键能力：
+
+- 动态新增、删除用户。
+- gRPC HandlerService。
+- 按用户流量统计。
+- 配置应用影响。
+- 现有连接中断情况。
+
+最终根据测试结果决定 NetDock V1 使用的默认内核。
+
+---
+
+## 13. 开发阶段
+
+### Phase 0：技术验证
+
+交付物：
+
+- sing-box API 能力清单。
+- sing-box 与 Xray-core 对照测试。
+- 内核选择结论。
+- 已验证的配置生成与发布原型。
+
+### Phase 1：后端 MVP
+
+实现：
+
+- Go HTTP 服务。
+- SQLite。
+- 管理员认证。
+- CoreAdapter 与 XrayAdapter。
+- 通过官方 HandlerService / StatsService 管理 Xray 运行态。
+- Trojan / VLESS 入站基础管理。
+- 数据库期望状态与 Xray 运行状态对账。
+- 动态用户重启恢复配置。
+- 独立的用户流量持久化账本与计数器恢复。
+- 配置校验、健康检查、发布与自动回滚。
+- Xray 进程与运行状态管理。
+
+### Phase 2：Web Console
+
+实现：
+
+- 登录页面。
+- Dashboard。
+- 入站列表。
+- 用户列表。
+- 配置编辑与发布。
+- 日志和状态查看。
+
+### Phase 3：订阅与监控
+
+实现：
+
+- 用户订阅。
+- 流量可视化、聚合报表与导出。
+- 到期和配额策略自动化。
+- 运行监控。
+- 网络诊断。
+
+### Phase 4：多节点
+
+未来再拆分：
+
+```text
+NetDock Control Server
+          |
+     HTTPS / mTLS
+          |
+     NetDock Agent
+          |
+      Xray-core
+```
+
+不在第一阶段实现。
+
+---
+
+## 14. MVP 验收标准
+
+完成第一版时，必须能够：
+
+1. 在 Ubuntu 24.04 上安装 NetDock。
+2. 通过浏览器登录管理后台。
+3. 查看 Xray-core 内核版本与运行状态。
+4. 创建一个 Trojan 入站。
+5. 创建至少两个用户。
+6. 生成正确的 Xray-core JSON。
+7. 配置校验通过后发布。
+8. 通过真实协议连接验证服务可用。
+9. 修改一个用户凭证并确认生效。
+10. 人为提交错误配置时拒绝发布。
+11. 模拟发布失败时恢复上一版本。
+12. 查看发布记录与审计日志。
+13. 确保管理 API 不直接暴露公网。
+14. 确保 Web 服务异常不会导致现有代理连接停止。
+
+---
+
+## 15. Codex 开发要求
+
+Codex 必须遵守：
+
+1. 首先阅读本文件。
+2. 不要立即生成整个项目的全部业务代码。
+3. Phase 0/0.5 的 sing-box 与 Xray-core 官方源码调研及运行 PoC 是后续设计依据。
+4. XrayAdapter 只调用固定版本官方 protobuf HandlerService 和 StatsService，不凭猜测编写 API。
+5. 用户动态操作必须维护数据库期望状态、运行状态和 recovery config 三方一致性。
+6. 用户流量使用独立持久化账本，不能把内核内存 counter 当作永久账本。
+7. 不修改 Xray-core 或 sing-box 官方源码。
+8. 不要引入不必要的微服务或基础设施。
+9. 优先使用 Go 标准库和成熟依赖。
+10. 每个模块都需要可测试的接口。
+11. 配置发布和回滚属于高优先级功能。
+12. 不允许通过简单字符串替换修改 JSON 配置。
+13. 所有影响网络连接的操作必须具备恢复策略。
+14. 当前只开发服务端，不讨论客户端实现。
+15. 未验证的技术能力必须明确标记为待验证。
+
+---
+
+## 16. Phase 0/0.5 结论与 Phase 1 边界
+
+Phase 0 与 Phase 0.5 已完成，证据见：
+
+- `docs/phase0/TECHNICAL_RESEARCH.md`
+- `docs/phase0.5/RUNTIME_POC_REPORT.md`
+- `docs/phase0.5/MEASUREMENTS.json`
+
+正式结论：
+
+1. NetDock V1 默认内核为 Xray-core `v26.10.21`。
+2. Xray HandlerService 动态新增/删除 Trojan、VLESS 用户不会中断已认证连接。
+3. 删除用户只拒绝新连接；不会自动终止该用户已经建立的连接。
+4. StatsService 用户 counter 在单个内核生命周期内准确，但进程重启后清零，必须由 NetDock 持久化。
+5. HandlerService 动态用户不会写回配置，NetDock 必须维护 recovery config 并在重启后对账。
+6. 完整配置发布仍需校验、受控重启、健康检查和自动回滚。
+7. Xray gRPC 管理入口只允许本机受控访问，不得暴露公网。
+
+Phase 1 只开发 Go/Gin/SQLite 单机后端、CoreAdapter、XrayAdapter、用户对账、流量账本和配置发布/回滚。暂不开发 Web UI、客户端、多节点 Agent 或 SingBoxAdapter。修订架构见 `docs/phase1/ARCHITECTURE_DESIGN.md`，实施计划见 `docs/superpowers/plans/2026-10-27-phase1-backend.md`；按实施计划逐任务执行，每个任务完成后需单独确认。开发环境决策见第 17 节。
+
+---
+
+## 17. 开发环境决策（2026-10-28）
+
+1. NetDock 开发工作整体从原 VPS 迁移到用户自有 VM；VM 是唯一的主要开发环境。
+2. 原 VPS 保留为后期部署、集成测试和最终验收环境；未获单独授权不得连接或修改。
+3. 开发阶段在 VM 上使用本地 SQLite 和 mock/fake gRPC server 进行单元测试；需要时使用隔离端口和临时配置的独立 Xray 测试实例做集成测试。
+4. 代码与配置不得依赖任何特定 VPS 的固定 IP、目录或证书；环境差异通过配置文件或环境变量管理，构建必须可在 Ubuntu 24.04 上复现。
+5. 本决策不改变技术选型、Phase 0/0.5 实测结论与 Phase 1 架构方案，也不修改历史实测报告。
+6. 原 VPS 上遗留的 `/root/netdock` 目录不再是项目事实来源；以当前 VM 上的项目目录为准。

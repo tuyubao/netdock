@@ -1,0 +1,44 @@
+{
+  "environment": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "6.8.0-146-generic",
+    "architecture": "x86_64",
+    "docker": "29.9.2"
+  },
+  "images": {
+    "sing_box": "ghcr.io/sagernet/sing-box@sha256:0788ffbddab2c68a99a2dd4780bbc50902f159af6f589df3ee74a8389d278279",
+    "xray_core": "ghcr.io/xtls/xray-core@sha256:d5c3729dfeed7c412af17a63b941c48c76ba68afee5b6184fe4078f8fa8bedcc"
+  },
+  "sing_box": {
+    "sighup_runs": 10,
+    "existing_connection_eof_ms": {
+      "min": 56.212504,
+      "median": 60.806311,
+      "max": 69.325046
+    },
+    "new_protocol_connection_ready_ms": {
+      "min": 176.928663,
+      "median": 187.246349,
+      "max": 199.920821
+    },
+    "traffic_payload_bytes_each_direction": 67108864,
+    "api_bytes_each_direction": 67108864,
+    "traffic_error_bytes": 0,
+    "activation_failure_process_exit_ms": 284.009588,
+    "rollback_protocol_ready_ms": 539.363994
+  },
+  "xray_core": {
+    "add_trojan_cli_roundtrip_ms": 207.277306,
+    "add_vless_second_cli_cumulative_ms": 379.063658,
+    "remove_trojan_cli_roundtrip_ms": 218.473062,
+    "remove_vless_second_cli_cumulative_ms": 396.447537,
+    "existing_connections_survived_add": true,
+    "existing_connections_survived_remove": true,
+    "traffic_payload_bytes_each_direction": 67108864,
+    "api_bytes_each_direction": 67108864,
+    "traffic_error_bytes": 0,
+    "restart_ready_ms": 667.627349,
+    "activation_failure_ms": 521.387571,
+    "rollback_protocol_ready_ms": 517.929597
+  }
+}

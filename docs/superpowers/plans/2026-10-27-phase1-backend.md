@@ -1,0 +1,690 @@
+# NetDock Phase 1 Backend Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build the reviewed NetDock V1 single-host backend that manages Xray-core 26.10.21 users, persistent traffic accounting, and recoverable configuration deployment without a Web UI.
+
+**Architecture:** A Go/Gin monolith stores desired state in SQLite, serializes all node mutations with a fenced lease, checkpoints deterministic Xray recovery configuration before HandlerService mutations, and proves observed state before reporting `IN_SYNC`. StatsService counters are accumulated into an epoch-aware append-only ledger; full configuration releases use atomic files, controlled systemd restart, health checks, and rollback.
+
+**Tech Stack:** Go, Gin, SQLite (WAL/FULL), official `github.com/xtls/xray-core` v26.10.21 protobuf packages, gRPC-Go, systemd 255, nftables 1.0.9, Ubuntu 24.04.
+
+**Spec:** `docs/phase1/ARCHITECTURE_DESIGN.md`
+
+**Execution prerequisite:** `/root/netdock` is not currently a Git repository. Before Task 1, the user must identify the intended repository/worktree or explicitly authorize repository initialization. All commit steps below remain mandatory once that prerequisite is resolved; do not initialize Git as part of plan generation.
+
+**Development environment:** All Phase 1 tasks execute on the user's development VM (Ubuntu 24.04, x86_64; verified 2026-10-28: Go 1.22.10 with `GOTOOLCHAIN=auto`, git 2.43.0, gcc, systemd 255, module proxy reachable). Integration and e2e tests must use isolated processes, loopback/ephemeral ports, and temporary directories on the VM. The deployment VPS is out of scope until Phase 1 core work passes local tests and a separate deployment plan with its own checklist is approved; do not connect to it.
+
+## Global Constraints
+
+- Xray-core is strictly pinned to `v26.10.21`; changing it requires compatibility and Phase 0.5 regression tests.
+- Use only official HandlerService and StatsService protobuf APIs; do not modify Xray-core source.
+- SQLite is the desired-state source of truth; gRPC state and recovery config are observed/derived state.
+- No credential may become `IN_SYNC` unless desired generation, recovery revision, and a fresh successful Xray observation agree.
+- All node mutations use one persisted lease and monotonic fencing token; traffic reads may run concurrently.
+- Recovery checkpoint precedes HandlerService ADD, REMOVE, and REPLACE operations.
+- Routine traffic collection never resets Xray counters.
+- Xray gRPC listens only on fixed loopback `127.0.0.1:10085` and is protected by the reviewed nftables service-UID allow-list.
+- The NetDock unit registers `NFTSet=user:inet:netdock_acl:api_clients`; installation fails closed if that table/set/rule is absent.
+- NetDock and Xray run as separate non-root users; NetDock may restart only `xray.service`.
+- No Web UI, client, multi-node Agent, SingBoxAdapter, subscription service, or Xray fork in Phase 1.
+- Every external call has a context deadline, normalized error class, secret redaction, and an auditable result.
+
+## Review Focus
+
+- A stale worker resumes after lease takeover: its file rename, runtime mutation finalization, and status CAS must all fail on the old fencing token (Task 5).
+- Xray API returns an error or incomplete user list: reconciliation must not compute destructive differences or report `IN_SYNC` (Task 7).
+- A newly added user transfers data before the first periodic poll: the known-zero cursor must account for the whole first counter (Task 8).
+- Collector is paused and Xray crashes: the gap begins at persisted `last_sampled_at_ms`, and the epoch must be incomplete without a fabricated five-second bound (Task 8).
+- Dynamic AddUser races a full release: the single lease gives a deterministic order and final DB/recovery/runtime generations agree (Task 12).
+
+---
+
+## File Map
+
+| Path | Responsibility |
+|---|---|
+| `cmd/netdock/main.go` | Process composition and lifecycle only |
+| `internal/bootstrap/` | Immutable settings, dependency wiring, startup/readiness |
+| `internal/database/` and `migrations/` | SQLite connection, transactions, schema migrations |
+| `internal/core/` | Kernel-neutral types and interfaces |
+| `internal/core/xray/` | Xray gRPC translation, deterministic renderer, version gate |
+| `internal/coordination/` | Node mutation lease and fencing |
+| `internal/user/` | Desired users, operations, state machine, reconciliation |
+| `internal/config/` | Revisions, recovery checkpoint, atomic file store |
+| `internal/traffic/` | Epoch detection, cursor, gaps, immutable ledger |
+| `internal/deployment/` | Full release state machine, health verification, rollback |
+| `internal/process/` | Fixed systemd operations and process identity |
+| `internal/api/` and `internal/auth/` | Gin REST boundary and administrator sessions |
+| `internal/audit/` and `internal/secret/` | Audit persistence, redaction, credential encryption |
+| `deploy/` | systemd, polkit, nftables, installation checks |
+| `tests/integration/` | Real SQLite/fake gRPC fault and concurrency tests |
+| `tests/e2e/` | Isolated real-Xray acceptance tests |
+
+### Task 1: Go Process Skeleton and Reproducible Toolchain
+
+**Files:**
+- Create: `go.mod`, `go.sum`, `cmd/netdock/main.go`
+- Create: `internal/bootstrap/config.go`, `internal/bootstrap/app.go`, `internal/bootstrap/lifecycle.go`
+- Create: `internal/bootstrap/config_test.go`, `internal/bootstrap/lifecycle_test.go`
+- Create: `Makefile`, `.golangci.yml`
+
+**Interfaces:**
+- Produces: `bootstrap.LoadConfig() (Config, error)`, `bootstrap.NewApp(Config) (*App, error)`, `(*App).Run(context.Context) error`.
+- Consumes: no project interfaces.
+
+- [ ] **Step 1: Write failing configuration and shutdown tests**
+
+Cover missing secrets, non-loopback gRPC endpoint rejection, immutable `127.0.0.1:10085`, explicit data paths, and SIGTERM cancellation without invoking Xray.
+
+- [ ] **Step 2: Run the focused tests and verify failure**
+
+Run: `go test ./internal/bootstrap -run 'TestLoadConfig|TestLifecycle' -count=1`
+
+Expected: FAIL because the package and functions do not exist.
+
+- [ ] **Step 3: Create the minimal module and process composition**
+
+Pin Gin, gRPC-Go, SQLite driver, password hashing, UUID/ULID, and Xray-core v26.10.21 in `go.mod`; keep `main.go` free of business rules.
+
+- [ ] **Step 4: Run formatting, unit tests, vet, and dependency verification**
+
+Run: `gofmt -w cmd internal && go test ./internal/bootstrap -count=1 && go vet ./... && go mod verify`
+
+Expected: all commands exit 0.
+
+- [ ] **Step 5: Commit**
+
+Run: `git add go.mod go.sum Makefile .golangci.yml cmd internal/bootstrap && git commit -m "chore: bootstrap netdock backend"`
+
+### Task 2: SQLite Migrations and Transaction Boundary
+
+**Files:**
+- Create: `migrations/0001_phase1.sql`
+- Create: `internal/database/open.go`, `internal/database/migrate.go`, `internal/database/tx.go`
+- Create: `internal/database/migrate_test.go`, `internal/database/pragma_test.go`
+
+**Interfaces:**
+- Produces: `database.Open(Config) (*sql.DB, error)`, `database.Migrate(context.Context, *sql.DB) error`, `database.WithImmediateTx(context.Context, *sql.DB, func(*sql.Tx) error) error`.
+- Consumes: `bootstrap.Config` from Task 1.
+
+- [ ] **Step 1: Write failing schema and PRAGMA tests**
+
+Assert all 18 reviewed tables exist, every CHECK/foreign key is enforced, migration replay is safe, a newer unknown schema version refuses startup, and WAL/foreign_keys/FULL/busy_timeout are effective on each configured connection.
+
+- [ ] **Step 2: Verify tests fail**
+
+Run: `go test ./internal/database -count=1`
+
+Expected: FAIL with missing migration/open functions.
+
+- [ ] **Step 3: Implement the reviewed logical DDL as migration 0001**
+
+Copy the schema from the spec, including `node_mutation_leases`, epoch integrity fields, cursor baseline kind, `traffic_gaps`, partial deployment index, and immutable ledger constraints.
+
+- [ ] **Step 4: Implement connection and transaction helpers**
+
+Do not hold a SQL transaction across gRPC, filesystem validation, systemd, or health-check calls.
+
+- [ ] **Step 5: Run database tests and the full package suite**
+
+Run: `go test ./internal/database -count=1 && go test ./... -count=1`
+
+Expected: PASS.
+
+- [ ] **Step 6: Commit**
+
+Run: `git add migrations internal/database && git commit -m "feat: add phase1 sqlite schema"`
+
+### Task 3: Secrets, Redaction, and Audit Foundation
+
+**Files:**
+- Create: `internal/secret/cipher.go`, `internal/secret/redactor.go`
+- Create: `internal/secret/cipher_test.go`, `internal/secret/redactor_test.go`
+- Create: `internal/audit/model.go`, `internal/audit/repository.go`, `internal/audit/repository_test.go`
+
+**Interfaces:**
+- Produces: `secret.Cipher.Seal/Open`, `secret.Redactor.Redact(any)`, `audit.Repository.Append(context.Context, Event) error`.
+- Consumes: database transaction helpers from Task 2.
+
+- [ ] **Step 1: Write failing round-trip, key-version, and nested-redaction tests**
+
+Test password, Trojan secret, VLESS UUID, protobuf-like maps, JSON arrays, error strings, and audit details; plaintext must never remain in serialized output.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `go test ./internal/secret ./internal/audit -count=1`
+
+Expected: FAIL because implementations are absent.
+
+- [ ] **Step 3: Implement AEAD envelope and structured redaction**
+
+Load the master key only from a permission-checked file/systemd credential; store nonce and key version separately as defined by schema.
+
+- [ ] **Step 4: Implement append-only audit repository and tests**
+
+Reject update/delete operations at the repository boundary and redact before persistence.
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `go test ./internal/secret ./internal/audit -count=1`
+
+Expected: PASS.
+
+Run: `git add internal/secret internal/audit && git commit -m "feat: add secret and audit foundations"`
+
+### Task 4: Core Contracts and Xray gRPC Adapter
+
+**Files:**
+- Create: `internal/core/adapter.go`, `internal/core/types.go`, `internal/core/errors.go`
+- Create: `internal/core/xray/client.go`, `internal/core/xray/users.go`, `internal/core/xray/stats.go`, `internal/core/xray/version.go`
+- Create: `internal/core/xray/client_test.go`, `internal/core/xray/users_test.go`, `internal/core/xray/stats_test.go`
+- Create: `internal/core/xray/testserver_test.go`
+
+**Interfaces:**
+- Produces: the reviewed `CoreAdapter`, `RuntimeUserManager`, `TrafficCounterReader`, `ConfigActivator`, and `ProcessController` interfaces; `xray.New(Config) (*Adapter, error)`.
+- Consumes: official Xray-core v26.10.21 protobuf types only inside `internal/core/xray`.
+
+- [ ] **Step 1: Write compile-time contract and fake-gRPC failure tests**
+
+Cover list/add/remove users, counter name parsing, deadline, Unavailable, InvalidArgument, partial QueryStats results, non-loopback address, and version mismatch.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `go test ./internal/core/... -count=1`
+
+Expected: FAIL with missing contracts/adapter.
+
+- [ ] **Step 3: Implement domain types and normalized error classes**
+
+No application package may import Xray protobuf packages; use explicit converters at the adapter boundary.
+
+- [ ] **Step 4: Implement fixed-endpoint HandlerService and StatsService clients**
+
+Use connection reuse and per-call deadlines. `ListRuntimeUsers` must return an explicit completeness flag or error; incomplete results are never treated as an empty authoritative set.
+
+- [ ] **Step 5: Verify adapter tests and dependency boundary**
+
+Run: `go test ./internal/core/... -count=1 && ! rg 'xtls/xray-core' internal --glob '*.go' --glob '!core/xray/**'`
+
+Expected: tests pass and the search command exits 0.
+
+- [ ] **Step 6: Commit**
+
+Run: `git add internal/core && git commit -m "feat: add xray core adapter"`
+
+### Task 5: Persisted Node Mutation Lease and Fencing
+
+**Files:**
+- Create: `internal/coordination/lease.go`, `internal/coordination/repository.go`
+- Create: `internal/coordination/lease_test.go`, `tests/integration/lease_test.go`
+
+**Interfaces:**
+- Produces: `Coordinator.Acquire(ctx, nodeID, ownerKind, ownerID, ttl) (Lease, error)`, `Lease.Renew`, `Lease.Release`, `Lease.AssertCurrent(tx, generation) error`.
+- Consumes: Task 2 transaction helpers.
+
+- [ ] **Step 1: Write failing acquisition, expiry, takeover, and stale-token tests**
+
+Two contenders must never hold the same node lease. Takeover increments `fencing_token`; every old-token CAS fails even if the original goroutine resumes.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `go test ./internal/coordination ./tests/integration -run Lease -count=1`
+
+Expected: FAIL with missing coordinator.
+
+- [ ] **Step 3: Implement SQLite lease acquisition with monotonic fencing**
+
+Keep the row after release so the token never resets. Use database time consistently and bounded renewal.
+
+- [ ] **Step 4: Add side-effect gate tests**
+
+Assert stale tokens cannot authorize revision activation, operation completion, or deployment completion through the shared `AssertCurrent` contract.
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `go test ./internal/coordination ./tests/integration -run Lease -count=1`
+
+Expected: PASS under `-race` as well.
+
+Run: `go test -race ./internal/coordination ./tests/integration -run Lease -count=1`
+
+Run: `git add internal/coordination tests/integration/lease_test.go && git commit -m "feat: serialize node mutations with fencing"`
+
+### Task 6: Deterministic Xray Renderer and Recovery Revision Store
+
+**Files:**
+- Create: `internal/core/xray/render.go`, `internal/core/xray/render_test.go`
+- Create: `internal/config/model.go`, `internal/config/store.go`, `internal/config/checkpoint.go`
+- Create: `internal/config/store_test.go`, `internal/config/checkpoint_test.go`
+- Create: `internal/core/xray/testdata/*.golden.json`
+
+**Interfaces:**
+- Produces: `Renderer.Render(DesiredConfig) (RenderedConfig, error)`, `RevisionStore.Prepare/Activate/Inspect`, `Checkpointer.Checkpoint(ctx, Lease, DesiredSnapshot) (Revision, error)`.
+- Consumes: core types from Task 4 and fencing from Task 5.
+
+- [ ] **Step 1: Write failing deterministic-render and semantic-validation tests**
+
+Cover Trojan/VLESS TLS, two inbounds, disabled users, stable ordering, special characters, duplicate runtime keys/tags/ports, fixed API listener, required stats/policy, and redacted diffs.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `go test ./internal/core/xray ./internal/config -run 'Render|Checkpoint|Revision' -count=1`
+
+Expected: FAIL.
+
+- [ ] **Step 3: Implement typed JSON rendering and fixed argv validation**
+
+Invoke `xray run -test -c <candidate>` without a shell. Record binary identity and validation output after redaction.
+
+- [ ] **Step 4: Implement mode-preserving atomic file activation**
+
+Write temp file, chmod 0600, fsync file, assert fencing/generation, rename, fsync directory, and persist content hash plus generation manifest.
+
+- [ ] **Step 5: Add crash-boundary recovery tests**
+
+Cover temp write, post-fsync, post-rename/pre-DB-commit, stale generation, and unknown active hash. A valid file hash+manifest may be adopted; an unknown hash enters a conflict/degraded result.
+
+- [ ] **Step 6: Verify real Xray config validation and commit**
+
+Run: `go test ./internal/core/xray ./internal/config -count=1`
+
+Expected: PASS; integration-tagged golden files also pass `xray run -test` when the pinned binary is present.
+
+Run: `git add internal/core/xray internal/config && git commit -m "feat: render and checkpoint xray recovery config"`
+
+### Task 7: Desired Users, Runtime Operations, and Reconciliation
+
+**Files:**
+- Create: `internal/user/model.go`, `internal/user/repository.go`, `internal/user/service.go`
+- Create: `internal/user/operation.go`, `internal/user/reconciler.go`, `internal/user/recovery.go`
+- Create: `internal/user/service_test.go`, `internal/user/reconciler_test.go`
+- Create: `tests/integration/user_recovery_test.go`
+
+**Interfaces:**
+- Produces: `Service.Create/Suspend/Resume/Revoke/Rotate`, `OperationWorker.RunOnce`, `Reconciler.ReconcileNode`.
+- Consumes: Task 4 RuntimeUserManager, Task 5 Coordinator, Task 6 Checkpointer, Task 3 audit/cipher.
+
+- [ ] **Step 1: Write failing desired-state and idempotency tests**
+
+Assert desired commit increments generation exactly once, duplicate idempotency keys return the original operation, runtime keys are never reused, and protobuf credentials never reach repository types.
+
+- [ ] **Step 2: Write failing checkpoint-before-runtime state-machine tests**
+
+For ADD, REMOVE, and REPLACE assert the call order: acquire lease → snapshot generation → checkpoint → HandlerService mutation → fresh observation → fenced terminal CAS.
+
+- [ ] **Step 3: Verify failure**
+
+Run: `go test ./internal/user ./tests/integration -run 'User|Operation|Reconcile' -count=1`
+
+Expected: FAIL.
+
+- [ ] **Step 4: Implement repositories and state transitions**
+
+Implement `PENDING`, `CHECKPOINTING`, `APPLYING_RUNTIME`, `VERIFYING`, `IN_SYNC`, `DRIFTED`, and `ERROR`; business user status remains separate.
+
+- [ ] **Step 5: Implement idempotent HandlerService operations and observed verification**
+
+`already exists`/`not found` requires a fresh authoritative read. API timeout, Unavailable, or incomplete list leaves the operation retryable/DRIFTED and can never write `IN_SYNC`.
+
+- [ ] **Step 6: Add fault-matrix recovery tests**
+
+Inject crashes after desired commit, checkpoint rename, checkpoint DB commit, gRPC success, and observation. Include checkpoint failure followed by Xray restart; after retry, desired, recovery generation, and observed users must converge.
+
+- [ ] **Step 7: Add unmanaged-user safety tests**
+
+Non-`nd:` users produce drift warnings only. Orphaned `nd:` users follow the explicit managed policy and are never removed from a partial API response.
+
+- [ ] **Step 8: Verify and commit**
+
+Run: `go test -race ./internal/user ./tests/integration -run 'User|Operation|Reconcile' -count=1`
+
+Expected: PASS.
+
+Run: `git add internal/user tests/integration/user_recovery_test.go && git commit -m "feat: reconcile desired and xray users"`
+
+### Task 8: Epoch-Aware Traffic Ledger and Gap Recovery
+
+**Files:**
+- Create: `internal/traffic/model.go`, `internal/traffic/repository.go`, `internal/traffic/epoch.go`
+- Create: `internal/traffic/collector.go`, `internal/traffic/cycle.go`, `internal/traffic/query.go`
+- Create: `internal/traffic/epoch_test.go`, `internal/traffic/collector_test.go`, `internal/traffic/cycle_test.go`
+- Create: `tests/integration/traffic_recovery_test.go`
+
+**Interfaces:**
+- Produces: `Collector.Sample(ctx, NodeID) error`, `EpochManager.Observe(ProcessIdentity)`, `LedgerQuery.UserUsage`, `CycleService.ResetLogical`.
+- Consumes: Task 4 TrafficCounterReader and Task 2 transaction helpers; user creation calls `Repository.SeedKnownZeroUser` before AddUser.
+
+- [ ] **Step 1: Write failing first-sample classification tests**
+
+Assert `KNOWN_ZERO_NEW_USER` and `KNOWN_ZERO_NEW_EPOCH` count current bytes from zero; `CONTINUOUS` uses persisted cursor; `UNKNOWN_TAKEOVER` writes delta zero plus a gap.
+
+- [ ] **Step 2: Add the immediate-traffic regression test**
+
+Seed zero, simulate AddUser, return a nonzero first StatsService counter before any periodic sample, and assert the entire counter is one idempotent ledger delta.
+
+- [ ] **Step 3: Verify failure**
+
+Run: `go test ./internal/traffic ./tests/integration -run 'Traffic|Epoch|Collector' -count=1`
+
+Expected: FAIL.
+
+- [ ] **Step 4: Implement one-transaction cursor and append-only ledger update**
+
+The transaction inserts the idempotency key, advances cursor, and updates `last_sampled_at_ms` together. Counter reset closes the old epoch incomplete and counts the new current value from zero in a new epoch.
+
+- [ ] **Step 5: Implement completeness and long-pause gap rules**
+
+Orderly final sample closes `COMPLETE`. Unavailable API, ungraceful exit, ambiguous identity, or pause+crash closes `INCOMPLETE` with reason and gap beginning at persisted last sample—not the configured poll interval.
+
+- [ ] **Step 6: Add crash-window and logical-reset tests**
+
+Inject failure before transaction, during transaction, and after commit; assert no loss/duplication while Xray lives. Logical reset creates a usage cycle without StatsService reset or ledger deletion.
+
+- [ ] **Step 7: Verify and commit**
+
+Run: `go test -race ./internal/traffic ./tests/integration -run 'Traffic|Epoch|Collector' -count=1`
+
+Expected: PASS.
+
+Run: `git add internal/traffic tests/integration/traffic_recovery_test.go && git commit -m "feat: persist epoch aware traffic ledger"`
+
+### Task 9: Process Controller and Layered Health Checks
+
+**Files:**
+- Create: `internal/process/systemd.go`, `internal/process/identity.go`
+- Create: `internal/process/systemd_test.go`, `internal/process/identity_test.go`
+- Create: `internal/health/checker.go`, `internal/health/listener.go`, `internal/health/canary.go`
+- Create: `internal/health/checker_test.go`
+
+**Interfaces:**
+- Produces: `SystemdController.Status/Restart`, `IdentityReader.Read`, `HealthChecker.Check(DeploymentContext) Report`.
+- Consumes: core adapter from Task 4.
+
+- [ ] **Step 1: Write failing fixed-unit and D-Bus job-result tests**
+
+Only `xray.service` is expressible. Wait for the matching `JobRemoved` result; timeout is unknown/retryable, not automatic failure.
+
+- [ ] **Step 2: Write failing layered-health tests**
+
+Cover service/PID, API/version, StatsService, listener ownership, Trojan/VLESS canary, and authoritative user reconciliation. Preserve every check result and duration.
+
+- [ ] **Step 3: Verify failure**
+
+Run: `go test ./internal/process ./internal/health -count=1`
+
+Expected: FAIL.
+
+- [ ] **Step 4: Implement the narrow process and health interfaces**
+
+Do not accept a unit, command, address, or file path from an HTTP request.
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `go test ./internal/process ./internal/health -count=1`
+
+Expected: PASS.
+
+Run: `git add internal/process internal/health && git commit -m "feat: add controlled xray process health"`
+
+### Task 10: Full Configuration Deployment and Automatic Rollback
+
+**Files:**
+- Create: `internal/deployment/model.go`, `internal/deployment/repository.go`
+- Create: `internal/deployment/service.go`, `internal/deployment/recovery.go`
+- Create: `internal/deployment/service_test.go`, `internal/deployment/recovery_test.go`
+- Create: `tests/integration/deployment_race_test.go`
+
+**Interfaces:**
+- Produces: `DeploymentService.Publish`, `DeploymentService.Recover`, deployment state queries.
+- Consumes: Task 5 lease, Task 6 revision store, Task 9 process/health, Task 7 reconciler, Task 8 epoch manager.
+
+- [ ] **Step 1: Write failing state-machine and rollback tests**
+
+Assert VALIDATING→READY→APPLYING→VERIFYING→ACTIVE and every failure branch through ROLLING_BACK/ROLLED_BACK or DEGRADED.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `go test ./internal/deployment ./tests/integration -run Deployment -count=1`
+
+Expected: FAIL.
+
+- [ ] **Step 3: Implement fenced publish with expected hash and generation checks**
+
+Hold the common node lease through final health/reconcile. Reject stale active hash, stale desired generation, and old fencing token before rename and before terminal state.
+
+- [ ] **Step 4: Implement restart, health verification, rollback, and restart recovery**
+
+Recover nonterminal deployments by inspecting active/candidate/previous hashes; unknown content enters DEGRADED without overwrite.
+
+- [ ] **Step 5: Add dynamic-user versus publish concurrency test**
+
+Race AddUser with Publish using barriers. Assert one deterministic lease order and eventual equality of DB desired keys, active/recovery generation, and GetInboundUsers.
+
+- [ ] **Step 6: Add stale-worker takeover test**
+
+Expire the first deployment lease, complete with a new token, resume the old worker, and assert its rename/finalization operations are rejected.
+
+- [ ] **Step 7: Verify and commit**
+
+Run: `go test -race ./internal/deployment ./tests/integration -run 'Deployment|PublishRace' -count=1`
+
+Expected: PASS.
+
+Run: `git add internal/deployment tests/integration/deployment_race_test.go && git commit -m "feat: publish and rollback xray config"`
+
+### Task 11: Authentication, REST API, Readiness, and Audit
+
+**Files:**
+- Create: `internal/auth/password.go`, `internal/auth/session.go`, `internal/auth/middleware.go`
+- Create: `internal/api/router.go`, `internal/api/errors.go`, `internal/api/health.go`
+- Create: `internal/api/users.go`, `internal/api/inbounds.go`, `internal/api/config.go`, `internal/api/runtime.go`
+- Create: `internal/api/*_test.go`, `openapi/phase1.yaml`
+
+**Interfaces:**
+- Produces: authenticated `/api/v1` endpoints and `/health/live`, `/health/ready`.
+- Consumes: application services from Tasks 7, 8, and 10; audit from Task 3.
+
+- [ ] **Step 1: Write failing auth and mutation-boundary tests**
+
+Cover Argon2id password checks, secure session cookies, CSRF, rate limit, idempotency key, and rejection of user-provided gRPC address, systemd unit, command, or filesystem path.
+
+- [ ] **Step 2: Write failing state-truthfulness tests**
+
+Responses expose desired, observed, sync state, generation, epoch integrity, and gaps. If Xray is unavailable, readiness is false and users cannot be reported IN_SYNC.
+
+- [ ] **Step 3: Verify failure**
+
+Run: `go test ./internal/auth ./internal/api -count=1`
+
+Expected: FAIL.
+
+- [ ] **Step 4: Implement the minimal no-UI REST surface and OpenAPI contract**
+
+Keep handlers thin; every mutation delegates to one application service and appends a redacted success/failure audit event.
+
+- [ ] **Step 5: Verify API and race tests**
+
+Run: `go test -race ./internal/auth ./internal/api -count=1`
+
+Expected: PASS.
+
+- [ ] **Step 6: Commit**
+
+Run: `git add internal/auth internal/api openapi && git commit -m "feat: expose phase1 backend api"`
+
+### Task 12: Startup Recovery and Background Worker Supervision
+
+**Files:**
+- Create: `internal/bootstrap/startup.go`, `internal/bootstrap/workers.go`
+- Create: `internal/bootstrap/startup_test.go`, `internal/bootstrap/workers_test.go`
+- Create: `tests/integration/startup_recovery_test.go`
+
+**Interfaces:**
+- Produces: ordered startup/recovery and supervised operation/reconcile/collector loops.
+- Consumes: all application services from prior tasks.
+
+- [ ] **Step 1: Write failing startup-order tests**
+
+Require migrations → deployment recovery → Xray identity/epoch → recovery checkpoint → full user reconcile → workers → HTTP readiness.
+
+- [ ] **Step 2: Write failing collector-crash supervision tests**
+
+A collector panic/error must not stop Xray or the HTTP liveness endpoint; readiness and alerts reflect the failure, and the worker restarts with persisted cursor state.
+
+- [ ] **Step 3: Verify failure**
+
+Run: `go test ./internal/bootstrap ./tests/integration -run 'Startup|Worker' -count=1`
+
+Expected: FAIL.
+
+- [ ] **Step 4: Implement bounded worker supervision and graceful shutdown**
+
+Stop new mutations, drain to safe points, attempt a final traffic sample, release leases, and close gRPC/SQLite; never stop Xray as part of NetDock shutdown.
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `go test -race ./internal/bootstrap ./tests/integration -run 'Startup|Worker' -count=1`
+
+Expected: PASS.
+
+Run: `git add internal/bootstrap tests/integration/startup_recovery_test.go && git commit -m "feat: recover and supervise backend workers"`
+
+### Task 13: Ubuntu 24.04 Least-Privilege Deployment
+
+**Files:**
+- Create: `deploy/systemd/netdock.service`, `deploy/systemd/xray.service.d/10-netdock.conf`
+- Create: `deploy/nftables/netdock-api.nft`
+- Create: `deploy/polkit/50-netdock-xray.rules`
+- Create: `deploy/scripts/install-check.sh`, `deploy/scripts/security-test.sh`
+- Create: `docs/operations/ubuntu-24.04.md`
+
+**Interfaces:**
+- Produces: fail-closed local gRPC ACL and permission-checked Xray restart path.
+- Consumes: fixed endpoint and process controller semantics from Tasks 1 and 9.
+
+- [ ] **Step 1: Write shell/static tests for fixed identities and paths**
+
+Use ShellCheck plus assertions that files contain only `127.0.0.1:10085`, `xray.service`, the `netdock` user, and no wildcard sudo/systemd permission.
+
+- [ ] **Step 2: Verify test failure before fixtures exist**
+
+Run: `shellcheck deploy/scripts/*.sh && bash deploy/scripts/security-test.sh --static`
+
+Expected: FAIL because deployment artifacts are absent.
+
+- [ ] **Step 3: Implement nftables fail-closed allow-list**
+
+Create `api_clients` as `typeof meta skuid`, output priority `-10`, allow the systemd-populated NetDock UID set, then reject all other traffic to the API tuple. Xray ExecStartPre must refuse startup if the rule/set is absent.
+
+- [ ] **Step 4: Implement narrow polkit rule and hardened units**
+
+Allow only subject `netdock`, action `manage-units`, unit `xray.service`, verb `restart`. If runtime tests show Ubuntu's action details cannot enforce verb, replace it with a root-owned zero-argument restart helper; never widen authorization.
+
+- [ ] **Step 5: Run syntax and unit verification on Ubuntu 24.04**
+
+Run: `nft -c -f deploy/nftables/netdock-api.nft && systemd-analyze verify deploy/systemd/netdock.service`
+
+Expected: exit 0 with no unknown directives or nft syntax errors.
+
+- [ ] **Step 6: Run isolated functional access-control tests**
+
+With Xray on the isolated port, assert NetDock UID succeeds, `nobody` and another UID receive reject, a network namespace/remote probe cannot reach the port, an empty set rejects everyone, missing nft table blocks Xray start, and restoring rules recovers service.
+
+- [ ] **Step 7: Run systemd authorization tests**
+
+Assert NetDock may restart Xray but may not start/stop/kill it or operate another unit; ordinary users may perform none of these actions.
+
+- [ ] **Step 8: Commit**
+
+Run: `git add deploy docs/operations && git commit -m "feat: harden local xray management access"`
+
+### Task 14: Real Xray 26.10.21 End-to-End Acceptance
+
+**Files:**
+- Create: `tests/e2e/harness.sh`, `tests/e2e/run.sh`
+- Create: `tests/e2e/cases/user_lifecycle_test.go`, `tests/e2e/cases/traffic_test.go`
+- Create: `tests/e2e/cases/deployment_test.go`, `tests/e2e/cases/security_test.go`
+- Create: `docs/phase1/ACCEPTANCE_REPORT.md`
+
+**Interfaces:**
+- Produces: executable acceptance evidence only.
+- Consumes: the complete backend and Ubuntu deployment artifacts.
+
+- [ ] **Step 1: Build an isolated-port harness with cleanup traps**
+
+Refuse to run if selected ports are occupied; snapshot existing listeners/services; use a dedicated data directory and never touch existing proxy configuration.
+
+- [ ] **Step 2: Port Phase 0.5 user and connection regressions**
+
+Verify Trojan/VLESS add preserves existing streams, REJECT_NEW preserves old/rejects new, forced mode drops all, and Xray restart restores dynamic users from recovery config.
+
+- [ ] **Step 3: Execute the five newly required regressions**
+
+Run immediate first-sample traffic, checkpoint-failure+restart recovery, AddUser+publish race, API-unreachable-not-IN_SYNC, and long collector pause+Xray crash incomplete-gap cases.
+
+- [ ] **Step 4: Execute deployment failure and rollback matrix**
+
+Cover invalid JSON, semantic invalidity, bind failure, API health failure, canary failure, rollback success, rollback failure/DEGRADED, and NetDock crash at every persisted state boundary.
+
+- [ ] **Step 5: Execute traffic accuracy and persistence tests**
+
+Transfer fixed 64 MiB up/down, verify Xray counters and ledger deltas, restart NetDock without loss/duplication, restart Xray into a new epoch, and verify logical reset retains history.
+
+- [ ] **Step 6: Execute the Ubuntu ACL and process-permission tests**
+
+Record `ss`, nft counter, UID probes, remote probe, polkit negative cases, unit hardening output, and cleanup proof.
+
+- [ ] **Step 7: Run the complete quality gate**
+
+Run: `go test -race ./... -count=1 && go vet ./... && go mod verify && shellcheck deploy/scripts/*.sh && tests/e2e/run.sh`
+
+Expected: all unit/integration/e2e tests pass; the report contains timestamps, commands, hashes, logs, known limitations, and cleanup verification.
+
+- [ ] **Step 8: Commit**
+
+Run: `git add tests/e2e docs/phase1/ACCEPTANCE_REPORT.md && git commit -m "test: verify phase1 backend end to end"`
+
+### Task 15: Documentation and Release Gate
+
+**Files:**
+- Modify: `PROJECT_CONTEXT.md`
+- Modify: `docs/phase1/ARCHITECTURE_DESIGN.md`
+- Create: `docs/operations/recovery.md`, `docs/operations/traffic-integrity.md`
+- Create: `docs/phase1/RELEASE_CHECKLIST.md`
+
+**Interfaces:**
+- Produces: operator-facing recovery semantics and a binary release decision.
+- Consumes: acceptance evidence from Task 14.
+
+- [ ] **Step 1: Document actual state transitions and operator actions**
+
+Explain DRIFTED versus IN_SYNC, checkpoint retry, DEGRADED recovery, complete/incomplete epoch, gap display, logical reset, and forced disconnect blast radius.
+
+- [ ] **Step 2: Reconcile design claims with implemented evidence**
+
+Every changed capability must link to its test/report; unresolved deviations remain explicit blockers rather than being silently edited away.
+
+- [ ] **Step 3: Verify documentation and repository checks**
+
+Run: `go test -race ./... -count=1 && go vet ./... && rg -n 'TODO|TBD|UNVERIFIED' docs/phase1 docs/operations PROJECT_CONTEXT.md`
+
+Expected: tests/vet pass; each search hit is either removed or listed as a release blocker with an owner.
+
+- [ ] **Step 4: Complete the release checklist and commit**
+
+Run: `git add PROJECT_CONTEXT.md docs && git commit -m "docs: complete phase1 backend handoff"`
+
+## Final Acceptance Gate
+
+Phase 1 is complete only when all of the following are evidenced in `docs/phase1/ACCEPTANCE_REPORT.md`:
+
+- Empty-database install and restart recovery pass on Ubuntu 24.04.
+- Dynamic Trojan/VLESS user operations converge across DB, recovery config, and Xray runtime.
+- No API-unreachable path can produce `IN_SYNC`.
+- Immediate first traffic is counted; takeover and crash gaps are disclosed rather than guessed.
+- Full publish and dynamic operations remain consistent under concurrency and stale-worker takeover.
+- Invalid deployment rolls back; rollback failure enters DEGRADED and blocks mutations.
+- Xray gRPC is reachable only by the NetDock service identity on loopback.
+- NetDock is non-root and can restart only the fixed Xray unit.
+- NetDock restart or crash does not stop existing Xray proxy connections.
+- No Phase 2 UI, client, Agent, or SingBoxAdapter code has been introduced.

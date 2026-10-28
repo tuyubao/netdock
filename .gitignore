@@ -1,0 +1,24 @@
+# Claude Code local settings (machine-local)
+.claude/
+
+# Python cache (Phase 0/0.5 PoC scripts)
+__pycache__/
+*.py[cod]
+
+# Go build artifacts
+/netdock
+/bin/
+/dist/
+coverage.out
+
+# Local runtime data, databases, logs and secrets — never commit
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+secrets/
+data/
