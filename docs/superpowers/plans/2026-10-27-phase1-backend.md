@@ -72,27 +72,29 @@
 - Produces: `bootstrap.LoadConfig() (Config, error)`, `bootstrap.NewApp(Config) (*App, error)`, `(*App).Run(context.Context) error`.
 - Consumes: no project interfaces.
 
-- [ ] **Step 1: Write failing configuration and shutdown tests**
+- [x] **Step 1: Write failing configuration and shutdown tests**
 
 Cover missing secrets, non-loopback gRPC endpoint rejection, immutable `127.0.0.1:10085`, explicit data paths, and SIGTERM cancellation without invoking Xray.
 
-- [ ] **Step 2: Run the focused tests and verify failure**
+- [x] **Step 2: Run the focused tests and verify failure**
 
 Run: `go test ./internal/bootstrap -run 'TestLoadConfig|TestLifecycle' -count=1`
 
 Expected: FAIL because the package and functions do not exist.
 
-- [ ] **Step 3: Create the minimal module and process composition**
+- [x] **Step 3: Create the minimal module and process composition**
 
 Pin Gin, gRPC-Go, SQLite driver, password hashing, UUID/ULID, and Xray-core v26.10.21 in `go.mod`; keep `main.go` free of business rules.
 
-- [ ] **Step 4: Run formatting, unit tests, vet, and dependency verification**
+> **Implementation note (2026-10-28):** Xray-core `v26.10.21` cannot be required as a standard Go module: at that tag the declared module path violates the Go module system's major-version rule (the proxy rejects both path forms, and no module-safe `v1.261021.0` equivalent tag exists). Task 1 pins the other six dependencies, all compatible with Go 1.22.10 (no toolchain change): gin v1.10.0, grpc v1.69.0, mattn/go-sqlite3 v1.14.52, x/crypto v0.33.0, google/uuid v1.6.0, oklog/ulid/v2 v2.1.2. They are pinned as `// indirect` until imported; do not run `go mod tidy` before they are actually imported. The Xray protobuf dependency strategy (vendored stubs, local replace, or other) must be decided before Task 4 starts.
+
+- [x] **Step 4: Run formatting, unit tests, vet, and dependency verification**
 
 Run: `gofmt -w cmd internal && go test ./internal/bootstrap -count=1 && go vet ./... && go mod verify`
 
 Expected: all commands exit 0.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 Run: `git add go.mod go.sum Makefile .golangci.yml cmd internal/bootstrap && git commit -m "chore: bootstrap netdock backend"`
 

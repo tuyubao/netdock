@@ -1,0 +1,105 @@
+// Package bootstrap loads immutable process configuration and owns the
+// application lifecycle. Composition happens here; business rules do not.
+package bootstrap
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	// XrayAPIEndpoint is the fixed Xray gRPC management endpoint required by
+	// the approved architecture. It binds loopback only and is never
+	// configurable through operator input; any other value is rejected.
+	XrayAPIEndpoint = "127.0.0.1:10085"
+
+	// ConfigEnvVar selects the configuration file path.
+	ConfigEnvVar = "NETDOCK_CONFIG"
+
+	// DefaultConfigPath is used when ConfigEnvVar is unset.
+	DefaultConfigPath = "config.json"
+
+	minSessionSecretLen = 32
+)
+
+// Config is the immutable process configuration. Construct it only via
+// LoadConfig or LoadConfigFrom; both validate and normalize before returning.
+type Config struct {
+	// DataDir is the explicit absolute directory holding NetDock state.
+	DataDir string
+	// SessionSecret protects administrator sessions; at least 32 bytes.
+	SessionSecret string
+
+	xrayAPIEndpoint string
+}
+
+// XrayAPIEndpoint returns the fixed Xray gRPC management endpoint.
+func (c Config) XrayAPIEndpoint() string { return c.xrayAPIEndpoint }
+
+// DBPath returns the SQLite database location derived from DataDir.
+func (c Config) DBPath() string { return filepath.Join(c.DataDir, "netdock.db") }
+
+// configFile is the on-disk representation of Config.
+type configFile struct {
+	DataDir         string `json:"data_dir"`
+	SessionSecret   string `json:"session_secret"`
+	XrayAPIEndpoint string `json:"xray_api_endpoint"`
+}
+
+// LoadConfig loads configuration from the path in ConfigEnvVar, or
+// DefaultConfigPath when the variable is unset.
+func LoadConfig() (Config, error) {
+	path := os.Getenv(ConfigEnvVar)
+	if path == "" {
+		path = DefaultConfigPath
+	}
+	return LoadConfigFrom(path)
+}
+
+// LoadConfigFrom reads, decodes, validates, and normalizes the configuration
+// file at path.
+func LoadConfigFrom(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("bootstrap: read config %s: %w", path, err)
+	}
+	var cf configFile
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cf); err != nil {
+		return Config{}, fmt.Errorf("bootstrap: parse config %s: %w", path, err)
+	}
+	cfg := Config{
+		DataDir:         cf.DataDir,
+		SessionSecret:   cf.SessionSecret,
+		xrayAPIEndpoint: cf.XrayAPIEndpoint,
+	}
+	if err := cfg.normalizeAndValidate(); err != nil {
+		return Config{}, fmt.Errorf("bootstrap: invalid config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// normalizeAndValidate enforces the configuration invariants and fills the
+// fixed Xray endpoint when the file omits it.
+func (c *Config) normalizeAndValidate() error {
+	if c.DataDir == "" {
+		return fmt.Errorf("data_dir is required")
+	}
+	if !filepath.IsAbs(c.DataDir) {
+		return fmt.Errorf("data_dir must be an absolute path, got %q", c.DataDir)
+	}
+	if len(strings.TrimSpace(c.SessionSecret)) < minSessionSecretLen {
+		return fmt.Errorf("session_secret must be at least %d bytes", minSessionSecretLen)
+	}
+	if c.xrayAPIEndpoint == "" {
+		c.xrayAPIEndpoint = XrayAPIEndpoint
+	} else if c.xrayAPIEndpoint != XrayAPIEndpoint {
+		return fmt.Errorf("xray_api_endpoint is fixed to %s, got %q", XrayAPIEndpoint, c.xrayAPIEndpoint)
+	}
+	return nil
+}
