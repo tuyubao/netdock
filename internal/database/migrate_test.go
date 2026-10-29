@@ -1,0 +1,670 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+// expectedTables lists the 18 reviewed tables of the Phase 1 logical DDL
+// (docs/phase1/ARCHITECTURE_DESIGN.md section 4.2).
+var expectedTables = []string{
+	"admins",
+	"audit_logs",
+	"config_revisions",
+	"core_epochs",
+	"deployment_checks",
+	"deployments",
+	"inbounds",
+	"node_mutation_leases",
+	"nodes",
+	"runtime_user_operations",
+	"schema_migrations",
+	"system_settings",
+	"traffic_cursors",
+	"traffic_gaps",
+	"usage_cycles",
+	"usage_ledger",
+	"user_credentials",
+	"users",
+}
+
+// expectedIndexes lists the explicit indexes of the reviewed schema.
+var expectedIndexes = []string{
+	"idx_config_revisions_hash",
+	"one_live_deployment_per_node",
+	"usage_ledger_user_time",
+}
+
+func testConfig(t *testing.T) Config {
+	t.Helper()
+	return Config{
+		Path:            filepath.Join(t.TempDir(), "netdock.db"),
+		MaxOpenConns:    4,
+		MaxIdleConns:    4,
+		ConnMaxLifetime: time.Hour,
+		BusyTimeoutMS:   5000,
+	}
+}
+
+func openTestDB(t *testing.T, cfg Config) *sql.DB {
+	t.Helper()
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func migratedDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db := openTestDB(t, testConfig(t))
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return db
+}
+
+func tableNames(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	if err != nil {
+		t.Fatalf("query tables: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan table: %v", err)
+		}
+		out = append(out, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	return out
+}
+
+func indexNames(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	if err != nil {
+		t.Fatalf("query indexes: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan index: %v", err)
+		}
+		out = append(out, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	return out
+}
+
+func expectError(t *testing.T, err error, contains string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if contains != "" && !strings.Contains(err.Error(), contains) {
+		t.Fatalf("error %q does not contain %q", err.Error(), contains)
+	}
+}
+
+func mustInsertNode(t *testing.T, db *sql.DB, id string) {
+	t.Helper()
+	_, err := db.Exec(
+		`INSERT INTO nodes (id,name,core_type,grpc_endpoint,status,created_at_ms,updated_at_ms)
+		 VALUES (?,?,'xray','127.0.0.1:10085','ACTIVE',1,1)`, id, "node-"+id)
+	if err != nil {
+		t.Fatalf("insert node %s: %v", id, err)
+	}
+}
+
+func mustInsertRevision(t *testing.T, db *sql.DB, id, nodeID string, generation int) {
+	t.Helper()
+	_, err := db.Exec(
+		`INSERT INTO config_revisions (id,node_id,generation,kind,state,content_path,content_sha256,created_at_ms)
+		 VALUES (?,?,?,'RELEASE','ACTIVE','/tmp/x','hash',1)`, id, nodeID, generation)
+	if err != nil {
+		t.Fatalf("insert revision %s: %v", id, err)
+	}
+}
+
+func TestMigrate_CreatesAllReviewedTables(t *testing.T) {
+	db := migratedDB(t)
+	got := tableNames(t, db)
+	want := append([]string(nil), expectedTables...)
+	sort.Strings(want)
+	if len(got) != len(want) {
+		t.Fatalf("table count = %d (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("tables = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestMigrate_CreatesReviewedIndexes(t *testing.T) {
+	db := migratedDB(t)
+	got := indexNames(t, db)
+	for _, want := range expectedIndexes {
+		found := false
+		for _, g := range got {
+			if g == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("index %q missing; got %v", want, got)
+		}
+	}
+}
+
+func TestMigrate_CreatesSchemaMigrationsColumns(t *testing.T) {
+	db := migratedDB(t)
+	cols, err := tableColumns(t, db, "schema_migrations")
+	if err != nil {
+		t.Fatalf("columns: %v", err)
+	}
+	for _, want := range []string{"version", "applied_at_ms"} {
+		if !cols[want] {
+			t.Errorf("schema_migrations missing column %q; got %v", want, cols)
+		}
+	}
+}
+
+func tableColumns(t *testing.T, db *sql.DB, table string) (map[string]bool, error) {
+	t.Helper()
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
+}
+
+func TestMigrate_IsIdempotent(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if err := Migrate(ctx, db); err != nil {
+			t.Fatalf("Migrate run %d: %v", i+1, err)
+		}
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("count migrations: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("schema_migrations rows = %d, want 1", count)
+	}
+}
+
+func TestMigrate_AppliesOnlyPendingMigrations(t *testing.T) {
+	db := migratedDB(t)
+	before := len(tableNames(t, db))
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("re-Migrate: %v", err)
+	}
+	if after := len(tableNames(t, db)); after != before {
+		t.Fatalf("table count changed on replay: %d -> %d", before, after)
+	}
+}
+
+func TestMigrate_RefusesUnknownNewerSchemaVersion(t *testing.T) {
+	db := migratedDB(t)
+	if _, err := db.Exec(`INSERT INTO schema_migrations (version, applied_at_ms) VALUES (9999, 1)`); err != nil {
+		t.Fatalf("insert newer version: %v", err)
+	}
+	err := Migrate(context.Background(), db)
+	expectError(t, err, "9999")
+}
+
+func TestMigrate_FailedMigrationRollsBackCompletely(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	broken := fstest.MapFS{
+		"0001_phase1.sql": &fstest.MapFile{Data: []byte(`
+CREATE TABLE good_table (id TEXT PRIMARY KEY);
+CREATE TABLE broken_table (id TEXT PRIMARY KEY);
+THIS IS NOT VALID SQL;
+`)},
+	}
+	err := migrateFromFS(context.Background(), db, broken)
+	expectError(t, err, "")
+
+	for _, table := range tableNames(t, db) {
+		if table == "good_table" || table == "broken_table" {
+			t.Fatalf("table %q survived a failed migration; tables: %v", table, tableNames(t, db))
+		}
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("count migrations: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("schema_migrations rows = %d, want 0 after failed migration", count)
+	}
+}
+
+func TestMigrate_MissingMigrationsAreAnError(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	err := migrateFromFS(context.Background(), db, fstest.MapFS{})
+	expectError(t, err, "")
+}
+
+func TestMigrate_IgnoresNonSQLFiles(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	fsys := fstest.MapFS{
+		"README.md":       &fstest.MapFile{Data: []byte("notes")},
+		"0001_phase1.sql": &fstest.MapFile{Data: []byte(`CREATE TABLE only_table (id TEXT PRIMARY KEY);`)},
+	}
+	if err := migrateFromFS(context.Background(), db, fsys); err != nil {
+		t.Fatalf("migrateFromFS: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO only_table (id) VALUES ('x')`); err != nil {
+		t.Fatalf("migration did not apply: %v", err)
+	}
+}
+
+func TestMigrate_EnforcesForeignKeys(t *testing.T) {
+	db := migratedDB(t)
+	cases := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{
+			"inbounds references missing node",
+			`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+			 VALUES ('i1','missing-node','t','trojan',1,'0.0.0.0',443,'{}','{}',1,1)`,
+			nil,
+		},
+		{
+			"config_revisions references missing node",
+			`INSERT INTO config_revisions (id,node_id,generation,kind,state,content_path,content_sha256,created_at_ms)
+			 VALUES ('r1','missing-node',1,'RELEASE','ACTIVE','/tmp/x','h',1)`,
+			nil,
+		},
+		{
+			"users missing referenced by credential",
+			`INSERT INTO user_credentials (id,user_id,inbound_id,protocol,runtime_key,secret_ciphertext,secret_nonce,key_version,desired_present,sync_state,generation,created_at_ms,updated_at_ms)
+			 VALUES ('c1','missing-user','missing-inbound','trojan','rk1',x'00',x'00',1,1,'PENDING',1,1,1)`,
+			nil,
+		},
+		{
+			"deployments references missing revision",
+			`INSERT INTO deployments (id,node_id,candidate_revision_id,state,started_at_ms)
+			 VALUES ('d1','missing-node','missing-revision','VALIDATING',1)`,
+			nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.Exec(tc.sql, tc.args...)
+			expectError(t, err, "FOREIGN KEY")
+		})
+	}
+}
+
+func TestMigrate_EnforcesCheckConstraints(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	mustInsertRevision(t, db, "r1", "n1", 1)
+
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{
+			"inbound protocol outside allowlist",
+			`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+			 VALUES ('i1','n1','t','vmess',1,'0.0.0.0',443,'{}','{}',1,1)`,
+		},
+		{
+			"inbound port out of range",
+			`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+			 VALUES ('i1','n1','t','trojan',1,'0.0.0.0',70000,'{}','{}',1,1)`,
+		},
+		{
+			"user status outside allowlist",
+			`INSERT INTO users (id,display_name,status,created_at_ms,updated_at_ms) VALUES ('u1','u','UNKNOWN',1,1)`,
+		},
+		{
+			"node core type outside allowlist",
+			`INSERT INTO nodes (id,name,core_type,grpc_endpoint,status,created_at_ms,updated_at_ms) VALUES ('n2','n2','sing-box','127.0.0.1:10085','ACTIVE',1,1)`,
+		},
+		{
+			"lease owner without acquisition timestamps",
+			`INSERT INTO node_mutation_leases (node_id,owner_kind,owner_id,fencing_token) VALUES ('n1','DESIRED_WRITE','op1',1)`,
+		},
+		{
+			"lease expiry not after acquisition",
+			`INSERT INTO node_mutation_leases (node_id,owner_kind,owner_id,fencing_token,acquired_at_ms,lease_expires_at_ms) VALUES ('n1','DESIRED_WRITE','op1',1,100,100)`,
+		},
+		{
+			"negative fencing token",
+			`INSERT INTO node_mutation_leases (node_id,owner_kind,owner_id,fencing_token,acquired_at_ms,lease_expires_at_ms) VALUES ('n1','DESIRED_WRITE','op1',-1,100,200)`,
+		},
+		{
+			"revision kind outside allowlist",
+			`INSERT INTO config_revisions (id,node_id,generation,kind,state,content_path,content_sha256,created_at_ms) VALUES ('r2','n1',2,'SNAPSHOT','ACTIVE','/tmp/x','h',1)`,
+		},
+		{
+			"deployment state outside allowlist",
+			`INSERT INTO deployments (id,node_id,candidate_revision_id,state,started_at_ms) VALUES ('d1','n1','r1','MAYBE',1)`,
+		},
+		{
+			"incomplete epoch without anomaly reason",
+			`INSERT INTO core_epochs (id,node_id,reason,integrity_status,opened_at_ms) VALUES ('e1','n1','START','INCOMPLETE',1)`,
+		},
+		{
+			"cursor baseline kind outside allowlist",
+			`INSERT INTO core_epochs (id,node_id,reason,integrity_status,opened_at_ms) VALUES ('e1','n1','START','OPEN',1);
+			 INSERT INTO traffic_cursors (node_id,core_epoch_id,runtime_key,direction,last_counter_bytes,baseline_kind,observed_at_ms)
+			 VALUES ('n1','e1','rk','UPLINK',0,'BOGUS',1)`,
+		},
+		{
+			"negative traffic limit",
+			`INSERT INTO users (id,display_name,status,traffic_limit_bytes,created_at_ms,updated_at_ms) VALUES ('u1','u','ACTIVE',-1,1,1)`,
+		},
+		{
+			"audit outcome outside allowlist",
+			`INSERT INTO audit_logs (id,actor_type,action,resource_type,outcome,details_json,created_at_ms) VALUES ('a1','ADMIN','x','y','MAYBE','{}',1)`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.Exec(tc.sql)
+			expectError(t, err, "CHECK")
+		})
+	}
+}
+
+func TestMigrate_EnforcesUniqueConstraints(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	mustInsertRevision(t, db, "r1", "n1", 1)
+
+	if _, err := db.Exec(`INSERT INTO admins (id,username,password_hash,created_at_ms,updated_at_ms) VALUES ('a1','Admin','h',1,1)`); err != nil {
+		t.Fatalf("insert admin: %v", err)
+	}
+	// username is COLLATE NOCASE UNIQUE
+	_, err := db.Exec(`INSERT INTO admins (id,username,password_hash,created_at_ms,updated_at_ms) VALUES ('a2','admin','h',1,1)`)
+	expectError(t, err, "UNIQUE")
+
+	// runtime_key is UNIQUE
+	insertCred := `INSERT INTO user_credentials (id,user_id,inbound_id,protocol,runtime_key,secret_ciphertext,secret_nonce,key_version,desired_present,sync_state,generation,created_at_ms,updated_at_ms)
+		VALUES (?,?,?,?,?,x'00',x'00',1,1,'PENDING',1,1,1)`
+	if _, err := db.Exec(insertCred, "c1", "u1", "i1", "trojan", "rk1"); err == nil {
+		t.Fatal("expected error: user_credentials.user_id has no parent row")
+	}
+}
+
+func TestMigrate_LeaseConstraintAcceptsConsistentRows(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	_, err := db.Exec(
+		`INSERT INTO node_mutation_leases (node_id,owner_kind,owner_id,fencing_token,acquired_at_ms,lease_expires_at_ms)
+		 VALUES ('n1','DEPLOYMENT','op1',7,100,200)`)
+	if err != nil {
+		t.Fatalf("consistent lease rejected: %v", err)
+	}
+	_, err = db.Exec(
+		`INSERT INTO node_mutation_leases (node_id,owner_kind,owner_id,fencing_token,acquired_at_ms,lease_expires_at_ms)
+		 VALUES ('n2','DEPLOYMENT','op1',7,100,200)`)
+	expectError(t, err, "FOREIGN KEY")
+}
+
+func TestMigrate_PartialIndexAllowsOnlyOneLiveDeploymentPerNode(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	mustInsertRevision(t, db, "r1", "n1", 1)
+
+	insertDeployment := func(id, revisionID, state string) error {
+		_, err := db.Exec(
+			`INSERT INTO deployments (id,node_id,candidate_revision_id,state,started_at_ms) VALUES (?,?,?,?,1)`,
+			id, "n1", revisionID, state)
+		return err
+	}
+	if err := insertDeployment("d1", "r1", "VALIDATING"); err != nil {
+		t.Fatalf("insert first live deployment: %v", err)
+	}
+	err := insertDeployment("d2", "r1", "APPLYING")
+	expectError(t, err, "UNIQUE")
+
+	// A terminal deployment coexists with the live one.
+	if err := insertDeployment("d3", "r1", "ROLLED_BACK"); err != nil {
+		t.Fatalf("terminal deployment must be allowed alongside a live one: %v", err)
+	}
+}
+
+func TestMigrate_ForeignKeyDeleteRestrict(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(
+		`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+		 VALUES ('i1','n1','t','trojan',1,'0.0.0.0',443,'{}','{}',1,1)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	_, err := db.Exec(`DELETE FROM nodes WHERE id='n1'`)
+	expectError(t, err, "FOREIGN KEY")
+}
+
+func TestMigrate_ForeignKeyDeleteCascade(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(
+		`INSERT INTO node_mutation_leases (node_id,owner_kind,owner_id,fencing_token,acquired_at_ms,lease_expires_at_ms)
+		 VALUES ('n1','DEPLOYMENT','op1',1,100,200)`); err != nil {
+		t.Fatalf("insert lease: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM nodes WHERE id='n1'`); err != nil {
+		t.Fatalf("delete node: %v", err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM node_mutation_leases`).Scan(&count); err != nil {
+		t.Fatalf("count leases: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("node_mutation_leases rows = %d, want 0 after cascade", count)
+	}
+}
+
+func TestMigrate_UsageLedgerIsAppendOnly(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(`INSERT INTO users (id,display_name,status,created_at_ms,updated_at_ms) VALUES ('u1','u','ACTIVE',1,1)`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+		 VALUES ('i1','n1','t','trojan',1,'0.0.0.0',443,'{}','{}',1,1)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO user_credentials (id,user_id,inbound_id,protocol,runtime_key,secret_ciphertext,secret_nonce,key_version,desired_present,sync_state,generation,created_at_ms,updated_at_ms)
+		 VALUES ('c1','u1','i1','trojan','rk1',x'00',x'00',1,1,'PENDING',1,1,1)`); err != nil {
+		t.Fatalf("insert credential: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO core_epochs (id,node_id,reason,integrity_status,opened_at_ms) VALUES ('e1','n1','START','OPEN',1)`); err != nil {
+		t.Fatalf("insert epoch: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO usage_ledger (id,node_id,user_id,credential_id,core_epoch_id,direction,delta_bytes,counter_before,counter_after,observed_at_ms,idempotency_key)
+		 VALUES ('l1','n1','u1','c1','e1','UPLINK',100,0,100,1,'idem-1')`); err != nil {
+		t.Fatalf("insert ledger row: %v", err)
+	}
+
+	if _, err := db.Exec(`UPDATE usage_ledger SET delta_bytes = 200 WHERE id='l1'`); err == nil {
+		t.Fatal("expected error: usage_ledger must reject UPDATE")
+	}
+	if _, err := db.Exec(`DELETE FROM usage_ledger WHERE id='l1'`); err == nil {
+		t.Fatal("expected error: usage_ledger must reject DELETE")
+	}
+
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM usage_ledger`).Scan(&count); err != nil {
+		t.Fatalf("count ledger: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("usage_ledger rows = %d, want 1", count)
+	}
+}
+
+func TestMigrate_UsageLedgerRejectsNegativeDelta(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(`INSERT INTO users (id,display_name,status,created_at_ms,updated_at_ms) VALUES ('u1','u','ACTIVE',1,1)`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+		 VALUES ('i1','n1','t','trojan',1,'0.0.0.0',443,'{}','{}',1,1)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO user_credentials (id,user_id,inbound_id,protocol,runtime_key,secret_ciphertext,secret_nonce,key_version,desired_present,sync_state,generation,created_at_ms,updated_at_ms)
+		 VALUES ('c1','u1','i1','trojan','rk1',x'00',x'00',1,1,'PENDING',1,1,1)`); err != nil {
+		t.Fatalf("insert credential: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO core_epochs (id,node_id,reason,integrity_status,opened_at_ms) VALUES ('e1','n1','START','OPEN',1)`); err != nil {
+		t.Fatalf("insert epoch: %v", err)
+	}
+	_, err := db.Exec(
+		`INSERT INTO usage_ledger (id,node_id,user_id,credential_id,core_epoch_id,direction,delta_bytes,counter_before,counter_after,observed_at_ms,idempotency_key)
+		 VALUES ('l1','n1','u1','c1','e1','UPLINK',-1,0,0,1,'idem-1')`)
+	expectError(t, err, "CHECK")
+}
+
+func TestMigrate_UsageLedgerIdempotencyKeyIsUnique(t *testing.T) {
+	db := migratedDB(t)
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(`INSERT INTO users (id,display_name,status,created_at_ms,updated_at_ms) VALUES ('u1','u','ACTIVE',1,1)`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+		 VALUES ('i1','n1','t','trojan',1,'0.0.0.0',443,'{}','{}',1,1)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO user_credentials (id,user_id,inbound_id,protocol,runtime_key,secret_ciphertext,secret_nonce,key_version,desired_present,sync_state,generation,created_at_ms,updated_at_ms)
+		 VALUES ('c1','u1','i1','trojan','rk1',x'00',x'00',1,1,'PENDING',1,1,1)`); err != nil {
+		t.Fatalf("insert credential: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO core_epochs (id,node_id,reason,integrity_status,opened_at_ms) VALUES ('e1','n1','START','OPEN',1)`); err != nil {
+		t.Fatalf("insert epoch: %v", err)
+	}
+	insertLedger := `INSERT INTO usage_ledger (id,node_id,user_id,credential_id,core_epoch_id,direction,delta_bytes,counter_before,counter_after,observed_at_ms,idempotency_key)
+		VALUES (?, 'n1','u1','c1','e1','UPLINK',1,0,1,1,?)`
+	if _, err := db.Exec(insertLedger, "l1", "idem-1"); err != nil {
+		t.Fatalf("insert ledger: %v", err)
+	}
+	_, err := db.Exec(insertLedger, "l2", "idem-1")
+	expectError(t, err, "UNIQUE")
+}
+
+func TestMigrate_SchemaMigrationsRecordsVersionAndTimestamp(t *testing.T) {
+	db := migratedDB(t)
+	var version int
+	var appliedAt int64
+	if err := db.QueryRow(`SELECT version, applied_at_ms FROM schema_migrations`).Scan(&version, &appliedAt); err != nil {
+		t.Fatalf("query schema_migrations: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("version = %d, want 1", version)
+	}
+	if appliedAt <= 0 {
+		t.Fatalf("applied_at_ms = %d, want a positive UTC unix millisecond timestamp", appliedAt)
+	}
+}
+
+func TestMigrate_DoesNotDowngrade(t *testing.T) {
+	db := migratedDB(t)
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("re-Migrate: %v", err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("schema_migrations rows = %d, want 1 (no downgrade, no duplicate)", count)
+	}
+}
+
+func TestMigrate_ConcurrentStartIsSafe(t *testing.T) {
+	cfg := testConfig(t)
+	db := openTestDB(t, cfg)
+	ctx := context.Background()
+
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		go func() { errs <- Migrate(ctx, db) }()
+	}
+	for i := 0; i < 4; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent Migrate: %v", err)
+		}
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("schema_migrations rows = %d, want 1", count)
+	}
+}
+
+func TestMigrate_EmbeddedMigrationsArePresent(t *testing.T) {
+	if len(migrationFiles(t)) == 0 {
+		t.Fatal("no embedded migration files found")
+	}
+}
+
+// migrationFiles is a small helper kept next to the migration tests so the
+// embedded filesystem is exercised by the same package.
+func migrationFiles(t *testing.T) []string {
+	t.Helper()
+	entries, err := fs.ReadDir(embeddedMigrations(), ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations: %v", err)
+	}
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}

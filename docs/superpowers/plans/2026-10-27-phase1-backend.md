@@ -109,31 +109,35 @@ Run: `git add go.mod go.sum Makefile .golangci.yml cmd internal/bootstrap && git
 - Produces: `database.Open(Config) (*sql.DB, error)`, `database.Migrate(context.Context, *sql.DB) error`, `database.WithImmediateTx(context.Context, *sql.DB, func(*sql.Tx) error) error`.
 - Consumes: `bootstrap.Config` from Task 1.
 
-- [ ] **Step 1: Write failing schema and PRAGMA tests**
+- [x] **Step 1: Write failing schema and PRAGMA tests**
 
 Assert all 18 reviewed tables exist, every CHECK/foreign key is enforced, migration replay is safe, a newer unknown schema version refuses startup, and WAL/foreign_keys/FULL/busy_timeout are effective on each configured connection.
 
-- [ ] **Step 2: Verify tests fail**
+- [x] **Step 2: Verify tests fail**
 
 Run: `go test ./internal/database -count=1`
 
 Expected: FAIL with missing migration/open functions.
 
-- [ ] **Step 3: Implement the reviewed logical DDL as migration 0001**
+- [x] **Step 3: Implement the reviewed logical DDL as migration 0001**
 
 Copy the schema from the spec, including `node_mutation_leases`, epoch integrity fields, cursor baseline kind, `traffic_gaps`, partial deployment index, and immutable ledger constraints.
 
-- [ ] **Step 4: Implement connection and transaction helpers**
+> **Implementation note (2026-10-29):** `migrations/0001_phase1.sql` reproduces the reviewed DDL of architecture section 4.2 verbatim — all 18 tables and the 3 explicit indexes — with two documented additions: (1) `schema_migrations` is created with `IF NOT EXISTS` because the migrator bootstraps it before applying migrations; (2) two triggers (`usage_ledger_reject_update`, `usage_ledger_reject_delete`) implement the append-only ledger rule that section 4.3 states in prose only, as required by Step 3's "immutable ledger constraints". The architecture schema and this plan were otherwise consistent; no design change was made.
+
+- [x] **Step 4: Implement connection and transaction helpers**
 
 Do not hold a SQL transaction across gRPC, filesystem validation, systemd, or health-check calls.
 
-- [ ] **Step 5: Run database tests and the full package suite**
+> **Implementation note (2026-10-29):** The driver DSN sets `_foreign_keys=on`, `_journal_mode=WAL`, `_synchronous=FULL`, `_busy_timeout=5000` and `_txlock=immediate`, so every pooled connection carries the required pragmas and every transaction takes the write lock at BEGIN time. `Open` verifies the pragmas and fails closed if any is not in effect. Tests for `tx.go` live in an additional file `internal/database/tx_test.go` (the plan lists only `migrate_test.go` and `pragma_test.go`); no plan requirement is dropped.
+
+- [x] **Step 5: Run database tests and the full package suite**
 
 Run: `go test ./internal/database -count=1 && go test ./... -count=1`
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 Run: `git add migrations internal/database && git commit -m "feat: add phase1 sqlite schema"`
 
