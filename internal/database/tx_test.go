@@ -187,3 +187,83 @@ func TestWithImmediateTx_DoesNotHoldTransactionAcrossCallerWork(t *testing.T) {
 		t.Fatalf("count: %v", err)
 	}
 }
+
+// TestWithImmediateTx_UsesOneConnectionAndOneTransaction proves the
+// transaction helper binds a single pooled connection and a single
+// transaction: writes made through the tx handle are visible to that same
+// transaction, invisible to other connections before the commit, and visible
+// to them only after it.
+func TestWithImmediateTx_UsesOneConnectionAndOneTransaction(t *testing.T) {
+	db := migratedDB(t)
+	ctx := context.Background()
+
+	seenOutside := -1
+
+	err := WithImmediateTx(ctx, db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO admins (id,username,password_hash,created_at_ms,updated_at_ms)
+			 VALUES ('a1','txuser','h',1,1)`); err != nil {
+			return err
+		}
+		// The same transaction observes its own write.
+		var inside int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE id='a1'`).Scan(&inside); err != nil {
+			return err
+		}
+		if inside != 1 {
+			return errors.New("the transaction does not observe its own write")
+		}
+		// Another connection must not observe the uncommitted write.
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE id='a1'`).Scan(&seenOutside); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithImmediateTx: %v", err)
+	}
+	if seenOutside != 0 {
+		t.Fatalf("another connection saw %d uncommitted rows, want 0", seenOutside)
+	}
+
+	var after int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE id='a1'`).Scan(&after); err != nil {
+		t.Fatalf("count after commit: %v", err)
+	}
+	if after != 1 {
+		t.Fatalf("rows after commit = %d, want 1", after)
+	}
+}
+
+// TestWithImmediateTx_RollbackReleasesTheWriteLock proves a rolled back
+// transaction does not leave the SQLite write lock held: a competing writer
+// can proceed immediately afterwards.
+func TestWithImmediateTx_RollbackReleasesTheWriteLock(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.BusyTimeoutMS = 200
+	db := openTestDB(t, cfg)
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	sentinel := errors.New("abort")
+	err := WithImmediateTx(context.Background(), db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(context.Background(),
+			`INSERT INTO admins (id,username,password_hash,created_at_ms,updated_at_ms)
+			 VALUES ('a1','rollbackuser','h',1,1)`); err != nil {
+			return err
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("error = %v, want it to wrap the callback error", err)
+	}
+
+	// The competing writer must not hit a busy timeout.
+	_, writeErr := db.Exec(
+		`INSERT INTO admins (id,username,password_hash,created_at_ms,updated_at_ms)
+		 VALUES ('a2','afterrollback','h',1,1)`)
+	if writeErr != nil {
+		t.Fatalf("competing writer failed after a rollback: %v", writeErr)
+	}
+}

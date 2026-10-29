@@ -130,6 +130,8 @@ Copy the schema from the spec, including `node_mutation_leases`, epoch integrity
 Do not hold a SQL transaction across gRPC, filesystem validation, systemd, or health-check calls.
 
 > **Implementation note (2026-10-29):** The driver DSN sets `_foreign_keys=on`, `_journal_mode=WAL`, `_synchronous=FULL`, `_busy_timeout=5000` and `_txlock=immediate`, so every pooled connection carries the required pragmas and every transaction takes the write lock at BEGIN time. `Open` verifies the pragmas and fails closed if any is not in effect. Tests for `tx.go` live in an additional file `internal/database/tx_test.go` (the plan lists only `migrate_test.go` and `pragma_test.go`); no plan requirement is dropped.
+>
+> **Defect fix (2026-10-29, found while verifying Task 3):** the applied-version scan happened outside the migration transaction, so two concurrent starters could both apply the same migration and the loser failed with "table admins already exists". `applyMigration` now re-checks the version inside the `BEGIN IMMEDIATE` transaction and skips a migration that another starter already applied. No schema or migration file was changed.
 
 - [x] **Step 5: Run database tests and the full package suite**
 
@@ -152,25 +154,29 @@ Run: `git add migrations internal/database && git commit -m "feat: add phase1 sq
 - Produces: `secret.Cipher.Seal/Open`, `secret.Redactor.Redact(any)`, `audit.Repository.Append(context.Context, Event) error`.
 - Consumes: database transaction helpers from Task 2.
 
-- [ ] **Step 1: Write failing round-trip, key-version, and nested-redaction tests**
+- [x] **Step 1: Write failing round-trip, key-version, and nested-redaction tests**
 
 Test password, Trojan secret, VLESS UUID, protobuf-like maps, JSON arrays, error strings, and audit details; plaintext must never remain in serialized output.
 
-- [ ] **Step 2: Verify failure**
+- [x] **Step 2: Verify failure**
 
 Run: `go test ./internal/secret ./internal/audit -count=1`
 
 Expected: FAIL because implementations are absent.
 
-- [ ] **Step 3: Implement AEAD envelope and structured redaction**
+- [x] **Step 3: Implement AEAD envelope and structured redaction**
 
 Load the master key only from a permission-checked file/systemd credential; store nonce and key version separately as defined by schema.
 
-- [ ] **Step 4: Implement append-only audit repository and tests**
+> **Implementation note (2026-10-29):** Credential encryption uses AES-256-GCM (`internal/secret/cipher.go`). The key version is bound into the AEAD associated data (4-byte big-endian version || caller AAD), so a ciphertext sealed under one version can never be opened under another version. The master key is never stored in SQLite: `LoadMasterKey` accepts only a regular, non-symlink file that is not group writable and not accessible by other users, is owned by the running user or by root, and is exactly 32 bytes; `GenerateMasterKey` creates a file with mode 0600 and refuses to overwrite an existing one. `Keyring` keeps the keys of every version still in use and seals new material with the active version. The plan lists `cipher.go` only; password hashing was added as `internal/secret/password.go` because administrator password storage is part of the same foundation (Argon2id with explicit parameters, PHC encoding, and bounded verification parameters). No schema change was made.
+
+- [x] **Step 4: Implement append-only audit repository and tests**
 
 Reject update/delete operations at the repository boundary and redact before persistence.
 
-- [ ] **Step 5: Verify and commit**
+> **Implementation note (2026-10-29):** `audit.Event` uses an explicit field structure (actor, action, resource, outcome, request id, timestamp) and stores metadata only in `Details`. `audit.AllowedDetailKeys` lists the metadata keys that may be persisted and only scalar values are accepted, so an audit record can never become a dump of a request object or a protobuf payload; every stored value passes through the redactor first. `Repository.Update` and `Repository.Delete` always fail with `audit.ErrAppendOnly`, and the append runs inside the Task 2 `database.WithImmediateTx` boundary. The `audit_logs` table was used as reviewed; no table was added or changed.
+
+- [x] **Step 5: Verify and commit**
 
 Run: `go test ./internal/secret ./internal/audit -count=1`
 
