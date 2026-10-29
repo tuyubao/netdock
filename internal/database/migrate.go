@@ -145,8 +145,22 @@ func loadMigrations(fsys fs.FS) ([]migration, error) {
 // applyMigration runs one migration inside a single transaction together with
 // the bookkeeping insert. A failure rolls back the whole migration, leaving
 // neither partial schema nor a version record.
+//
+// The version is re-checked inside the transaction. The initial scan happens
+// outside any transaction, so two starters that begin at the same time can
+// both believe the migration is pending; BEGIN IMMEDIATE serializes them, and
+// the second one observes the version record written by the first one and
+// skips the migration instead of failing on duplicated DDL.
 func applyMigration(ctx context.Context, db *sql.DB, m migration) error {
 	err := WithImmediateTx(ctx, db, func(tx *sql.Tx) error {
+		var applied int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.Version).Scan(&applied); err != nil {
+			return fmt.Errorf("check migration version: %w", err)
+		}
+		if applied > 0 {
+			return nil
+		}
 		if _, err := tx.ExecContext(ctx, m.SQL); err != nil {
 			return fmt.Errorf("execute migration SQL: %w", err)
 		}
