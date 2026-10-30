@@ -268,6 +268,8 @@ Run: `go test -race ./internal/coordination ./tests/integration -run Lease -coun
 
 Run: `git add internal/coordination tests/integration/lease_test.go && git commit -m "feat: serialize node mutations with fencing"`
 
+**Acceptance note (2026-10-30, approved):** `ec9b0f0` accepted as-is, no rework. The database clock remains the only time source for leases. `AssertCurrent` uses `context.Background()` internally; the blocking risk is recorded in ARCHITECTURE_DESIGN §6.3 and adding context support must be evaluated before integration.
+
 **Implementation note (2026-10-30):** Acquire is a conditional UPDATE inside `database.WithImmediateTx`; the fencing token increments on every acquisition including takeover and re-acquire after release (the row is kept, tokens never reset). All expiry decisions use the database clock (`unixepoch('subsec')*1000`), renewal is bounded (expired leases cannot renew, only re-acquire), and `AssertCurrent(tx, generation)` re-checks token/owner/expiry/desired generation inside the caller's transaction. SQLite busy/locked is mapped to `ErrBusy`; the database fencing contract only guards NetDock's own derived state and cannot revoke already-dispatched Xray/systemd side effects.
 
 ### Task 6: Deterministic Xray Renderer and Recovery Revision Store

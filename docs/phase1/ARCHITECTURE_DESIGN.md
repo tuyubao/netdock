@@ -574,6 +574,8 @@ PENDING -> CHECKPOINTING -> APPLYING_RUNTIME -> VERIFYING -> IN_SYNC
 - recovery revision 保存 `generation`；atomic rename 前再次核对 lease token 与 current desired generation。任一不匹配都丢弃候选并从新快照重渲染。
 - traffic collector 只读并可并发；它通过 epoch/cursor 事务保证自身一致性，不取得 mutation lease。
 
+**Task 5 验收决议（2026-10-30，已批准）：** 接受节点级 SQLite 持久化租约、单调 fencing token 与 TTL 过期接管；租约时间判断只使用数据库时钟（`unixepoch('subsec')*1000`），续期有界且过期只能重新获取；数据库 fencing 仅守卫 NetDock 自身派生状态（SQLite、配置文件、经适配器下发的操作），**不能撤销已经派发的 Xray/systemd 外部副作用**，这类操作必须幂等并由观察态对账收敛。`Lease.AssertCurrent` 当前不接受 `context.Context`、内部使用 `context.Background()`；它是单行读且不会阻塞于外部调用，但集成时必须复核该阻塞风险，并优先评估为 `AssertCurrent` 增加 context 支持。
+
 节点配置相关工作只有一条串行提交序列：
 
 ```text
