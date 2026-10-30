@@ -194,35 +194,41 @@ Run: `git add internal/secret internal/audit && git commit -m "feat: add secret 
 
 **Interfaces:**
 - Produces: the reviewed `CoreAdapter`, `RuntimeUserManager`, `TrafficCounterReader`, `ConfigActivator`, and `ProcessController` interfaces; `xray.New(Config) (*Adapter, error)`.
-- Consumes: official Xray-core v26.10.21 protobuf types only inside `internal/core/xray`.
+- Consumes: the NetDock-owned protobuf stubs in `internal/xraypb` (generated from the official Xray-core v26.10.21 `.proto` sources) only inside `internal/core/xray`.
 
-- [ ] **Step 1: Write compile-time contract and fake-gRPC failure tests**
+- [x] **Step 1: Write compile-time contract and fake-gRPC failure tests**
 
 Cover list/add/remove users, counter name parsing, deadline, Unavailable, InvalidArgument, partial QueryStats results, non-loopback address, and version mismatch.
 
-- [ ] **Step 2: Verify failure**
+- [x] **Step 2: Verify failure**
 
 Run: `go test ./internal/core/... -count=1`
 
 Expected: FAIL with missing contracts/adapter.
 
-- [ ] **Step 3: Implement domain types and normalized error classes**
+Observed: `undefined: Config`, `undefined: Adapter`, `undefined: New` for the adapter package and `no non-test Go files` for the contracts.
+
+- [x] **Step 3: Implement domain types and normalized error classes**
 
 No application package may import Xray protobuf packages; use explicit converters at the adapter boundary.
 
-- [ ] **Step 4: Implement fixed-endpoint HandlerService and StatsService clients**
+- [x] **Step 4: Implement fixed-endpoint HandlerService and StatsService clients**
 
 Use connection reuse and per-call deadlines. `ListRuntimeUsers` must return an explicit completeness flag or error; incomplete results are never treated as an empty authoritative set.
 
-- [ ] **Step 5: Verify adapter tests and dependency boundary**
+- [x] **Step 5: Verify adapter tests and dependency boundary**
 
 Run: `go test ./internal/core/... -count=1 && ! rg 'xtls/xray-core' internal --glob '*.go' --glob '!core/xray/**'`
 
 Expected: tests pass and the search command exits 0.
 
-- [ ] **Step 6: Commit**
+The boundary is also enforced by a test (`internal/core/boundary_test.go`), so a future import of `netdock/internal/xraypb` outside the adapter fails the build instead of only failing a manual search.
+
+- [x] **Step 6: Commit**
 
 Run: `git add internal/core && git commit -m "feat: add xray core adapter"`
+
+> **Implementation note (2026-10-30):** The protobuf types are NetDock's own stubs, generated from the official Xray-core v26.10.21 `.proto` sources at commit `1b1647cd9ddf0abc34b981d4611fc03bcac1ca74` into `internal/xraypb/`; the upstream module is not a dependency (see `internal/xraypb/MANIFEST.md`). The generator lives in the separate `tools/` module and is driven by `tools/scripts/generate.sh`, which verifies the signed `h1:` hash of the module archive, the SHA-256 of every `.proto`, the normalized `FileDescriptorProto` digest, and the SHA-256 of every generated file before anything is written into the tree. `CoreAdapter` embeds a `RuntimeObserver` so that the observing half can be satisfied separately; `ConfigActivator` and `ProcessController` are declared but not implemented in this task, and `FullConfigApply` is deliberately reported as unsupported until the renderer exists. Two conflicts with `ARCHITECTURE_DESIGN.md` were found and are reported to the reviewer rather than resolved silently: §5.3 and §8.3 both assume the core version can be read "through the gRPC API", but the v26.10.21 API has no version RPC, so the version gate is fed by an injectable `VersionProbe`; and `ListRuntimeUsers` returns redacted credentials, so credential drift cannot be compared until the reconcile task defines a fingerprint.
 
 ### Task 5: Persisted Node Mutation Lease and Fencing
 

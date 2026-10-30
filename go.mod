@@ -6,6 +6,8 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.52
 	github.com/oklog/ulid/v2 v2.1.2
 	golang.org/x/crypto v0.33.0
+	google.golang.org/grpc v1.69.0
+	google.golang.org/protobuf v1.35.1
 )
 
 // Dependencies pinned for later Phase 1 tasks. They are not imported yet, so
@@ -37,7 +39,5 @@ require (
 	golang.org/x/sys v0.30.0 // indirect
 	golang.org/x/text v0.22.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20241015192408-796eee8c2d53 // indirect
-	google.golang.org/grpc v1.69.0 // indirect
-	google.golang.org/protobuf v1.35.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
