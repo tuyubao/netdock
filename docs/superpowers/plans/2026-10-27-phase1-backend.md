@@ -240,25 +240,25 @@ Run: `git add internal/core && git commit -m "feat: add xray core adapter"`
 - Produces: `Coordinator.Acquire(ctx, nodeID, ownerKind, ownerID, ttl) (Lease, error)`, `Lease.Renew`, `Lease.Release`, `Lease.AssertCurrent(tx, generation) error`.
 - Consumes: Task 2 transaction helpers.
 
-- [ ] **Step 1: Write failing acquisition, expiry, takeover, and stale-token tests**
+- [x] **Step 1: Write failing acquisition, expiry, takeover, and stale-token tests**
 
 Two contenders must never hold the same node lease. Takeover increments `fencing_token`; every old-token CAS fails even if the original goroutine resumes.
 
-- [ ] **Step 2: Verify failure**
+- [x] **Step 2: Verify failure**
 
 Run: `go test ./internal/coordination ./tests/integration -run Lease -count=1`
 
 Expected: FAIL with missing coordinator.
 
-- [ ] **Step 3: Implement SQLite lease acquisition with monotonic fencing**
+- [x] **Step 3: Implement SQLite lease acquisition with monotonic fencing**
 
 Keep the row after release so the token never resets. Use database time consistently and bounded renewal.
 
-- [ ] **Step 4: Add side-effect gate tests**
+- [x] **Step 4: Add side-effect gate tests**
 
 Assert stale tokens cannot authorize revision activation, operation completion, or deployment completion through the shared `AssertCurrent` contract.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 Run: `go test ./internal/coordination ./tests/integration -run Lease -count=1`
 
@@ -267,6 +267,8 @@ Expected: PASS under `-race` as well.
 Run: `go test -race ./internal/coordination ./tests/integration -run Lease -count=1`
 
 Run: `git add internal/coordination tests/integration/lease_test.go && git commit -m "feat: serialize node mutations with fencing"`
+
+**Implementation note (2026-10-30):** Acquire is a conditional UPDATE inside `database.WithImmediateTx`; the fencing token increments on every acquisition including takeover and re-acquire after release (the row is kept, tokens never reset). All expiry decisions use the database clock (`unixepoch('subsec')*1000`), renewal is bounded (expired leases cannot renew, only re-acquire), and `AssertCurrent(tx, generation)` re-checks token/owner/expiry/desired generation inside the caller's transaction. SQLite busy/locked is mapped to `ErrBusy`; the database fencing contract only guards NetDock's own derived state and cannot revoke already-dispatched Xray/systemd side effects.
 
 ### Task 6: Deterministic Xray Renderer and Recovery Revision Store
 
