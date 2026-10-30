@@ -521,6 +521,15 @@ type UserCounter struct {
 - renderer 使用 Go typed structs + `encoding/json`，不得使用字符串替换。
 - Xray API inbound/outbound 和 routing rule 由 renderer 固定生成，管理端口不接受普通业务输入。
 
+### 5.4 Task 4 验收决议（2026-10-30，已批准）
+
+以下决议是对 §5.3、§8.3 的修订与澄清，作为后续任务的约束：
+
+1. **版本门必须 fail-closed，且当前无真实观测源。** Xray-core v26.10.21 的 gRPC API 没有 version RPC（§5.3「连接 API 后核对版本」、§8.3「Xray gRPC API version/StatsService 可用」在 v26.10.21 上不可实现）。Task 4 以可注入的 `VersionProbe` 抽象版本观测源；**未获得真实版本观测时不得视为版本验证成功**。P1.3 必须实现 fail-closed 版本门（例如通过 systemd 版本输出观测），未知或无法观测的版本拒绝写操作。
+2. **`ListRuntimeUsers` 返回脱敏凭据**（§5.3「只比较 runtime_key 与协议必要字段」的凭据比较部分推迟）。当前运行态视图不携带 `Secret`，因此 Task 4 无法检测凭据漂移。
+3. **凭据漂移检测推迟至 P1.4。** 届时评估 HMAC-SHA-256 指纹与运行态可观测性；无法验证时必须明确标记 `UNKNOWN`/`UNVERIFIABLE`，不得冒充一致。
+4. 接受方案 B：自行生成 Xray protobuf/gRPC stubs（`internal/xraypb/`，完整官方导入闭包、独立 `tools/` 模块与哈希清单，见 `internal/xraypb/MANIFEST.md`），不引入 `github.com/xtls/xray-core` 到主模块依赖。
+
 ## 6. 用户状态机与对账
 
 ### 6.1 用户业务状态
@@ -731,7 +740,7 @@ VALIDATING --fail--> REJECTED
 7. 通过受控 `ProcessController.Restart` 重启 Xray。
 8. 健康检查按顺序执行：
    - systemd active + PID/process start time 改变；
-   - Xray gRPC API version/StatsService 可用；
+   - Xray gRPC StatsService 可用；内核版本经 `VersionProbe` 观测（v26.10.21 gRPC API 无 version RPC，见 §5.4）;
    - 期望 TCP listeners 存在且归属 Xray PID；
    - Trojan/VLESS 本机协议级 canary；
    - HandlerService 用户抽样/全量 reconcile。
