@@ -34,6 +34,9 @@ var (
 	ErrAbnormalResponse = errors.New("core: abnormal response")
 	// ErrNotImplemented marks an operation that is not implemented yet.
 	ErrNotImplemented = errors.New("core: not implemented")
+	// ErrInternal marks an unexpected internal failure that is neither the
+	// caller's fault nor a classification of a remote outcome.
+	ErrInternal = errors.New("core: internal error")
 )
 
 // Error is the error type every core adapter returns. It carries a
@@ -76,6 +79,12 @@ func (e *Error) Unwrap() error {
 // NewError builds an Error with the given class.
 func NewError(class error, op, detail string) *Error {
 	return &Error{Class: class, Op: op, Detail: detail}
+}
+
+// NewErrorf builds an Error with a formatted detail. The format arguments
+// must never be a credential.
+func NewErrorf(class error, op, format string, args ...any) *Error {
+	return &Error{Class: class, Op: op, Detail: fmt.Sprintf(format, args...)}
 }
 
 // ClassOf returns the normalized class of err, or nil when err does not

@@ -185,10 +185,35 @@ type DesiredInbound struct {
 	Tag string
 	// Protocol is the protocol served by the inbound.
 	Protocol Protocol
+	// ListenAddress is the address the inbound binds to, for example
+	// "0.0.0.0" or a specific address.
+	ListenAddress string
 	// Port is the listening port.
 	Port uint32
+	// Enabled reports whether the inbound should be present in the rendered
+	// configuration. A disabled inbound keeps its desired state but is not
+	// rendered.
+	Enabled bool
+	// TLS is the TLS configuration of the inbound.
+	TLS TLSConfig
 	// Users are the users of the inbound.
 	Users []DesiredUser
+}
+
+// TLSConfig describes the TLS settings of an inbound. Phase 1 serves Trojan
+// and VLESS over TLS only; the certificate and key are referenced by path and
+// their content never enters the desired state or the rendered configuration.
+type TLSConfig struct {
+	// Enabled reports whether the inbound serves TLS.
+	Enabled bool
+	// ServerName is the TLS server name (SNI), when it should be pinned.
+	ServerName string
+	// CertificatePath is the certificate file path on the node.
+	CertificatePath string
+	// KeyPath is the private key file path on the node.
+	KeyPath string
+	// ALPN lists the ALPN protocols to advertise.
+	ALPN []string
 }
 
 // DesiredUser is a single user of a DesiredInbound.
@@ -197,6 +222,10 @@ type DesiredUser struct {
 	RuntimeKey string
 	// Level is the policy level of the user.
 	Level uint32
+	// Enabled reports whether the user should be present in the rendered
+	// configuration. A disabled user keeps its desired state but is not
+	// rendered.
+	Enabled bool
 	// Credential is the credential of the user.
 	Credential CredentialMaterial
 }
@@ -217,8 +246,16 @@ type RenderedConfig struct {
 type ValidationReport struct {
 	// Valid reports whether the candidate is usable.
 	Valid bool
-	// Errors lists the problems that were found.
+	// Errors lists the problems that were found. The messages are redacted:
+	// they never carry a user credential.
 	Errors []string
+	// Validator identifies the validator that produced the report, for
+	// example "xray run -test".
+	Validator string
+	// BinarySHA256 is the digest of the validator binary, when the
+	// validator runs an external binary. It pins the identity of the tool
+	// that accepted or rejected a candidate.
+	BinarySHA256 string
 }
 
 // RuntimeSnapshot is a point-in-time view of the running core.

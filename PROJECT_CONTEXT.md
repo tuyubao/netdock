@@ -1,7 +1,7 @@
 # NetDock — 项目需求与技术架构
 
 版本：v0.5（开发环境迁移至自有 VM）  
-状态：Phase 1 实施计划已确认；Task 1（Go 进程骨架与可复现工具链）、Task 2（SQLite migrations 与事务边界）、Task 3（密钥、脱敏与审计基础）已完成并通过验收；Task 4（核心契约与 Xray gRPC 适配器）已验收通过，六项验收决议记录于 `docs/phase1/ARCHITECTURE_DESIGN.md` §5.4（版本门 fail-closed 待 P1.3、凭据漂移指纹待 P1.4）；Task 5（节点 mutation lease 与 fencing）已实现，等待审核；开发环境已迁移至自有 VM（见第 17 节）  
+状态：Phase 1 实施计划已确认；Task 1（Go 进程骨架与可复现工具链）、Task 2（SQLite migrations 与事务边界）、Task 3（密钥、脱敏与审计基础）已完成并通过验收；Task 4（核心契约与 Xray gRPC 适配器）已验收通过，六项验收决议记录于 `docs/phase1/ARCHITECTURE_DESIGN.md` §5.4（版本门 fail-closed 待 P1.3、凭据漂移指纹待 P1.4）；Task 5（节点 mutation lease 与 fencing）已验收通过（提交 `ec9b0f0`，验收决议记录于 `docs/phase1/ARCHITECTURE_DESIGN.md` §6.3）；Task 6（确定性 Xray Renderer 与 recovery revision store）已实现，等待审核；开发环境已迁移至自有 VM（见第 17 节）  
 项目类型：自托管代理服务端管理平台
 
 ---

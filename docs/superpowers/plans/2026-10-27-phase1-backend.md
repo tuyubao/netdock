@@ -284,35 +284,39 @@ Run: `git add internal/coordination tests/integration/lease_test.go && git commi
 - Produces: `Renderer.Render(DesiredConfig) (RenderedConfig, error)`, `RevisionStore.Prepare/Activate/Inspect`, `Checkpointer.Checkpoint(ctx, Lease, DesiredSnapshot) (Revision, error)`.
 - Consumes: core types from Task 4 and fencing from Task 5.
 
-- [ ] **Step 1: Write failing deterministic-render and semantic-validation tests**
+- [x] **Step 1: Write failing deterministic-render and semantic-validation tests**
 
 Cover Trojan/VLESS TLS, two inbounds, disabled users, stable ordering, special characters, duplicate runtime keys/tags/ports, fixed API listener, required stats/policy, and redacted diffs.
 
-- [ ] **Step 2: Verify failure**
+- [x] **Step 2: Verify failure**
 
 Run: `go test ./internal/core/xray ./internal/config -run 'Render|Checkpoint|Revision' -count=1`
 
 Expected: FAIL.
 
-- [ ] **Step 3: Implement typed JSON rendering and fixed argv validation**
+Observed: `undefined: core.TLSConfig`, `undefined: DesiredSnapshot`, `undefined: Store`, `undefined: Checkpointer`, `undefined: xray.NewRenderer`.
+
+- [x] **Step 3: Implement typed JSON rendering and fixed argv validation**
 
 Invoke `xray run -test -c <candidate>` without a shell. Record binary identity and validation output after redaction.
 
-- [ ] **Step 4: Implement mode-preserving atomic file activation**
+- [x] **Step 4: Implement mode-preserving atomic file activation**
 
 Write temp file, chmod 0600, fsync file, assert fencing/generation, rename, fsync directory, and persist content hash plus generation manifest.
 
-- [ ] **Step 5: Add crash-boundary recovery tests**
+- [x] **Step 5: Add crash-boundary recovery tests**
 
 Cover temp write, post-fsync, post-rename/pre-DB-commit, stale generation, and unknown active hash. A valid file hash+manifest may be adopted; an unknown hash enters a conflict/degraded result.
 
-- [ ] **Step 6: Verify real Xray config validation and commit**
+- [x] **Step 6: Verify real Xray config validation and commit**
 
 Run: `go test ./internal/core/xray ./internal/config -count=1`
 
 Expected: PASS; integration-tagged golden files also pass `xray run -test` when the pinned binary is present.
 
 Run: `git add internal/core/xray internal/config && git commit -m "feat: render and checkpoint xray recovery config"`
+
+**Implementation note (2026-10-30):** The renderer builds only typed structs (no arbitrary JSON from desired state), orders inbounds by tag, users by runtime key and ALPN values, and always emits the fixed API inbound (`127.0.0.1:10085`), `services: [HandlerService, StatsService]`, `stats: {}`, per-level user counters, and the `api` routing rule; the digest is the SHA-256 of the exact bytes. Rendering and activation are deliberately separate: `Prepare` writes+fsyncs a `.tmp-*` file, `Activate` re-verifies the candidate digest, runs `Lease.AssertCurrent` and the rename + directory fsync inside one IMMEDIATE transaction (a commit failure leaves a self-verifying `recovery.g<gen>.<sha>.json` that `Inspect` reports `ADOPTABLE` and `Adopt` can record), and a failed `AssertCurrent` never touches the previous recovery file. The validator pins the binary by SHA-256 and redacts every credential passed by the checkpoint (`[REDACTED]`, 4096-byte truncation); `Checkpoint` logs only node/generation/revision identifiers. The real-binary golden test is guarded by `NETDOCK_XRAY_BINARY` and skipped on the development VM, which does not carry the pinned binary; all validator wiring is covered by an injected `CommandRunner`.
 
 ### Task 7: Desired Users, Runtime Operations, and Reconciliation
 
