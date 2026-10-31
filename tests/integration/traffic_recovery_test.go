@@ -50,12 +50,22 @@ func (p *trafficProbe) Probe(context.Context) (core.CoreProcessIdentity, error) 
 type trafficCounters struct {
 	mu       sync.Mutex
 	snapshot core.CounterSnapshot
+	err      error
 }
 
 func (c *trafficCounters) ReadUserCounters(context.Context) (core.CounterSnapshot, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.err != nil {
+		return core.CounterSnapshot{}, c.err
+	}
 	return c.snapshot, nil
+}
+
+func (c *trafficCounters) fail(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.err = err
 }
 
 func (c *trafficCounters) set(counters ...core.UserCounter) {
@@ -229,4 +239,72 @@ func userIDForCredential(t *testing.T, db *sql.DB, credentialID string) string {
 		t.Fatalf("read credential user: %v", err)
 	}
 	return userID
+}
+
+// TestSchedulerSamplesAcrossAProcessRestart drives the periodic collection
+// through the real collector: a restart opens a new epoch and counts the
+// new process counters from zero, and a failed sample records a gap without
+// stopping the scheduler.
+func TestSchedulerSamplesAcrossAProcessRestart(t *testing.T) {
+	e := newTrafficEnv(t)
+
+	op, err := e.service.Create(context.Background(), user.CreateRequest{
+		NodeID: "node-1", InboundID: "ib-1", DisplayName: "carol",
+		Protocol: core.ProtocolTrojan, Secret: "scheduler-secret", IdempotencyKey: "sched-1",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_ = op
+	if _, err := e.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	key := e.runtimeKey(t)
+
+	scheduler, err := traffic.NewScheduler(traffic.SchedulerConfig{
+		Sampler: e.collector, NodeID: "node-1", Interval: time.Hour,
+		Logger: slog.New(discardHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+
+	e.counters.set(core.UserCounter{RuntimeKey: key, Direction: core.DirectionUplink, Bytes: 500})
+	if err := scheduler.RunOnce(context.Background()); err != nil {
+		t.Fatalf("first RunOnce: %v", err)
+	}
+
+	// The core restarts: the identity changes and the counter restarts low.
+	e.probe.identity = core.CoreProcessIdentity{PID: 43, StartedAt: time.Unix(2000, 0), UptimeSeconds: 1}
+	e.counters.set(core.UserCounter{RuntimeKey: key, Direction: core.DirectionUplink, Bytes: 200})
+	if err := scheduler.RunOnce(context.Background()); err != nil {
+		t.Fatalf("second RunOnce: %v", err)
+	}
+
+	var entries, bytes int
+	if err := e.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&entries, &bytes); err != nil {
+		t.Fatalf("count ledger: %v", err)
+	}
+	if entries != 2 || bytes != 700 {
+		t.Fatalf("ledger = %d rows / %d bytes, want 500 + 200 from zero in the new epoch", entries, bytes)
+	}
+
+	// A failed sample records a gap and does not stop the loop.
+	e.counters.fail(core.NewError(core.ErrUnavailable, "QueryStats", "api down"))
+	if err := scheduler.RunOnce(context.Background()); err == nil {
+		t.Fatal("RunOnce succeeded despite the API failure")
+	}
+	var gaps int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM traffic_gaps WHERE reason = 'API_UNAVAILABLE'`).Scan(&gaps); err != nil {
+		t.Fatalf("count gaps: %v", err)
+	}
+	if gaps == 0 {
+		t.Fatal("the failed sample recorded no API_UNAVAILABLE gap")
+	}
+	if err := e.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&entries, &bytes); err != nil {
+		t.Fatalf("count ledger: %v", err)
+	}
+	if entries != 2 || bytes != 700 {
+		t.Fatalf("ledger = %d rows / %d bytes after the failed sample, want unchanged", entries, bytes)
+	}
 }

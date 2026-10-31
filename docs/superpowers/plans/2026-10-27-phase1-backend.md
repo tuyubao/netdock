@@ -442,31 +442,37 @@ Run: `git add internal/traffic tests/integration/traffic_recovery_test.go && git
 - Produces: `SystemdController.Status/Restart`, `IdentityReader.Read`, `HealthChecker.Check(DeploymentContext) Report`.
 - Consumes: core adapter from Task 4.
 
-- [ ] **Step 1: Write failing fixed-unit and D-Bus job-result tests**
+- [x] **Step 1: Write failing fixed-unit and D-Bus job-result tests**
 
 Only `xray.service` is expressible. Wait for the matching `JobRemoved` result; timeout is unknown/retryable, not automatic failure.
 
-- [ ] **Step 2: Write failing layered-health tests**
+- [x] **Step 2: Write failing layered-health tests**
 
 Cover service/PID, API/version, StatsService, listener ownership, Trojan/VLESS canary, and authoritative user reconciliation. Preserve every check result and duration.
 
-- [ ] **Step 3: Verify failure**
+- [x] **Step 3: Verify failure**
 
 Run: `go test ./internal/process ./internal/health -count=1`
 
 Expected: FAIL.
 
-- [ ] **Step 4: Implement the narrow process and health interfaces**
+Observed: `undefined: SystemdIdentityReader / NewSystemdController / ControllerConfig / Listener / CheckerConfig / DeploymentContext / NewScheduler` in the new packages; `TestVersionGateRejectsAMissingProbe` failed against the Task 4 permissive nil-probe path.
+
+- [x] **Step 4: Implement the narrow process and health interfaces**
 
 Do not accept a unit, command, address, or file path from an HTTP request.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 Run: `go test ./internal/process ./internal/health -count=1`
 
 Expected: PASS.
 
 Run: `git add internal/process internal/health && git commit -m "feat: add controlled xray process health"`
+
+**Implementation note (2026-10-31):** The process layer is fixed-argv only: `systemctl show xray.service --property=ActiveState,MainPID --no-pager` for status, `systemctl restart xray.service` for restart, `<binary> version` for the version probe, and `systemctl show ... --property=MainPID --value` plus `/proc/<pid>/stat` and `/proc/uptime` for the process identity (PID + start time; comm parsing uses the last `)`; USER_HZ=100). Every call has an explicit timeout, a timeout is reported as an unknown/retryable outcome (`ErrDeadlineExceeded`), never as a definitive restart failure, and the controller rejects any unit other than `xray.service`. Deviation from the plan's D-Bus wording: no new D-Bus dependency was introduced; the fixed-argv systemctl path is the reviewed V1 fallback and the D-Bus/polkit path remains the P1.8 hardening target (the lease/fencing invariant is unchanged: only the deployment service may call `Restart`, under the node lease). `SystemdIdentityReader` is the real Task 8 `ProcessIdentityProbe` (compile-time asserted); zero identity means an inactive unit, while a malformed PID, unreadable `/proc`, or inconsistent uptime fails closed. The version gate is now fail-closed at the adapter: no `VersionProbe` is an error, and the health layer additionally requires the observed version to be on the allow list. The health checker records one result per layer (process, version, api, stats, listeners, canary, runtime) with durations and exposes independent dimensions (`ProcessAlive`, `VersionVerified`, `APIAvailable`, `StatsAvailable`, `ListenersOwned`, `CanaryPassed`, `RuntimeComplete`); `Healthy` requires all of them, and a partial runtime view can never yield `RuntimeComplete`. The canary is a TLS handshake per expected listener (it proves TLS termination and reachability, not credential authentication — documented limitation). Listener inspection parses `/proc/net/tcp[6]` and resolves socket owners through `/proc/<pid>/fd`; unreadable ownership fails closed and depends on the P1.8 privilege setup. Task 8 integration: `traffic.Scheduler` runs the periodic sample loop (failures record gaps in the collector and never stop the loop; the epoch manager decides identity ambiguity and restarts), wired in the integration test with the real collector across a process restart.
+
+**Acceptance note (pending):** Task 9 awaits review; no acceptance decision has been recorded yet.
 
 ### Task 10: Full Configuration Deployment and Automatic Rollback
 

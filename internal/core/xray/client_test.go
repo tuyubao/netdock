@@ -63,7 +63,7 @@ func TestNewRejectsNonStandardPorts(t *testing.T) {
 }
 
 func TestNewAcceptsTheCanonicalAPIAddress(t *testing.T) {
-	adapter, err := New(Config{APIAddress: DefaultAPIAddress})
+	adapter, err := New(Config{APIAddress: DefaultAPIAddress, VersionProbe: staticProbe{version: SupportedCoreVersion}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestNewAcceptsTheCanonicalAPIAddress(t *testing.T) {
 }
 
 func TestNewDefaultsToTheLoopbackAPIAddress(t *testing.T) {
-	adapter, err := New(Config{})
+	adapter, err := New(Config{VersionProbe: staticProbe{version: SupportedCoreVersion}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestNewRejectsAnUnsupportedCoreVersion(t *testing.T) {
 }
 
 func TestNewAcceptsThePinnedCoreVersion(t *testing.T) {
-	adapter, err := New(Config{CoreVersion: SupportedCoreVersion})
+	adapter, err := New(Config{CoreVersion: SupportedCoreVersion, VersionProbe: staticProbe{version: SupportedCoreVersion}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestNewAcceptsThePinnedCoreVersion(t *testing.T) {
 }
 
 func TestCapabilitiesDeclareDynamicUserSupport(t *testing.T) {
-	adapter, err := New(Config{})
+	adapter, err := New(Config{VersionProbe: staticProbe{version: SupportedCoreVersion}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

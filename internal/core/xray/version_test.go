@@ -64,6 +64,7 @@ func TestVersionGateHonoursAnExplicitAllowList(t *testing.T) {
 	_, err := New(Config{
 		CoreVersion:         "26.10.21",
 		AllowedCoreVersions: []string{"26.10.21", "26.10.22"},
+		VersionProbe:        staticProbe{version: "26.10.21"},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -77,5 +78,14 @@ func TestVersionGateRejectsAVersionOutsideTheAllowList(t *testing.T) {
 	})
 	if !errors.Is(err, core.ErrVersionMismatch) {
 		t.Fatalf("error = %v, want %v", err, core.ErrVersionMismatch)
+	}
+}
+
+// TestVersionGateRejectsAMissingProbe pins the P1.3 fail-closed rule: an
+// unobservable version is never treated as validated.
+func TestVersionGateRejectsAMissingProbe(t *testing.T) {
+	_, err := New(Config{})
+	if !errors.Is(err, core.ErrVersionMismatch) {
+		t.Fatalf("New without a version probe error = %v, want %v", err, core.ErrVersionMismatch)
 	}
 }

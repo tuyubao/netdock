@@ -47,7 +47,10 @@ func resolveCoreVersion(cfg Config) (string, error) {
 	}
 
 	if cfg.VersionProbe == nil {
-		return wanted, nil
+		// Fail closed: an unobservable core version is never treated as
+		// verified. P1.3 supplies a real VersionProbe.
+		return "", core.NewError(core.ErrVersionMismatch, "New",
+			"the core version could not be observed: no version probe is configured")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultProbeTimeout)
