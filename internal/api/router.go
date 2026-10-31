@@ -173,6 +173,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.POST("/operations/:id/retry", s.retryOperation)
 	protected.GET("/system/status", s.systemStatus)
 	protected.GET("/workers", s.workerStatus)
+	protected.GET("/audit-logs", s.listAuditLogs)
+	protected.GET("/traffic/series", s.trafficSeries)
+	protected.GET("/traffic/ranking", s.trafficRanking)
+	protected.GET("/traffic/export.csv", s.trafficExportCSV)
 	return engine, nil
 }
 

@@ -13,11 +13,13 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/oklog/ulid/v2"
 
+	"netdock/internal/audit"
 	"netdock/internal/config"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/deployment"
 	"netdock/internal/inbound"
+	"netdock/internal/traffic"
 	"netdock/internal/user"
 )
 
@@ -76,6 +78,8 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "OPERATION_STALE", "the operation belongs to an older desired generation"
 	case errors.Is(err, user.ErrOperationNotRetryable):
 		status, code, message = http.StatusConflict, "OPERATION_NOT_RETRYABLE", "only a retryable or failed operation can be retried"
+	case errors.Is(err, audit.ErrInvalidQuery), errors.Is(err, traffic.ErrInvalidReportQuery):
+		status, code, message = http.StatusBadRequest, "INVALID_QUERY", "the query violates the reviewed bounds"
 	case errors.Is(err, inbound.ErrInUse):
 		status, code, message = http.StatusConflict, "INBOUND_IN_USE", "the inbound is referenced by user credentials and cannot be deleted"
 	case errors.Is(err, coordination.ErrLeaseHeld):
