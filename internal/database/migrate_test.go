@@ -794,3 +794,36 @@ func TestMigrate_0002PreservesPreMigrationData(t *testing.T) {
 		t.Fatalf("upgraded credential_fingerprint = %v, want NULL", fingerprint)
 	}
 }
+
+// TestMigrate_0003AddsEpochIdentityTicks covers the Task 9 review amendment:
+// epochs record the wall-clock-independent identity (boot id + raw start
+// ticks). Pre-existing rows stay NULL and fall back to the legacy
+// comparison, so the migration is compatible and the ledger semantics are
+// unchanged.
+func TestMigrate_0003AddsEpochIdentityTicks(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	columns, err := tableColumns(t, db, "core_epochs")
+	if err != nil {
+		t.Fatalf("tableColumns: %v", err)
+	}
+	if !columns["boot_id"] || !columns["process_start_ticks"] {
+		t.Fatalf("core_epochs lacks the identity columns: %v", columns)
+	}
+
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(`INSERT INTO core_epochs
+		(id, node_id, pid, reason, integrity_status, opened_at_ms)
+		VALUES ('ep-1','n1',42,'START','OPEN',1)`); err != nil {
+		t.Fatalf("insert legacy epoch: %v", err)
+	}
+	var bootID, ticks any
+	if err := db.QueryRow(`SELECT boot_id, process_start_ticks FROM core_epochs WHERE id='ep-1'`).Scan(&bootID, &ticks); err != nil {
+		t.Fatalf("read epoch: %v", err)
+	}
+	if bootID != nil || ticks != nil {
+		t.Fatalf("legacy epoch identity = %v/%v, want NULL defaults", bootID, ticks)
+	}
+}

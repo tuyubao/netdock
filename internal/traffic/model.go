@@ -43,7 +43,14 @@ type Epoch struct {
 	NodeID string
 	// PID is the core process id, nil until an identity was observed.
 	PID *int
-	// ProcessStartedMs is the core process start time, nil until observed.
+	// BootID is the kernel boot id of the epoch identity, nil for legacy
+	// rows or identity-less epochs.
+	BootID *string
+	// StartTicks is the raw /proc starttime of the epoch identity, nil for
+	// legacy rows or identity-less epochs.
+	StartTicks *uint64
+	// ProcessStartedMs is the wall-clock process start time, kept for
+	// display and for legacy rows only.
 	ProcessStartedMs *int64
 	// UptimeSeconds is the core-reported uptime, nil until observed.
 	UptimeSeconds *uint32

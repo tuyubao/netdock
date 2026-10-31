@@ -645,3 +645,48 @@ func TestCounterResetDoesNotCountTheUnprovableFirstValue(t *testing.T) {
 		t.Fatalf("ledger = %+v, want the 50 delta after the baseline", result.LedgerEntries)
 	}
 }
+
+// TestEpochIdentityIgnoresWallClockAdjustments pins the identity comparison:
+// PID + boot id + raw start ticks decide continuity, so a system clock
+// adjustment never opens a new epoch, while a different boot does.
+func TestEpochIdentityIgnoresWallClockAdjustments(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	manager := newEpochManager(t, db)
+
+	id := core.CoreProcessIdentity{
+		PID: 4242, BootID: "boot-a", StartTicks: 12345,
+		StartedAt: time.Unix(1000, 0), UptimeSeconds: 1,
+	}
+	epoch, err := manager.Observe(context.Background(), "node-1", id, false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+
+	// The wall clock jumped by an hour; the process did not restart.
+	shifted := id
+	shifted.StartedAt = time.Unix(1000+3600, 0)
+	next, err := manager.Observe(context.Background(), "node-1", shifted, false, false)
+	if err != nil {
+		t.Fatalf("Observe after the clock jump: %v", err)
+	}
+	if next.ID != epoch.ID {
+		t.Fatal("a wall clock adjustment opened a new epoch")
+	}
+
+	// A different boot with the same start ticks is a different process.
+	rebooted := shifted
+	rebooted.BootID = "boot-b"
+	third, err := manager.Observe(context.Background(), "node-1", rebooted, false, false)
+	if err != nil {
+		t.Fatalf("Observe after the reboot: %v", err)
+	}
+	if third.ID == epoch.ID {
+		t.Fatal("a different boot id kept the old epoch")
+	}
+	if third.Reason != "RESTART" {
+		t.Fatalf("epoch reason = %s, want RESTART", third.Reason)
+	}
+}

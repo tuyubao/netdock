@@ -75,8 +75,9 @@ func testIdentityReader(t *testing.T, files *fakeFiles, runner *fakeRunner) *Sys
 func TestIdentityReadsPIDAndProcessStartTime(t *testing.T) {
 	runner := &fakeRunner{out: []byte("4242\n")}
 	files := &fakeFiles{files: map[string]string{
-		"/proc/4242/stat": statLine(4242, "xray worker (x86)", "12345"),
-		"/proc/uptime":    "1000.50 0.00\n",
+		"/proc/4242/stat":                 statLine(4242, "xray worker (x86)", "12345"),
+		"/proc/uptime":                    "1000.50 0.00\n",
+		"/proc/sys/kernel/random/boot_id": "boot-4242\n",
 	}}
 	reader := testIdentityReader(t, files, runner)
 
@@ -166,8 +167,9 @@ func TestIdentityFeedsTheEpochManager(t *testing.T) {
 	insertProcessNode(t, db, "node-1")
 	runner := &fakeRunner{out: []byte("4242\n")}
 	files := &fakeFiles{files: map[string]string{
-		"/proc/4242/stat": statLine(4242, "xray", "12345"),
-		"/proc/uptime":    "1000.50 0.00\n",
+		"/proc/4242/stat":                 statLine(4242, "xray", "12345"),
+		"/proc/uptime":                    "1000.50 0.00\n",
+		"/proc/sys/kernel/random/boot_id": "boot-4242\n",
 	}}
 	reader := testIdentityReader(t, files, runner)
 	manager, err := traffic.NewEpochManager(traffic.NewRepository(db), discardLogger())
@@ -200,5 +202,45 @@ func TestIdentityFeedsTheEpochManager(t *testing.T) {
 	}
 	if epoch2.Reason != "RESTART" {
 		t.Fatalf("epoch reason = %s, want RESTART", epoch2.Reason)
+	}
+}
+
+// TestIdentityUsesRawStartTicksAndBootID pins the wall-clock-independent
+// identity: the raw /proc starttime ticks and the boot id define the
+// process identity, so a system clock adjustment cannot look like a
+// restart.
+func TestIdentityUsesRawStartTicksAndBootID(t *testing.T) {
+	runner := &fakeRunner{out: []byte("4242\n")}
+	files := &fakeFiles{files: map[string]string{
+		"/proc/4242/stat":                 statLine(4242, "xray", "12345"),
+		"/proc/uptime":                    "1000.50 0.00\n",
+		"/proc/sys/kernel/random/boot_id": "6f1c0a3e-aaaa-bbbb-cccc-0123456789ab\n",
+	}}
+	first := testIdentityReader(t, files, runner)
+	id1, err := first.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if id1.StartTicks != 12345 {
+		t.Fatalf("StartTicks = %d, want the raw 12345", id1.StartTicks)
+	}
+	if id1.BootID != "6f1c0a3e-aaaa-bbbb-cccc-0123456789ab" {
+		t.Fatalf("BootID = %q, want the boot id", id1.BootID)
+	}
+
+	// The wall clock moved forward by an hour; the identity fields must not.
+	second, err := NewSystemdIdentityReader(IdentityReaderConfig{
+		Runner: runner, Files: files, Timeout: time.Second,
+		Now: func() time.Time { return time.Unix(1_700_003_600, 0) },
+	})
+	if err != nil {
+		t.Fatalf("NewSystemdIdentityReader: %v", err)
+	}
+	id2, err := second.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("second Probe: %v", err)
+	}
+	if id2.StartTicks != id1.StartTicks || id2.BootID != id1.BootID {
+		t.Fatalf("identity changed with the wall clock: %+v vs %+v", id2, id1)
 	}
 }

@@ -149,10 +149,21 @@ type UserCounter struct {
 }
 
 // CoreProcessIdentity identifies the running core process.
+//
+// The identity is the triple (PID, BootID, StartTicks): the raw starttime
+// ticks of /proc/<pid>/stat plus the kernel boot id. StartedAt is a
+// wall-clock rendering for display only and must never decide continuity,
+// because a system clock adjustment would otherwise look like a restart.
 type CoreProcessIdentity struct {
 	// PID is the process id of the core, when it is known.
 	PID int
-	// StartedAt is the start time of the core, when it is known.
+	// BootID is the kernel boot id (/proc/sys/kernel/random/boot_id).
+	BootID string
+	// StartTicks is the raw starttime field of /proc/<pid>/stat, in USER_HZ
+	// clock ticks. It is stable across clock adjustments.
+	StartTicks uint64
+	// StartedAt is the wall-clock start time of the core, when it is known.
+	// It is display data, not identity.
 	StartedAt time.Time
 	// UptimeSeconds is the uptime reported by the core, when it is known.
 	UptimeSeconds uint32

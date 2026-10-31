@@ -41,9 +41,9 @@ const dbNow = `CAST(unixepoch('subsec')*1000 AS INTEGER)`
 func (r *Repository) findOpenEpochTx(ctx context.Context, tx *sql.Tx, nodeID string) (*Epoch, error) {
 	epoch := &Epoch{}
 	err := scanEpoch(tx.QueryRowContext(ctx, `
-		SELECT id, node_id, pid, process_started_ms, xray_uptime_seconds, reason,
-		       integrity_status, anomaly_reason, opened_at_ms, last_sampled_at_ms,
-		       incomplete_since_ms, closed_at_ms
+		SELECT id, node_id, pid, boot_id, process_start_ticks, process_started_ms,
+		       xray_uptime_seconds, reason, integrity_status, anomaly_reason,
+		       opened_at_ms, last_sampled_at_ms, incomplete_since_ms, closed_at_ms
 		FROM core_epochs WHERE node_id = ? AND integrity_status = 'OPEN'`, nodeID), epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -57,6 +57,8 @@ func (r *Repository) findOpenEpochTx(ctx context.Context, tx *sql.Tx, nodeID str
 func scanEpoch(row interface{ Scan(...any) error }, epoch *Epoch) error {
 	var (
 		pid             sql.NullInt64
+		bootID          sql.NullString
+		startTicks      sql.NullInt64
 		processStarted  sql.NullInt64
 		uptime          sql.NullInt64
 		anomaly         sql.NullString
@@ -65,15 +67,23 @@ func scanEpoch(row interface{ Scan(...any) error }, epoch *Epoch) error {
 		closedAt        sql.NullInt64
 	)
 	err := row.Scan(
-		&epoch.ID, &epoch.NodeID, &pid, &processStarted, &uptime, &epoch.Reason,
-		&epoch.Integrity, &anomaly, &epoch.OpenedAtMs, &lastSampled,
-		&incompleteSince, &closedAt)
+		&epoch.ID, &epoch.NodeID, &pid, &bootID, &startTicks, &processStarted,
+		&uptime, &epoch.Reason, &epoch.Integrity, &anomaly, &epoch.OpenedAtMs,
+		&lastSampled, &incompleteSince, &closedAt)
 	if err != nil {
 		return err
 	}
 	if pid.Valid {
 		value := int(pid.Int64)
 		epoch.PID = &value
+	}
+	if bootID.Valid {
+		value := bootID.String
+		epoch.BootID = &value
+	}
+	if startTicks.Valid {
+		value := uint64(startTicks.Int64)
+		epoch.StartTicks = &value
 	}
 	if processStarted.Valid {
 		value := processStarted.Int64
@@ -104,7 +114,7 @@ func scanEpoch(row interface{ Scan(...any) error }, epoch *Epoch) error {
 
 // insertEpochTx opens a new epoch. identity may be nil when nothing is
 // known about the process yet.
-func (r *Repository) insertEpochTx(ctx context.Context, tx *sql.Tx, nodeID, reason string, pid *int, processStartedMs *int64, uptime *uint32) (*Epoch, error) {
+func (r *Repository) insertEpochTx(ctx context.Context, tx *sql.Tx, nodeID, reason string, pid *int, bootID *string, startTicks *uint64, processStartedMs *int64, uptime *uint32) (*Epoch, error) {
 	epoch := &Epoch{
 		ID:        ulid.Make().String(),
 		NodeID:    nodeID,
@@ -113,10 +123,10 @@ func (r *Repository) insertEpochTx(ctx context.Context, tx *sql.Tx, nodeID, reas
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO core_epochs
-			(id, node_id, pid, process_started_ms, xray_uptime_seconds, reason,
-			 integrity_status, opened_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, 'OPEN', `+dbNow+`)`,
-		epoch.ID, nodeID, pid, processStartedMs, uptime, reason); err != nil {
+			(id, node_id, pid, boot_id, process_start_ticks, process_started_ms,
+			 xray_uptime_seconds, reason, integrity_status, opened_at_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', `+dbNow+`)`,
+		epoch.ID, nodeID, pid, bootID, startTicks, processStartedMs, uptime, reason); err != nil {
 		return nil, core.NewErrorf(core.ErrUnavailable, "traffic.Repository.insertEpoch", "insert epoch: %v", err)
 	}
 	if err := tx.QueryRowContext(ctx,
@@ -126,6 +136,14 @@ func (r *Repository) insertEpochTx(ctx context.Context, tx *sql.Tx, nodeID, reas
 	if pid != nil {
 		value := *pid
 		epoch.PID = &value
+	}
+	if bootID != nil {
+		value := *bootID
+		epoch.BootID = &value
+	}
+	if startTicks != nil {
+		value := *startTicks
+		epoch.StartTicks = &value
 	}
 	if processStartedMs != nil {
 		value := *processStartedMs
@@ -140,25 +158,37 @@ func (r *Repository) insertEpochTx(ctx context.Context, tx *sql.Tx, nodeID, reas
 
 // epochIdentityExistsTx reports whether an epoch already records this
 // process identity (the node/pid/start-time triple is unique).
-func (r *Repository) epochIdentityExistsTx(ctx context.Context, tx *sql.Tx, nodeID string, pid int, processStartedMs int64) (bool, error) {
+func (r *Repository) epochIdentityExistsTx(ctx context.Context, tx *sql.Tx, nodeID string, pid int, bootID string, startTicks uint64, processStartedMs int64) (bool, error) {
 	var count int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM core_epochs
-		WHERE node_id = ? AND pid = ? AND process_started_ms = ?`,
-		nodeID, pid, processStartedMs).Scan(&count); err != nil {
+	var err error
+	if bootID != "" && startTicks > 0 {
+		err = tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM core_epochs
+			WHERE node_id = ? AND pid = ? AND boot_id = ? AND process_start_ticks = ?`,
+			nodeID, pid, bootID, startTicks).Scan(&count)
+	} else {
+		err = tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM core_epochs
+			WHERE node_id = ? AND pid = ? AND process_started_ms = ?`,
+			nodeID, pid, processStartedMs).Scan(&count)
+	}
+	if err != nil {
 		return false, core.NewErrorf(core.ErrUnavailable, "traffic.Repository.epochIdentityExists", "read epoch identity: %v", err)
 	}
 	return count > 0, nil
 }
 
 // fillEpochIdentityTx records the first observed identity of an epoch.
-func (r *Repository) fillEpochIdentityTx(ctx context.Context, tx *sql.Tx, epoch *Epoch, pid int, processStartedMs int64, uptime uint32) error {
+func (r *Repository) fillEpochIdentityTx(ctx context.Context, tx *sql.Tx, epoch *Epoch, pid int, bootID string, startTicks uint64, processStartedMs int64, uptime uint32) error {
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE core_epochs SET pid = ?, process_started_ms = ?, xray_uptime_seconds = ?
-		WHERE id = ?`, pid, processStartedMs, uptime, epoch.ID); err != nil {
+		UPDATE core_epochs SET pid = ?, boot_id = ?, process_start_ticks = ?,
+		       process_started_ms = ?, xray_uptime_seconds = ?
+		WHERE id = ?`, pid, bootID, startTicks, processStartedMs, uptime, epoch.ID); err != nil {
 		return core.NewErrorf(core.ErrUnavailable, "traffic.Repository.fillEpochIdentity", "fill epoch identity: %v", err)
 	}
 	epoch.PID = &pid
+	epoch.BootID = &bootID
+	epoch.StartTicks = &startTicks
 	epoch.ProcessStartedMs = &processStartedMs
 	epoch.UptimeSeconds = &uptime
 	return nil
@@ -198,12 +228,20 @@ func (r *Repository) closeEpochTx(ctx context.Context, tx *sql.Tx, epoch *Epoch,
 // closed epoch of the same process into a new epoch: the counters kept
 // counting while NetDock was down, so the delta chain continues without
 // loss and without duplication.
-func (r *Repository) copyCursorsFromSameIdentityTx(ctx context.Context, tx *sql.Tx, nodeID string, target *Epoch, pid int, processStartedMs int64) error {
+func (r *Repository) copyCursorsFromSameIdentityTx(ctx context.Context, tx *sql.Tx, nodeID string, target *Epoch, pid int, bootID string, startTicks uint64, processStartedMs int64) error {
 	var sourceID string
-	err := tx.QueryRowContext(ctx, `
-		SELECT id FROM core_epochs
-		WHERE node_id = ? AND pid = ? AND process_started_ms = ?
-		ORDER BY closed_at_ms DESC LIMIT 1`, nodeID, pid, processStartedMs).Scan(&sourceID)
+	var err error
+	if bootID != "" && startTicks > 0 {
+		err = tx.QueryRowContext(ctx, `
+			SELECT id FROM core_epochs
+			WHERE node_id = ? AND pid = ? AND boot_id = ? AND process_start_ticks = ?
+			ORDER BY closed_at_ms DESC LIMIT 1`, nodeID, pid, bootID, startTicks).Scan(&sourceID)
+	} else {
+		err = tx.QueryRowContext(ctx, `
+			SELECT id FROM core_epochs
+			WHERE node_id = ? AND pid = ? AND process_started_ms = ?
+			ORDER BY closed_at_ms DESC LIMIT 1`, nodeID, pid, processStartedMs).Scan(&sourceID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -428,7 +466,7 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 					break
 				}
 			}
-			replacement, err := r.insertEpochTx(ctx, tx, nodeID, epochReasonCounterReset, nil, nil, nil)
+			replacement, err := r.insertEpochTx(ctx, tx, nodeID, epochReasonCounterReset, nil, nil, nil, nil, nil)
 			if err != nil {
 				return err
 			}
@@ -572,7 +610,7 @@ func (r *Repository) SeedKnownZeroUser(ctx context.Context, nodeID, runtimeKey s
 			return err
 		}
 		if epoch == nil {
-			epoch, err = r.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil)
+			epoch, err = r.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil, nil, nil)
 			if err != nil {
 				return err
 			}

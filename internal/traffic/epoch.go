@@ -13,10 +13,15 @@ import (
 // process identity with the open epoch and opens, closes and replaces
 // epochs exactly as ARCHITECTURE_DESIGN.md section 7.2 step 2 requires.
 //
+// Identity is the wall-clock-independent triple (PID, BootID, StartTicks).
+// A system clock adjustment therefore never looks like a restart; an epoch
+// written before migration 0003 has no ticks and falls back to the legacy
+// pid + wall-clock start comparison.
+//
 // The rules:
 //
 //   - no open epoch: open DISCOVERED (known identity) or UNKNOWN (no
-//     identity yet); when a closed epoch of the same process exists, the
+//     identity yet); when a closed epoch of the same identity exists, the
 //     cursors are carried over as CONTINUOUS — the counters kept counting
 //     while NetDock was down, and the chain must not lose or double count;
 //   - open epoch without identity (created by SeedKnownZeroUser): fill the
@@ -52,10 +57,11 @@ func NewEpochManager(repo *Repository, logger *slog.Logger) (*EpochManager, erro
 // last sample attempt could not reach the core API.
 func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core.CoreProcessIdentity, orderlyPrevious, lastSampleFailed bool) (*Epoch, error) {
 	const op = "traffic.EpochManager.Observe"
-	// A trustworthy identity needs both the PID and the process start time.
-	// Anything less cannot prove continuity or a restart, so it must never
-	// authorize a zero baseline.
-	known := identity.PID > 0 && !identity.StartedAt.IsZero()
+	// A trustworthy identity needs both the PID and a stable start marker:
+	// either the raw start ticks (or boot id) of the new reader, or the
+	// legacy wall-clock start time. Anything less cannot prove continuity
+	// or a restart, so it must never authorize a zero baseline.
+	known := identity.PID > 0 && (identity.StartTicks > 0 || identity.BootID != "" || !identity.StartedAt.IsZero())
 
 	var epoch *Epoch
 	err := database.WithImmediateTx(ctx, m.repo.db, func(tx *sql.Tx) error {
@@ -65,17 +71,19 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 		}
 		switch {
 		case open == nil && !known:
-			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil)
+			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil, nil, nil)
 			return err
 		case open == nil:
 			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonDiscovered,
-				intPtr(identity.PID), int64Ptr(identity.StartedAt.UnixMilli()), uint32Ptr(identity.UptimeSeconds))
+				intPtr(identity.PID), bootIDPtr(identity.BootID), startTicksPtr(identity.StartTicks),
+				int64Ptr(identity.StartedAt.UnixMilli()), uint32Ptr(identity.UptimeSeconds))
 			if err != nil {
 				return err
 			}
-			// A previous epoch of the same process (NetDock restarted,
-			// the core did not) carries the cursors forward.
-			return m.repo.copyCursorsFromSameIdentityTx(ctx, tx, nodeID, epoch, identity.PID, identity.StartedAt.UnixMilli())
+			// A previous epoch of the same identity (NetDock restarted, the
+			// core did not) carries the cursors forward.
+			return m.repo.copyCursorsFromSameIdentityTx(ctx, tx, nodeID, epoch,
+				identity.PID, identity.BootID, identity.StartTicks, identity.StartedAt.UnixMilli())
 
 		case open.PID == nil && !known:
 			// Still no identity; keep the placeholder epoch.
@@ -93,7 +101,8 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 			// identity already owns a closed epoch, it cannot be recorded
 			// again (node/pid/start-time is unique); the cursors remain the
 			// continuity source.
-			exists, err := m.repo.epochIdentityExistsTx(ctx, tx, nodeID, identity.PID, identity.StartedAt.UnixMilli())
+			exists, err := m.repo.epochIdentityExistsTx(ctx, tx, nodeID,
+				identity.PID, identity.BootID, identity.StartTicks, identity.StartedAt.UnixMilli())
 			if err != nil {
 				return err
 			}
@@ -101,7 +110,8 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 				epoch = open
 				return nil
 			}
-			if err := m.repo.fillEpochIdentityTx(ctx, tx, open, identity.PID, identity.StartedAt.UnixMilli(), identity.UptimeSeconds); err != nil {
+			if err := m.repo.fillEpochIdentityTx(ctx, tx, open, identity.PID,
+				identity.BootID, identity.StartTicks, identity.StartedAt.UnixMilli(), identity.UptimeSeconds); err != nil {
 				return err
 			}
 			epoch = open
@@ -120,10 +130,10 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 				nil, since, nil, `{"note":"the core process identity could not be observed"}`); err != nil {
 				return err
 			}
-			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil)
+			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil, nil, nil)
 			return err
 
-		case open.PID != nil && (*open.PID != identity.PID || (open.ProcessStartedMs != nil && *open.ProcessStartedMs != identity.StartedAt.UnixMilli())):
+		case !sameIdentity(open, identity):
 			// Identity change: the core restarted.
 			if orderlyPrevious {
 				if err := m.repo.closeEpochTx(ctx, tx, open, epochIntegrityComplete, ""); err != nil {
@@ -151,7 +161,8 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 				}
 			}
 			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonRestart,
-				intPtr(identity.PID), int64Ptr(identity.StartedAt.UnixMilli()), uint32Ptr(identity.UptimeSeconds))
+				intPtr(identity.PID), bootIDPtr(identity.BootID), startTicksPtr(identity.StartTicks),
+				int64Ptr(identity.StartedAt.UnixMilli()), uint32Ptr(identity.UptimeSeconds))
 			return err
 
 		default:
@@ -165,5 +176,44 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 	return epoch, nil
 }
 
+// sameIdentity decides whether the observed identity continues the open
+// epoch. Raw start ticks plus the boot id win when both sides carry them;
+// legacy rows fall back to pid and the wall-clock start time.
+func sameIdentity(open *Epoch, identity core.CoreProcessIdentity) bool {
+	if open.PID == nil || *open.PID != identity.PID {
+		return false
+	}
+	if open.StartTicks != nil && identity.StartTicks > 0 {
+		if *open.StartTicks != identity.StartTicks {
+			return false
+		}
+		if open.BootID != nil && identity.BootID != "" && *open.BootID != identity.BootID {
+			return false
+		}
+		return true
+	}
+	if open.ProcessStartedMs != nil && !identity.StartedAt.IsZero() {
+		return *open.ProcessStartedMs == identity.StartedAt.UnixMilli()
+	}
+	// The open epoch recorded no start marker (legacy placeholder): a
+	// same-PID observation is treated as continuous; a different process
+	// would still be caught by the counter rollback rule.
+	return true
+}
+
 func intPtr(value int) *int          { return &value }
 func uint32Ptr(value uint32) *uint32 { return &value }
+
+func bootIDPtr(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func startTicksPtr(value uint64) *uint64 {
+	if value == 0 {
+		return nil
+	}
+	return &value
+}

@@ -22,9 +22,19 @@ type osFileReader struct{}
 func (osFileReader) ReadFile(name string) ([]byte, error) { return os.ReadFile(name) }
 
 // userHZ is the number of clock ticks per second of the values in
-// /proc/<pid>/stat. Linux exposes USER_HZ, which is 100 on every supported
-// architecture.
+// /proc/<pid>/stat.
+//
+// Platform constraint: the starttime field is expressed in USER_HZ, the
+// kernel's userspace clock-tick constant. Linux fixes USER_HZ at 100 for
+// every architecture it supports (it is the ABI value exposed to
+// userspace, not CONFIG_HZ), so this constant is valid for the NetDock
+// target (Ubuntu 24.04, x86_64/arm64). A different kernel ABI would need a
+// sysconf(_SC_CLK_TCK) probe instead.
 const userHZ = 100
+
+// bootIDPath is the kernel boot identifier used together with the raw
+// starttime ticks to form a wall-clock-independent process identity.
+const bootIDPath = "/proc/sys/kernel/random/boot_id"
 
 // DefaultIdentityTimeout bounds one identity observation.
 const DefaultIdentityTimeout = 2 * time.Second
@@ -112,6 +122,10 @@ func (r *SystemdIdentityReader) Probe(ctx context.Context) (core.CoreProcessIden
 	if err != nil {
 		return core.CoreProcessIdentity{}, core.NewErrorf(core.ErrUnavailable, op, "%v", err)
 	}
+	bootID, err := r.readBootID()
+	if err != nil {
+		return core.CoreProcessIdentity{}, core.NewErrorf(core.ErrUnavailable, op, "%v", err)
+	}
 	uptime, err := r.readUptime()
 	if err != nil {
 		return core.CoreProcessIdentity{}, core.NewErrorf(core.ErrUnavailable, op, "%v", err)
@@ -123,10 +137,26 @@ func (r *SystemdIdentityReader) Probe(ctx context.Context) (core.CoreProcessIden
 			"the process start time is newer than the system uptime")
 	}
 	return core.CoreProcessIdentity{
-		PID:           pid,
+		PID:        pid,
+		BootID:     bootID,
+		StartTicks: startTicks,
+		// Display value only: identity comparison uses BootID+StartTicks.
 		StartedAt:     r.now().Add(-time.Duration(age * float64(time.Second))),
 		UptimeSeconds: uint32(age),
 	}, nil
+}
+
+// readBootID returns the kernel boot id.
+func (r *SystemdIdentityReader) readBootID() (string, error) {
+	content, err := r.files.ReadFile(bootIDPath)
+	if err != nil {
+		return "", fmt.Errorf("read the kernel boot id: %v", err)
+	}
+	bootID := strings.TrimSpace(string(content))
+	if bootID == "" {
+		return "", fmt.Errorf("the kernel boot id is empty")
+	}
+	return bootID, nil
 }
 
 // parseStartTicks extracts field 22 (starttime) of /proc/<pid>/stat. The
