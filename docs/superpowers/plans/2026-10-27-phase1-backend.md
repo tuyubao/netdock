@@ -700,9 +700,11 @@ Run: `git add deploy docs/operations && git commit -m "feat: harden local xray m
 - Produces: executable acceptance evidence only.
 - Consumes: the complete backend and Ubuntu deployment artifacts.
 
-- [ ] **Step 1: Build an isolated-port harness with cleanup traps**
+- [x] **Step 1: Build an isolated-port harness with cleanup traps**
 
 Refuse to run if selected ports are occupied; snapshot existing listeners/services; use a dedicated data directory and never touch existing proxy configuration.
+
+Implemented `tests/e2e/harness.sh` / `run.sh`: requires explicit `NETDOCK_E2E=1`, an absolute pinned binary, a 0700 temporary work directory, ephemeral ports, a listener snapshot, cleanup traps, and an explicit refusal of host-permission tests. The harness starts no service and changes no host state. Only the real-binary renderer/validation case was executed; the lifecycle/traffic/deployment cases are skipped until an isolated authorized host is available.
 
 - [ ] **Step 2: Port Phase 0.5 user and connection regressions**
 
@@ -730,9 +732,13 @@ Run: `go test -race ./... -count=1 && go vet ./... && go mod verify && shellchec
 
 Expected: all unit/integration/e2e tests pass; the report contains timestamps, commands, hashes, logs, known limitations, and cleanup verification.
 
-- [ ] **Step 8: Commit**
+Partial: unit/integration/race/vet/gofmt/mod verify and the static deployment checks pass; the real-binary validation case passes. ShellCheck is unavailable, and Steps 2-6 (real services, UID/netns/polkit) remain deferred to an isolated authorized host.
+
+- [x] **Step 8: Commit**
 
 Run: `git add tests/e2e docs/phase1/ACCEPTANCE_REPORT.md && git commit -m "test: verify phase1 backend end to end"`
+
+Partial acceptance evidence committed; full end-to-end and host-permission acceptance remains pending.
 
 ### Task 15: Documentation and Release Gate
 
