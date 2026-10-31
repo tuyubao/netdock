@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -70,6 +71,20 @@ type App struct {
 	httpServer  *http.Server
 	listener    net.Listener
 	nodeID      string
+	deps        RuntimeDeps
+}
+
+// RuntimeDeps injects alternate process implementations for an isolated
+// end-to-end test. Production composition leaves them zero and uses systemd.
+// The HTTP API can never influence these values.
+type RuntimeDeps struct {
+	// Controller observes/restarts the core process.
+	Controller core.ProcessController
+	// Identity observes the core process identity.
+	Identity traffic.ProcessIdentityProbe
+	// HealthServerName and HealthRootCAs configure the TLS canary trust.
+	HealthServerName string
+	HealthRootCAs    *x509.CertPool
 }
 
 // Config returns the validated immutable configuration the process runs with.
@@ -79,10 +94,17 @@ func (a *App) Config() Config { return a.cfg }
 // are opened during Run so a configuration error is distinct from a failed
 // runtime dependency.
 func NewApp(cfg Config) (*App, error) {
+	return NewAppWithDeps(cfg, RuntimeDeps{})
+}
+
+// NewAppWithDeps constructs the application with optional process
+// implementations. Only an in-process test composition may set them; the
+// production binary uses NewApp and therefore systemd.
+func NewAppWithDeps(cfg Config, deps RuntimeDeps) (*App, error) {
 	if err := cfg.normalizeAndValidate(); err != nil {
 		return nil, fmt.Errorf("bootstrap: invalid config: %w", err)
 	}
-	return &App{cfg: cfg, logger: slog.Default(), state: NewStartupState()}, nil
+	return &App{cfg: cfg, logger: slog.Default(), state: NewStartupState(), deps: deps}, nil
 }
 
 // Run starts the composed application, serves until the context is cancelled
@@ -175,13 +197,19 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	a.controller, err = process.NewSystemdController(process.ControllerConfig{})
-	if err != nil {
-		return err
+	a.controller = a.deps.Controller
+	if a.controller == nil {
+		a.controller, err = process.NewSystemdController(process.ControllerConfig{})
+		if err != nil {
+			return err
+		}
 	}
-	identity, err := process.NewSystemdIdentityReader(process.IdentityReaderConfig{})
-	if err != nil {
-		return err
+	identity := a.deps.Identity
+	if identity == nil {
+		identity, err = process.NewSystemdIdentityReader(process.IdentityReaderConfig{})
+		if err != nil {
+			return err
+		}
 	}
 	a.identity = identity
 	a.trafficDB = traffic.NewRepository(a.db)
@@ -226,7 +254,7 @@ func (a *App) composeStep(ctx context.Context) error {
 	if a.adapter != nil && a.checkpoint != nil {
 		a.worker, err = user.NewOperationWorker(user.WorkerConfig{
 			DB: a.db, Repo: a.users, Coordinator: a.coord, Checkpointer: a.checkpoint,
-			Adapter: a.adapter, ZeroSeeder: a.trafficDB, Logger: a.logger,
+			Adapter: a.adapter, Controller: a.controller, ZeroSeeder: a.trafficDB, Logger: a.logger,
 		})
 		if err != nil {
 			return err
@@ -249,7 +277,7 @@ func (a *App) composeStep(ctx context.Context) error {
 			Controller: a.controller, Version: versionProbe, AllowedVersions: xray.SupportedCoreVersions,
 			Users: a.adapter, Stats: a.adapter,
 			Listeners: &health.ProcListenerInspector{},
-			Canary:    health.NewTLSCanary(health.DefaultCanaryTimeout, "", nil),
+			Canary:    health.NewTLSCanary(health.DefaultCanaryTimeout, a.deps.HealthServerName, a.deps.HealthRootCAs),
 			Logger:    a.logger,
 		})
 		if err != nil {

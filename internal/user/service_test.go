@@ -561,32 +561,68 @@ func TestSuspendAndResumeCreateOperations(t *testing.T) {
 	}
 }
 
-// RESTART_CORE_DROP_ALL needs a controlled global restart, which is not part
-// of Task 7. The service must fail fast without touching the database.
-func TestRevokeRejectsRESTART_CORE_DROP_ALL(t *testing.T) {
+// RESTART_CORE_DROP_ALL queues a REMOVE that performs a controlled whole-core
+// restart instead of a HandlerService removal. The checkpoint still precedes
+// the restart, and all connections on the node are affected.
+func TestRevokeDropAllQueuesAControlledRestart(t *testing.T) {
 	e := newEnv(t)
 
 	op, err := e.service.Create(context.Background(), createReq("alice-secret-1"))
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := e.service.Revoke(context.Background(), credentialUserID(t, e.db, op.CredentialID), RevokeDropAll); !errors.Is(err, core.ErrUnsupported) {
-		t.Fatalf("Revoke(DROP_ALL) error = %v, want %v", err, core.ErrUnsupported)
+	if _, err := e.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce (ADD): %v", err)
 	}
-	var count int
-	if err := e.db.QueryRow(`SELECT COUNT(*) FROM runtime_user_operations`).Scan(&count); err != nil {
-		t.Fatalf("count operations: %v", err)
+	controller := &fakeController{calls: e.calls, adapter: e.adapter}
+	e.worker.controller = controller
+
+	operations, err := e.service.Revoke(context.Background(), credentialUserID(t, e.db, op.CredentialID), RevokeDropAll)
+	if err != nil {
+		t.Fatalf("Revoke(DROP_ALL): %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("%d operations after a rejected revoke, want only the original ADD", count)
+	if len(operations) != 1 || operations[0].RevokeMode != RevokeDropAll {
+		t.Fatalf("operations = %+v, want one REMOVE with RESTART_CORE_DROP_ALL", operations)
+	}
+	processed, err := e.worker.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce (DROP_ALL): %v", err)
+	}
+	if processed == nil || processed.State != OperationStateSucceeded {
+		t.Fatalf("processed = %+v, want SUCCEEDED", processed)
+	}
+	if controller.restartCount() != 1 {
+		t.Fatalf("restarts = %d, want 1", controller.restartCount())
+	}
+	for _, call := range e.calls.snapshot() {
+		if call == "remove_user" {
+			t.Fatal("RESTART_CORE_DROP_ALL used HandlerService RemoveUser")
+		}
+	}
+	calls := e.calls.snapshot()
+	renderAt, restartAt := -1, -1
+	for i, call := range calls {
+		if call == "validate" {
+			renderAt = i
+		}
+		if call == "restart" {
+			restartAt = i
+		}
+	}
+	if renderAt < 0 || restartAt < 0 || restartAt < renderAt {
+		t.Fatalf("calls = %v, want the checkpoint validation before the restart", calls)
+	}
+	if e.adapter.count("trojan-tls") != 0 {
+		t.Fatal("the runtime user survived the controlled restart")
 	}
 	var status string
 	if err := e.db.QueryRow(`SELECT status FROM users`).Scan(&status); err != nil {
 		t.Fatalf("read user: %v", err)
 	}
-	if status != "ACTIVE" {
-		t.Fatalf("user status = %s after a rejected revoke, want ACTIVE", status)
+	if status != "REVOKED" {
+		t.Fatalf("user status = %s, want REVOKED", status)
 	}
+	assertCredentialSync(t, e.db, "IN_SYNC", "UNVERIFIABLE", presentPtr(false))
 }
 
 func TestRotateReplacesTheSecretAndItsFingerprint(t *testing.T) {
@@ -662,4 +698,32 @@ func credentialUserID(t *testing.T, db *sql.DB, credentialID string) string {
 		t.Fatalf("read credential user: %v", err)
 	}
 	return userID
+}
+
+// fakeController performs the controlled restart used by drop-all tests and
+// simulates the core losing its dynamic users.
+type fakeController struct {
+	calls    *callLog
+	adapter  *fakeAdapter
+	mu       sync.Mutex
+	restarts int
+}
+
+func (c *fakeController) Status(context.Context) (core.ProcessStatus, error) {
+	return core.ProcessStatus{Running: true, PID: 4242}, nil
+}
+
+func (c *fakeController) Restart(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.restarts++
+	c.calls.add("restart")
+	c.adapter.clear()
+	return nil
+}
+
+func (c *fakeController) restartCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.restarts
 }

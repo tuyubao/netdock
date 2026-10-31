@@ -30,6 +30,7 @@ type OperationWorker struct {
 	coord        *coordination.Coordinator
 	checkpointer *config.Checkpointer
 	adapter      core.RuntimeUserManager
+	controller   core.ProcessController
 	zeroSeeder   ZeroCursorSeeder
 	logger       *slog.Logger
 	maxAttempts  int
@@ -62,6 +63,10 @@ type WorkerConfig struct {
 	Checkpointer *config.Checkpointer
 	// Adapter applies and observes the runtime mutations.
 	Adapter core.RuntimeUserManager
+	// Controller performs the controlled whole-core restart required by
+	// RESTART_CORE_DROP_ALL. It may be nil for deployments that only use
+	// REJECT_NEW; a drop-all operation then stays retryable.
+	Controller core.ProcessController
 	// ZeroSeeder seeds the known-zero traffic cursor before a runtime ADD.
 	// When nil, the seeding is skipped (no traffic accounting wired).
 	ZeroSeeder ZeroCursorSeeder
@@ -107,7 +112,8 @@ func NewOperationWorker(cfg WorkerConfig) (*OperationWorker, error) {
 	}
 	return &OperationWorker{
 		db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, checkpointer: cfg.Checkpointer,
-		adapter: cfg.Adapter, zeroSeeder: cfg.ZeroSeeder, logger: logger, maxAttempts: maxAttempts,
+		adapter: cfg.Adapter, controller: cfg.Controller, zeroSeeder: cfg.ZeroSeeder,
+		logger: logger, maxAttempts: maxAttempts,
 	}, nil
 }
 
@@ -210,9 +216,25 @@ func (w *OperationWorker) process(ctx context.Context, op *Operation) (*Operatio
 		}
 	}
 
-	// 2. Runtime mutation. already-exists and not-found are candidate
-	// successes: the fresh observation below decides.
-	if mutateErr := w.mutate(ctx, op); mutateErr != nil && !isCandidateSuccess(mutateErr) {
+	// 2. Runtime mutation. RESTART_CORE_DROP_ALL never calls RemoveUser: the
+	// checkpoint already excludes the user, and a controlled whole-core
+	// restart loads that configuration. A restart error is an unknown
+	// outcome; the fresh observation below decides.
+	if op.Kind == OperationKindRemove && op.RevokeMode == RevokeDropAll {
+		if w.controller == nil {
+			if markErr := w.markRetryable(ctx, lease, op, "RESTART_UNAVAILABLE",
+				"no process controller is configured for RESTART_CORE_DROP_ALL"); markErr != nil {
+				return nil, markErr
+			}
+			return nil, core.NewError(core.ErrUnavailable, "user.OperationWorker.process",
+				"RESTART_CORE_DROP_ALL requires a process controller")
+		}
+		if err := w.controller.Restart(ctx); err != nil {
+			w.logger.Warn("drop-all restart outcome is unknown; observing the runtime",
+				slog.String("node_id", op.NodeID), slog.String("operation_id", op.ID),
+				slog.String("error_class", errorClassName(err)))
+		}
+	} else if mutateErr := w.mutate(ctx, op); mutateErr != nil && !isCandidateSuccess(mutateErr) {
 		return w.mutationFailed(ctx, lease, op, mutateErr)
 	}
 	if err := w.transition(ctx, lease, op, OperationStateVerifying, SyncVerifying); err != nil {
@@ -510,8 +532,9 @@ func (w *OperationWorker) complete(ctx context.Context, lease *coordination.Leas
 		if err := w.repo.markCredentialSyncTx(ctx, tx, op.CredentialID, SyncInSync, VerifiedUnverifiable, &present, op.TargetGeneration, "", ""); err != nil {
 			return err
 		}
-		// A revoke completes when the observed removal happened.
-		if op.RevokeMode == RevokeRejectNew {
+		// A revoke completes when the observed removal happened, for both
+		// REJECT_NEW and the controlled RESTART_CORE_DROP_ALL.
+		if op.RevokeMode != "" {
 			var userID string
 			if err := tx.QueryRowContext(ctx,
 				`SELECT user_id FROM user_credentials WHERE id = ?`, op.CredentialID).Scan(&userID); err != nil {

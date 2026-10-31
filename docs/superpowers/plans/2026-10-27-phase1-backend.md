@@ -740,6 +740,8 @@ Run: `git add tests/e2e docs/phase1/ACCEPTANCE_REPORT.md && git commit -m "test:
 
 Partial acceptance evidence committed; full end-to-end and host-permission acceptance remains pending.
 
+**Task 14A progress note (2026-10-31):** Environment check (read-only) found: pinned v26.10.21 binary present and hashed, port 10085 free, ports 8080/18080 owned by existing nginx/docker-proxy, no xray/netdock units, no `netdock` user, root shell, ShellCheck absent, nftables untouched. Approved decisions: inject a real child-process controller/identity through `bootstrap.NewAppWithDeps`, implement controlled `RESTART_CORE_DROP_ALL`, run NetDock as an independent test process, and run 14A as root in temporary directories. Implemented prerequisites: `RuntimeDeps` injection (production still defaults to systemd) and the drop-all revoke path (checkpoint excludes the user, the worker performs a controlled restart instead of `RemoveUser`, unknown restart results are resolved by the fresh observation). Unit tests cover the restart ordering and user state; the full real E2E matrix (login/logout, Trojan data transfer, 64 MiB ledger, epoch restart, deployment/rollback, crash/restart) has **not** been executed yet and is not counted as PASS. Task 14B remains plan-only; no host nftables/systemd/polkit changes were made.
+
 ### Task 15: Documentation and Release Gate
 
 **Files:**

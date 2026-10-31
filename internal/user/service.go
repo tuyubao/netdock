@@ -190,19 +190,26 @@ func (s *Service) Resume(ctx context.Context, userID string) ([]*Operation, erro
 }
 
 // Revoke removes the user's credentials with the chosen removal policy and
-// queues one REMOVE operation per credential. RESTART_CORE_DROP_ALL is
-// rejected before any state changes: it needs a controlled global restart,
-// which is not implemented in this task.
+// queues one REMOVE operation per credential.
+//
+// REJECT_NEW uses HandlerService and keeps existing authenticated streams.
+// RESTART_CORE_DROP_ALL first checkpoints the recovery configuration without
+// the user, then performs a controlled whole-core restart; it drops every
+// connection on the node, not only the target user's, and is audited with
+// the requested mode.
 func (s *Service) Revoke(ctx context.Context, userID string, mode RevokeMode) ([]*Operation, error) {
 	const op = "user.Service.Revoke"
-	if mode == RevokeDropAll {
-		return nil, core.NewErrorf(core.ErrUnsupported, op,
-			"%s needs a controlled core restart and is not implemented in this task", RevokeDropAll)
-	}
-	if mode != RevokeRejectNew {
+	if mode != RevokeRejectNew && mode != RevokeDropAll {
 		return nil, core.NewErrorf(core.ErrInvalidArgument, op, "unknown revoke mode %q", mode)
 	}
-	return s.changeDesiredPresence(ctx, userID, false, userStatusRevoking, OperationKindRemove, RevokeRejectNew)
+	operations, err := s.changeDesiredPresence(ctx, userID, false, userStatusRevoking, OperationKindRemove, mode)
+	if err != nil {
+		return nil, err
+	}
+	s.audit(ctx, audit.OutcomeSuccess, "user.revoke", userID, map[string]any{
+		"user_id": userID, "result": string(mode),
+	})
+	return operations, nil
 }
 
 // Rotate replaces the secret of every credential of the user and queues one
