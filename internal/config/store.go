@@ -110,7 +110,10 @@ func (s *Store) Prepare(ctx context.Context, req PrepareRequest) (*PreparedRevis
 	sum := sha256.Sum256(req.Content)
 	digest := hex.EncodeToString(sum[:])
 	finalPath := filepath.Join(nodeDir, fmt.Sprintf("%s.g%d.%s.json", req.Kind.filePrefix(), req.Generation, digest))
-	tempPath := filepath.Join(nodeDir, tmpPrefix+ulid.Make().String())
+	// The real Xray validator infers the config format from the file
+	// extension (`run -test -c <path>`), so the candidate keeps the .json
+	// suffix it will have once published.
+	tempPath := filepath.Join(nodeDir, tmpPrefix+ulid.Make().String()+".json")
 
 	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, revisionFileMode)
 	if err != nil {

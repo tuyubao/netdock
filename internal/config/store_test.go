@@ -861,3 +861,19 @@ func TestRevokedUserIsAbsentFromTheRuntimeFile(t *testing.T) {
 		t.Fatal("the revoked user survived in the runtime file")
 	}
 }
+
+// TestPrepareNamesTheCandidateWithAJSONExtension pins the fix for the real
+// Xray validator: `run -test -c <path>` infers the format from the extension,
+// so the candidate temp file must end in .json.
+func TestPrepareNamesTheCandidateWithAJSONExtension(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	store := newStore(t, db)
+	prepared := prepare(t, store, 1)
+	if filepath.Ext(prepared.TempPath) != ".json" {
+		t.Fatalf("candidate path %q does not end in .json", prepared.TempPath)
+	}
+	if !strings.HasPrefix(filepath.Base(prepared.TempPath), ".tmp-") {
+		t.Fatalf("candidate %q is not marked as a temp file", prepared.TempPath)
+	}
+}
