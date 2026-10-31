@@ -67,6 +67,9 @@ type Store struct {
 	// failure and prove the rollback and recovery behavior. It is nil in
 	// production.
 	testHookBeforeCommit func() error
+	// testHookRuntimeWrite runs before the runtime mirror is written; tests
+	// use it to prove a failure never reports the revision as effective.
+	testHookRuntimeWrite func() error
 }
 
 // NewStore returns a revision store rooted at cfg.Dir.

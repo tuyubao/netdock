@@ -136,7 +136,7 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 		return nil, ErrDeploymentInProgress
 	}
 	if req.ExpectedActiveHash != "" {
-		hash, exists, err := s.store.ActiveHash(req.NodeID)
+		hash, exists, err := s.store.RuntimeHash(req.NodeID)
 		if err != nil {
 			return nil, err
 		}

@@ -48,12 +48,30 @@ func (s *Store) CurrentRuntimePath() string {
 	return filepath.Join(s.dir, runtimeDirName, "current.json")
 }
 
+// RuntimeHash returns the digest of the stable runtime file Xray loads.
+func (s *Store) RuntimeHash(nodeID string) (string, bool, error) {
+	content, err := os.ReadFile(s.CurrentRuntimePath())
+	if os.IsNotExist(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, core.NewErrorf(core.ErrUnavailable, "config.Store.RuntimeHash", "read the runtime file: %v", err)
+	}
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:]), true, nil
+}
+
 // writeRuntimeFile atomically mirrors the published content into the runtime
 // file Xray loads (per-node and the stable current alias). Recovery
 // checkpoints and release deployments both use it, so a restart always loads
 // the latest checkpointed desired state, including revoked users removed.
 func (s *Store) writeRuntimeFile(nodeID, sourcePath string) error {
 	const op = "config.Store.writeRuntimeFile"
+	if s.testHookRuntimeWrite != nil {
+		if err := s.testHookRuntimeWrite(); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "runtime publication failed: %v", err)
+		}
+	}
 	content, err := os.ReadFile(sourcePath)
 	if err != nil {
 		return core.NewErrorf(core.ErrUnavailable, op, "read the published revision: %v", err)

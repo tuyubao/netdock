@@ -744,6 +744,8 @@ Partial acceptance evidence committed; full end-to-end and host-permission accep
 
 **Runtime configuration decision (2026-10-31):** The missing Xray configuration-path mapping was resolved with a stable runtime file. `Store.RuntimePath(node)` and `Store.CurrentRuntimePath()` (`<store>/runtime/<node>.json` and `.../current.json`, mode 0600) are atomically written (temp, fsync, rename, directory fsync) by recovery checkpoints, release activations, rollback restores, and idempotent replays. The Xray unit must load `-c /var/lib/netdock/config/runtime/current.json`; `active/` and generation-manifest revision files remain immutable audit artifacts. The runtime model has tests; the E2E stages still have not been executed.
 
+**Task 14A E2E-1 completion (2026-10-31):** Runtime consistency was hardened: `Store.RuntimeHash` exposes the digest Xray loads; an injected runtime-write failure rolls back the activation and a retry converges; external tampering changes the observed hash and deployment recovery refuses the unknown content without overwriting the archive; a revoked user is absent from the runtime file; deployment/recovery now compare the runtime hash. The isolated real-process stage E2E-1 passed with real NetDock and v26.10.21 Xray child processes (owner-verified PIDs, `ss`-proven listeners, admin CLI bootstrap, Secure-cookie login/CSRF/logout, live/ready 200, Xray-down readiness 503 with management login/read-only still available, SIGTERM graceful exit and port cleanup). E2E-2/3/4 remain unexecuted and are not counted as passing; Task 14B remains plan-only.
+
 ### Task 15: Documentation and Release Gate
 
 **Files:**

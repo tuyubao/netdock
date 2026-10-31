@@ -100,7 +100,7 @@ func TestRecoverCrashBeforeApplyRejects(t *testing.T) {
 func TestRecoverUnknownActiveContentDegradesWithoutOverwrite(t *testing.T) {
 	e := newEnv(t)
 	createOpenDeployment(t, e, StateApplying, contentB, true)
-	if err := os.WriteFile(e.store.ActivePath("node-1"), []byte("unknown-content"), 0o600); err != nil {
+	if err := os.WriteFile(e.store.CurrentRuntimePath(), []byte("unknown-content"), 0o600); err != nil {
 		t.Fatalf("overwrite active file: %v", err)
 	}
 	if _, err := e.service.Recover(context.Background(), "node-1"); err == nil {
@@ -113,8 +113,15 @@ func TestRecoverUnknownActiveContentDegradesWithoutOverwrite(t *testing.T) {
 	if state != "DEGRADED" {
 		t.Fatalf("state = %s, want DEGRADED", state)
 	}
-	if got := e.activeContent(t); got != "unknown-content" {
-		t.Fatalf("active content = %q, want the unknown file untouched", got)
+	runtime, err := os.ReadFile(e.store.CurrentRuntimePath())
+	if err != nil {
+		t.Fatalf("read runtime: %v", err)
+	}
+	if string(runtime) != "unknown-content" {
+		t.Fatalf("runtime content = %q, want the tampered file untouched", runtime)
+	}
+	if got := e.activeContent(t); got != contentB {
+		t.Fatalf("active archive = %q, want it unchanged by the runtime conflict", got)
 	}
 }
 

@@ -45,7 +45,7 @@ func (s *Service) Recover(ctx context.Context, nodeID string) (*Deployment, erro
 	if err != nil {
 		return nil, err
 	}
-	activeHash, activeExists, err := s.store.ActiveHash(nodeID)
+	activeHash, activeExists, err := s.store.RuntimeHash(nodeID)
 	if err != nil {
 		return nil, err
 	}

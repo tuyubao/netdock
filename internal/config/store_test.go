@@ -12,6 +12,7 @@ import (
 
 	"netdock/internal/coordination"
 	"netdock/internal/core"
+	"netdock/internal/core/xray"
 	"netdock/internal/database"
 )
 
@@ -709,5 +710,154 @@ func TestActivateMirrorsTheRuntimeConfiguration(t *testing.T) {
 		if info.Mode().Perm() != 0o600 {
 			t.Fatalf("runtime mode = %o, want 600", info.Mode().Perm())
 		}
+	}
+}
+
+func TestRuntimeHashMatchesThePublishedContent(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	store := newStore(t, db)
+	lease := newLease(t, db, "node-1")
+	setGeneration(t, db, "node-1", 1)
+	prepared := prepare(t, store, 1)
+	if _, err := store.Activate(context.Background(), lease, prepared); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	digest, exists, err := store.RuntimeHash("node-1")
+	if err != nil || !exists {
+		t.Fatalf("RuntimeHash: exists=%v err=%v", exists, err)
+	}
+	if digest != prepared.SHA256 {
+		t.Fatalf("runtime hash = %s, want the published %s", digest, prepared.SHA256)
+	}
+}
+
+// A runtime write failure must not report the revision as effective. The
+// failed transaction rolls back; a retry converges the database and runtime.
+func TestRuntimeWriteFailureDoesNotActivate(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	store := newStore(t, db)
+	lease := newLease(t, db, "node-1")
+	setGeneration(t, db, "node-1", 1)
+	prepared := prepare(t, store, 1)
+
+	t.Cleanup(func() { store.testHookRuntimeWrite = nil })
+	store.testHookRuntimeWrite = func() error { return errors.New("injected runtime failure") }
+	if _, err := store.Activate(context.Background(), lease, prepared); err == nil {
+		t.Fatal("Activate succeeded despite the runtime write failure")
+	}
+	var active int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM config_revisions WHERE state='ACTIVE'`).Scan(&active); err != nil {
+		t.Fatalf("count revisions: %v", err)
+	}
+	if active != 0 {
+		t.Fatalf("%d ACTIVE revisions survived the failed runtime write", active)
+	}
+	if _, exists, err := store.RuntimeHash("node-1"); err != nil || exists {
+		t.Fatalf("runtime exists=%v err=%v after the failed write, want absent", exists, err)
+	}
+
+	// Retry (crash convergence): the orphaned final file is reused, the
+	// runtime is written, and the DB becomes consistent.
+	store.testHookRuntimeWrite = nil
+	if _, err := store.Activate(context.Background(), lease, prepared); err != nil {
+		t.Fatalf("retry Activate: %v", err)
+	}
+	digest, exists, err := store.RuntimeHash("node-1")
+	if err != nil || !exists || digest != prepared.SHA256 {
+		t.Fatalf("runtime after retry = %s/%v/%v", digest, exists, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM config_revisions WHERE state='ACTIVE'`).Scan(&active); err != nil {
+		t.Fatalf("count revisions: %v", err)
+	}
+	if active != 1 {
+		t.Fatalf("%d ACTIVE revisions after retry, want 1", active)
+	}
+}
+
+// External tampering of the runtime file changes its hash; deployment
+// recovery compares this hash and must not trust the file.
+func TestRuntimeTamperingChangesTheObservedHash(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	store := newStore(t, db)
+	lease := newLease(t, db, "node-1")
+	setGeneration(t, db, "node-1", 1)
+	prepared := prepare(t, store, 1)
+	if _, err := store.Activate(context.Background(), lease, prepared); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	if err := os.WriteFile(store.CurrentRuntimePath(), []byte("{\"tampered\":true}\n"), 0o600); err != nil {
+		t.Fatalf("tamper runtime: %v", err)
+	}
+	digest, exists, err := store.RuntimeHash("node-1")
+	if err != nil || !exists {
+		t.Fatalf("RuntimeHash: exists=%v err=%v", exists, err)
+	}
+	if digest == prepared.SHA256 {
+		t.Fatal("the tampered runtime hash still matches the published content")
+	}
+}
+
+// A revoked user must be absent from the runtime file Xray loads on restart.
+func TestRevokedUserIsAbsentFromTheRuntimeFile(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	store := newStore(t, db)
+	lease := newLease(t, db, "node-1")
+	renderer := xray.NewRenderer()
+	makeConfig := func(includeUser bool) []byte {
+		users := []core.DesiredUser{}
+		if includeUser {
+			users = append(users, core.DesiredUser{
+				RuntimeKey: "nd:revoked", Enabled: true,
+				Credential: core.CredentialMaterial{Protocol: core.ProtocolTrojan, Secret: "revoked-secret"},
+			})
+		}
+		rendered, err := renderer.Render(core.DesiredConfig{Inbounds: []core.DesiredInbound{{
+			Tag: "trojan-tls", Protocol: core.ProtocolTrojan, ListenAddress: "127.0.0.1", Port: 18443,
+			Enabled: true,
+			TLS:     core.TLSConfig{Enabled: true, CertificatePath: "/tmp/cert.pem", KeyPath: "/tmp/key.pem"},
+			Users:   users,
+		}}})
+		if err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		return rendered.Content
+	}
+	setGeneration(t, db, "node-1", 1)
+	first, err := store.Prepare(context.Background(), PrepareRequest{
+		NodeID: "node-1", Generation: 1, Kind: KindRecovery, Content: makeConfig(true),
+	})
+	if err != nil {
+		t.Fatalf("Prepare first: %v", err)
+	}
+	if _, err := store.Activate(context.Background(), lease, first); err != nil {
+		t.Fatalf("Activate first: %v", err)
+	}
+	runtime, err := os.ReadFile(store.CurrentRuntimePath())
+	if err != nil {
+		t.Fatalf("read runtime: %v", err)
+	}
+	if !strings.Contains(string(runtime), "nd:revoked") {
+		t.Fatal("the runtime file does not contain the initial user")
+	}
+	setGeneration(t, db, "node-1", 2)
+	second, err := store.Prepare(context.Background(), PrepareRequest{
+		NodeID: "node-1", Generation: 2, Kind: KindRecovery, Content: makeConfig(false),
+	})
+	if err != nil {
+		t.Fatalf("Prepare second: %v", err)
+	}
+	if _, err := store.Activate(context.Background(), lease, second); err != nil {
+		t.Fatalf("Activate second: %v", err)
+	}
+	runtime, err = os.ReadFile(store.CurrentRuntimePath())
+	if err != nil {
+		t.Fatalf("read runtime after revoke: %v", err)
+	}
+	if strings.Contains(string(runtime), "nd:revoked") || strings.Contains(string(runtime), "revoked-secret") {
+		t.Fatal("the revoked user survived in the runtime file")
 	}
 }
