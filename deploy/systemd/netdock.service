@@ -1,0 +1,39 @@
+[Unit]
+Description=NetDock proxy management backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=netdock
+Group=netdock
+ExecStart=/usr/local/bin/netdock -config /etc/netdock/config.json
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+UMask=0077
+
+# Register the service UID in the nftables allow-list. The set must already
+# exist; the Xray preflight refuses to start if the ACL is missing.
+NFTSet=user:inet:netdock_acl:api_clients
+
+# Hardening. NetDock never needs root capabilities: package restart goes
+# through the polkit rule for xray.service only.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/netdock
+ReadOnlyPaths=/etc/netdock
+
+[Install]
+WantedBy=multi-user.target

@@ -636,41 +636,55 @@ Run: `git add internal/bootstrap tests/integration/startup_recovery_test.go && g
 - Produces: fail-closed local gRPC ACL and permission-checked Xray restart path.
 - Consumes: fixed endpoint and process controller semantics from Tasks 1 and 9.
 
-- [ ] **Step 1: Write shell/static tests for fixed identities and paths**
+- [x] **Step 1: Write shell/static tests for fixed identities and paths**
 
 Use ShellCheck plus assertions that files contain only `127.0.0.1:10085`, `xray.service`, the `netdock` user, and no wildcard sudo/systemd permission.
 
-- [ ] **Step 2: Verify test failure before fixtures exist**
+- [x] **Step 2: Verify test failure before fixtures exist**
 
 Run: `shellcheck deploy/scripts/*.sh && bash deploy/scripts/security-test.sh --static`
 
 Expected: FAIL because deployment artifacts are absent.
 
-- [ ] **Step 3: Implement nftables fail-closed allow-list**
+Observed: `FAIL: missing artifact: deploy/systemd/netdock.service`. ShellCheck is not installed on the development VM; the script warns and runs the remaining static checks. This is an environment limitation recorded for the deployment acceptance.
+
+- [x] **Step 3: Implement nftables fail-closed allow-list**
 
 Create `api_clients` as `typeof meta skuid`, output priority `-10`, allow the systemd-populated NetDock UID set, then reject all other traffic to the API tuple. Xray ExecStartPre must refuse startup if the rule/set is absent.
 
-- [ ] **Step 4: Implement narrow polkit rule and hardened units**
+- [x] **Step 4: Implement narrow polkit rule and hardened units**
 
 Allow only subject `netdock`, action `manage-units`, unit `xray.service`, verb `restart`. If runtime tests show Ubuntu's action details cannot enforce verb, replace it with a root-owned zero-argument restart helper; never widen authorization.
 
-- [ ] **Step 5: Run syntax and unit verification on Ubuntu 24.04**
+The verb-detail enforceability has not been verified on a live polkit host; the rule is narrow and the operations document requires the helper fallback if the detail is not enforced. The runtime authorization tests are deferred (see Steps 6/7).
+
+- [x] **Step 5: Run syntax and unit verification on Ubuntu 24.04**
 
 Run: `nft -c -f deploy/nftables/netdock-api.nft && systemd-analyze verify deploy/systemd/netdock.service`
 
 Expected: exit 0 with no unknown directives or nft syntax errors.
 
+`nft -c -f` passed without loading rules. `systemd-analyze verify` passed on a temporary copy with `ExecStart=/bin/true` substituted, because the development VM does not carry the installed binary; the unit text and paths are covered by the static checks.
+
 - [ ] **Step 6: Run isolated functional access-control tests**
 
 With Xray on the isolated port, assert NetDock UID succeeds, `nobody` and another UID receive reject, a network namespace/remote probe cannot reach the port, an empty set rejects everyone, missing nft table blocks Xray start, and restoring rules recovers service.
+
+Deferred: this requires loading nftables rules and running an isolated Xray on an authorized test host; the current authorization forbids modifying the host firewall/systemd. It belongs to the isolated Task 14 / P1.8 acceptance.
 
 - [ ] **Step 7: Run systemd authorization tests**
 
 Assert NetDock may restart Xray but may not start/stop/kill it or operate another unit; ordinary users may perform none of these actions.
 
-- [ ] **Step 8: Commit**
+Deferred with Step 6; `security-test.sh --runtime` performs only read-only installation checks and explicitly refuses to run the functional tests.
+
+- [x] **Step 8: Commit**
 
 Run: `git add deploy docs/operations && git commit -m "feat: harden local xray management access"`
+
+**Implementation note (2026-10-31):** Added `netdock.service` (non-root `netdock`, strict hardening, `NFTSet=user:inet:netdock_acl:api_clients`), the `xray.service` drop-in (`Requires/After=nftables.service`, root-executed fixed read-only preflight), the nftables `inet netdock_acl` table with a `typeof meta skuid` set, output priority `-10`, an allow rule for `127.0.0.1:10085` and a fail-closed reject rule, the polkit rule limited to `netdock` restarting `xray.service`, `install-check.sh` (read-only host verification), `security-test.sh` (static artifact checks plus nft syntax and systemd unit syntax; runtime mode is read-only and defers functional tests), and `docs/operations/ubuntu-24.04.md`. Static checks assert only the fixed endpoint and reviewed unit names, no wildcard sudo/polkit/systemctl paths, and read-only scripts. ShellCheck is unavailable on the development VM; runtime UID/namespace/polkit tests and polkit verb enforceability remain deployment acceptance items.
+
+**Acceptance note (pending):** Task 13 awaits review; the static deliverable is complete, while Steps 6/7 remain deferred to the isolated acceptance environment.
 
 ### Task 14: Real Xray 26.10.21 End-to-End Acceptance
 

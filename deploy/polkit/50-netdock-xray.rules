@@ -1,0 +1,12 @@
+// Allow only the netdock service user to restart xray.service through
+// systemd's D-Bus API. Every other unit, verb and subject falls back to the
+// default polkit policy (administrator authentication); this rule never
+// returns NO and never widens another action.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "netdock" &&
+        action.lookup("unit") === "xray.service" &&
+        action.lookup("verb") === "restart") {
+        return polkit.Result.YES;
+    }
+});

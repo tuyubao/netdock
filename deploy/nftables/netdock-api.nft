@@ -1,0 +1,18 @@
+# NetDock local Xray management ACL (Task 13).
+#
+# The set is populated by systemd's NFTSet= directive with the UID of the
+# netdock service. An empty set rejects everyone: the rule is fail-closed.
+# Only the fixed loopback management tuple is filtered; all other host traffic
+# is untouched. Load with: nft -f /etc/nftables.d/netdock-api.nft
+table inet netdock_acl {
+    set api_clients {
+        typeof meta skuid
+    }
+
+    chain output {
+        type filter hook output priority -10; policy accept;
+
+        ip daddr 127.0.0.1 tcp dport 10085 meta skuid @api_clients accept
+        ip daddr 127.0.0.1 tcp dport 10085 meta skuid != @api_clients reject
+    }
+}
