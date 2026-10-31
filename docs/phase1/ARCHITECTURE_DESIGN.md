@@ -947,3 +947,17 @@ NetDock 异常退出不得停止 Xray；两个 systemd unit 不设置相互 `Par
 5. Xray V1 严格锁定 `26.10.21`，升级必须重新执行兼容性与 Phase 0.5 回归测试。
 
 本修订版补齐 epoch 完整性字段、首次采集分类、统一 mutation lease/fencing、崩溃矩阵及 Ubuntu 24.04 本地访问控制方案。下一步允许生成详细实施计划，仍不得自动开始编码。
+
+
+## 实施状态与偏差（2026-10-31）
+
+- Phase 1 实际交付 Trojan+TLS 与 VLESS+TLS；VLESS+REALITY 未实现，不得宣称支持。
+- `DEGRADED` 已实现 mutation 门禁：发布与用户写操作被拒绝，只读诊断和
+  `/health/live` 保持可用；启动 checkpoint 不覆盖 DEGRADED 节点的未知 runtime。
+- 逻辑 reset 仅实现内部 `traffic.CycleService`，无 HTTP/CLI 公共入口；不作为
+  Phase 1 公开接口，详见 Release Checklist。
+- E2E-3 A–D PASS；E2E-4 部署/回滚/DEGRADED 矩阵与 seeded 崩溃恢复 PASS。
+  真实 SIGKILL 后立即恢复受持久化 deployment lease 阻塞；任意垃圾 PEM 内容不会被
+  `xray run -test` 拒绝。两项为 release blocker，不得伪报 ACTIVE/PASS。
+- Task 14B（宿主 systemd/nftables/polkit 权限验收）在当前开发 VM 上 BLOCKED；
+  未执行任何宿主权限修改。

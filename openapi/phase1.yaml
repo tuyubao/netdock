@@ -12,9 +12,11 @@ info:
     Health semantics: /health/live reports process liveness only and must be
     the endpoint a reverse proxy or orchestrator uses to decide whether the
     management listener stays reachable. /health/ready is an informational
-    readiness signal (core process, observed allowed version, StatsService);
-    a false readiness value never mutates database state and must not gate
-    the management listener, so a core outage cannot cut off administration.
+    readiness signal that requires startup completion, healthy workers, a
+    writable database, a known core process/identity, the allowed observed
+    version, and a responding StatsService; a false readiness value never
+    mutates database state and must not gate the management listener, so a
+    core outage cannot cut off administration.
     Session cookies are HttpOnly, SameSite=Strict, Path=/, and Secure is
     mandatory outside local development (the API refuses to start with a
     non-Secure session cookie unless explicitly allowed for tests). TLS may
@@ -31,7 +33,7 @@ paths:
         "200": { description: The process is alive }
   /health/ready:
     get:
-      summary: Readiness (core process, version, StatsService)
+      summary: Readiness (startup, workers, database, core identity/version, StatsService)
       responses:
         "200":
           description: Ready
@@ -144,8 +146,27 @@ paths:
     post: { summary: Resume a user, security: [{ sessionCookie: [], csrfToken: [] }], responses: { "202": { description: Operation queued } } }
   /api/v1/users/{id}/revoke:
     post:
-      summary: Revoke a user; RESTART_CORE_DROP_ALL is rejected in Phase 1
+      summary: Revoke a user (REJECT_NEW or RESTART_CORE_DROP_ALL)
+      description: >
+        REJECT_NEW is the default: existing authenticated connections may
+        continue and new connections with the credential are rejected.
+        RESTART_CORE_DROP_ALL first excludes the credential from the recovery
+        configuration and restarts the whole Xray process, disconnecting every
+        connection on that node, not only the target user. Callers must treat
+        the second mode as a node-wide disruptive operation.
       security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode:
+                  type: string
+                  enum: [REJECT_NEW, RESTART_CORE_DROP_ALL]
+                  default: REJECT_NEW
       responses:
         "202": { description: Operation queued }
         "400": { description: Unsupported revoke mode }

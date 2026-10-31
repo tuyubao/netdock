@@ -188,9 +188,8 @@ on a new connection; NetDock (pid=1659696) exited with termination=SIGTERM;
 ports 10085 and the ephemeral ports were released; no test processes remained.
 **Task 14A E2E-2 功能与 E2E harness 进程安全均已通过 Codex 只读复核。**
 
-Boundaries preserved: E2E-3 and E2E-4 remain unexecuted; Task 14B remains
-unexecuted. No production VPS was contacted and no systemd, nftables, polkit
-or firewall change was made.
+Boundaries preserved: no production VPS was contacted and no systemd,
+nftables, polkit or firewall change was made.
 
 | Item | Status |
 |---|---|
@@ -198,9 +197,65 @@ or firewall change was made.
 | Runtime consistency (hash, failure, crash convergence, tamper, revoked user) | **PASS** (unit tests) |
 | Real-binary renderer `run -test` | **PASS** |
 | E2E-2 user lifecycle/Trojan (REJECT_NEW, RESTART_CORE_DROP_ALL, runtime exclusion) | **PASS — Task 14A E2E-2 功能与 E2E harness 进程安全均已通过 Codex 只读复核** |
-| E2E-2 64 MiB traffic accuracy | **NOT EXECUTED** (belongs to E2E-3) |
-| E2E-3 traffic/epoch restart | **NOT EXECUTED** |
-| E2E-4 deployment/rollback/crash | **NOT EXECUTED** |
-| Task 14B host permissions | **NOT EXECUTED** |
+| E2E-2 64 MiB traffic accuracy | **PASS** (E2E-3 A) |
+| E2E-3 traffic/epoch restart | **PASS** (A–D; commit `99db971`) |
+| E2E-4 deployment/rollback/DEGRADED | **PARTIAL — deployment matrix and seeded crash recovery PASS; true SIGKILL immediate recovery and arbitrary garbage PEM validation are BLOCKED** |
+| DEGRADED blocks later mutations | **PASS** (E2E-4) |
+| Logical reset / usage cycle public entry | **LIMITATION — internal CycleService only, no HTTP/CLI entry; unit-tested, not counted as E2E** |
+| Task 14B host permissions | **BLOCKED — host is not a proven disposable VM and has no snapshot/console evidence** |
 
 ShellCheck remains unavailable. No host nftables/systemd/polkit changes were made.
+
+
+## E2E-3 execution (2026-10-31, isolated development VM)
+
+Command: `NETDOCK_E2E=1 NETDOCK_XRAY_BINARY=/tmp/netdock-task6-xray.YqIof1/extracted/xray go test -tags e2e ./tests/e2e/cases -run '^TestStage3TrafficLedgerAndEpochLifecycle$' -count=1 -v -timeout 15m` — **PASS** (68.6s).
+
+- A: exactly 67,108,864 bytes sent/received each direction; StatsService and
+  `usage_ledger` 67,108,864 each; `KNOWN_ZERO_NEW_USER`; no gap.
+- B: graceful NetDock-only restart kept the Xray identity; downtime traffic
+  2,097,152/方向 was ledgered once; the same epoch was reopened; cursor
+  69,206,016/方向; no gap.
+- C: Xray restart while NetDock was down produced a new identity and a new
+  `DISCOVERED` epoch; the new process's 3,145,728/方向 first counter became an
+  `UNKNOWN_TAKEOVER` baseline with no ledger delta; a `COLLECTOR_PAUSED` gap
+  ran from the old last sample to the new epoch open; subsequent 2,097,152/方向
+  was ledgered once; `StatsService = new-epoch ledger + unledgered baseline`.
+- D: repeated samples with unchanged counters appended nothing; idempotency
+  keys were unique; NetDock/Xray restart replay did not duplicate.
+- `usage_cycles` had 0 rows because no production logical-reset entry exists;
+  no direct SQL was used to fake the reset acceptance.
+- Safety: no direct cursor/ledger/epoch/gap writes; all signals through the
+  verified Registry/supervisor and pidfd; 10085 serialized; cleanup released
+  all ports and left no processes.
+
+## E2E-4 execution (2026-10-31, isolated development VM)
+
+Command: `go test -tags e2e ./tests/e2e/cases -run '^TestStage4' -count=1 -v -timeout 15m` — **PASS** (80.3s for the three Stage4 tests).
+
+PASS coverage: baseline ACTIVE publish; 401/403/400 contracts; invalid
+`tls_json`; unreadable certificate path → REJECTED/VALIDATION_FAILED without
+restart; bind failure → ROLLED_BACK/HEALTH_FAILED with previous runtime
+restored; untrusted canary certificate → ROLLED_BACK with the canary layer
+failing; corrupted previous revision → DEGRADED/ROLLBACK_REVISION_UNVERIFIED
+without overwriting unknown content; DEGRADED blocks publish and all five user
+mutations while read-only APIs remain available; persistence consistency and
+no double ACTIVE. Seeded persisted-state recovery covers VALIDATING, READY,
+APPLYING-before-activation, activation-interior, VERIFYING and ROLLING_BACK,
+with audit/revision immutability checks.
+
+BLOCKED, not counted as PASS:
+
+1. True SIGKILL after a real controlled restart leaves the five-minute
+   deployment lease owned by the dead process; an immediate restart cannot
+   acquire it and stays APPLYING/non-ready. It does not misreport ACTIVE.
+   `TestStage4TrueCrashLeaseRecoveryBlocker` records this. Unblock requires a
+   reviewed stale-lease takeover/liveness policy with fencing and audit.
+2. Xray v26 `run -test` accepts empty/plain/invalid PEM content and
+   mismatched certificate/key pairs as Configuration OK. E2E covers the
+   unreadable-path rejection; arbitrary garbage PEM content rejection requires
+   extending the product validator and is not claimed.
+
+The true-crash immediate recovery and the arbitrary-PEM validation are
+release blockers; seeded-state recovery is not misrepresented as true crash
+convergence.

@@ -100,3 +100,19 @@ start/stop/kill denial) require an isolated authorized host with a real Xray
 binary and must run there (Task 14 / P1.8). Do not run them against
 production. The repository's `security-test.sh --runtime` performs only the
 read-only install check and explicitly defers those tests.
+
+
+## Task 14B blocked evidence (2026-10-31)
+
+The current host is a KVM/QEMU development VM, not a proven dedicated disposable
+acceptance host. It has 63 days uptime, 11 Docker containers, active
+nginx/apache2/HAProxy/keepalived/MariaDB/PostgreSQL/Redis/BIND/NetBird/NFS,
+126 TCP listeners, and root/password SSH. No snapshot, tested restore path or
+out-of-band console evidence was found; `/etc/nftables.conf` contains
+`flush ruleset`; there are no `netdock`/`xray` units and no NetDock polkit rule.
+The harness explicitly refuses host-permission tests.
+
+Task 14B remains BLOCKED until a different dedicated disposable Ubuntu 24.04
+host, a tested snapshot/restore procedure, an out-of-band console, explicit
+authorization, a complete cleanup plan and an implemented 14B harness are
+provided. No systemd/nftables/polkit/firewall/user change was made.
