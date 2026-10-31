@@ -30,6 +30,7 @@ type OperationWorker struct {
 	coord        *coordination.Coordinator
 	checkpointer *config.Checkpointer
 	adapter      core.RuntimeUserManager
+	zeroSeeder   ZeroCursorSeeder
 	logger       *slog.Logger
 	maxAttempts  int
 
@@ -38,6 +39,15 @@ type OperationWorker struct {
 	afterCheckpoint func() error
 	afterMutate     func() error
 	afterVerify     func() error
+}
+
+// ZeroCursorSeeder seeds the known-zero traffic cursor of a brand-new user
+// before its runtime AddUser, so the first observed counter is fully
+// countable. The traffic package implements it (Task 8); it is an optional
+// seam so the user package never depends on the traffic package.
+type ZeroCursorSeeder interface {
+	// SeedKnownZeroUser must be idempotent.
+	SeedKnownZeroUser(ctx context.Context, nodeID, runtimeKey string) error
 }
 
 // WorkerConfig configures an OperationWorker.
@@ -52,6 +62,9 @@ type WorkerConfig struct {
 	Checkpointer *config.Checkpointer
 	// Adapter applies and observes the runtime mutations.
 	Adapter core.RuntimeUserManager
+	// ZeroSeeder seeds the known-zero traffic cursor before a runtime ADD.
+	// When nil, the seeding is skipped (no traffic accounting wired).
+	ZeroSeeder ZeroCursorSeeder
 	// Logger receives operation events without credential material.
 	Logger *slog.Logger
 	// MaxAttempts bounds the retries before an operation ends FAILED. Zero
@@ -94,7 +107,7 @@ func NewOperationWorker(cfg WorkerConfig) (*OperationWorker, error) {
 	}
 	return &OperationWorker{
 		db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, checkpointer: cfg.Checkpointer,
-		adapter: cfg.Adapter, logger: logger, maxAttempts: maxAttempts,
+		adapter: cfg.Adapter, zeroSeeder: cfg.ZeroSeeder, logger: logger, maxAttempts: maxAttempts,
 	}, nil
 }
 
@@ -173,6 +186,26 @@ func (w *OperationWorker) process(ctx context.Context, op *Operation) (*Operatio
 	}
 	if w.afterCheckpoint != nil {
 		if err := w.afterCheckpoint(); err != nil {
+			return nil, err
+		}
+	}
+
+	// 1b. Seed the known-zero traffic cursor before the runtime mutation:
+	// the first counter of the new user must be fully countable. A failed
+	// seed aborts the mutation.
+	if w.zeroSeeder != nil && (op.Kind == OperationKindAdd || op.Kind == OperationKindReplace) {
+		cred, err := w.repo.FindCredential(ctx, op.CredentialID)
+		if err != nil {
+			return nil, err
+		}
+		if err := w.zeroSeeder.SeedKnownZeroUser(ctx, op.NodeID, cred.RuntimeKey); err != nil {
+			w.logger.Warn("operation zero-cursor seeding failed",
+				slog.String("node_id", op.NodeID),
+				slog.String("operation_id", op.ID),
+				slog.String("error_class", errorClassName(err)))
+			if markErr := w.markRetryable(ctx, lease, op, "SEED_FAILED", err.Error()); markErr != nil {
+				return nil, markErr
+			}
 			return nil, err
 		}
 	}

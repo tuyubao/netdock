@@ -683,3 +683,78 @@ func TestCheckpointSuccessWithFailedMutationStaysRecoverable(t *testing.T) {
 		t.Fatalf("%d recovery revisions after the retry, want still 1", revisions)
 	}
 }
+
+// recordingSeeder records the seeding calls of the worker.
+type recordingSeeder struct {
+	calls *callLog
+	err   error
+	keys  []string
+}
+
+func (s *recordingSeeder) SeedKnownZeroUser(_ context.Context, _ string, runtimeKey string) error {
+	s.calls.add("seed_zero")
+	s.keys = append(s.keys, runtimeKey)
+	return s.err
+}
+
+// TestWorkerSeedsTheZeroCursorBeforeTheRuntimeAdd pins the Task 8 seam: the
+// seeder runs after the checkpoint and before AddRuntimeUser, so the first
+// counter of the new user is fully countable.
+func TestWorkerSeedsTheZeroCursorBeforeTheRuntimeAdd(t *testing.T) {
+	e := newEnv(t)
+
+	if _, err := e.service.Create(context.Background(), createReq("alice-secret-1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	seeder := &recordingSeeder{calls: e.calls}
+	e.worker.zeroSeeder = seeder
+
+	if _, err := e.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	calls := e.calls.snapshot()
+	want := []string{"render", "validate", "seed_zero", "add_user", "list_users"}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("calls = %v, want %v (the seed must precede the runtime add)", calls, want)
+		}
+	}
+	if len(seeder.keys) != 1 {
+		t.Fatalf("seeded keys = %v, want exactly the new runtime key", seeder.keys)
+	}
+}
+
+// TestWorkerKeepsTheOperationRetryableWhenTheSeedFails: without the zero
+// cursor the user must never reach the runtime, and the operation stays
+// recoverable.
+func TestWorkerKeepsTheOperationRetryableWhenTheSeedFails(t *testing.T) {
+	e := newEnv(t)
+
+	if _, err := e.service.Create(context.Background(), createReq("alice-secret-1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	seeder := &recordingSeeder{calls: e.calls, err: core.NewError(core.ErrUnavailable, "SeedKnownZeroUser", "database busy")}
+	e.worker.zeroSeeder = seeder
+
+	if _, err := e.worker.RunOnce(context.Background()); err == nil {
+		t.Fatal("RunOnce succeeded despite the seed failure")
+	}
+	for _, call := range e.calls.snapshot() {
+		if call == "add_user" {
+			t.Fatalf("calls = %v: the user reached the runtime without a zero cursor", e.calls.snapshot())
+		}
+	}
+	assertOperationState(t, e.db, OperationStateRetryable)
+	assertCredentialSync(t, e.db, "DRIFTED", "", nil)
+
+	// The seeder recovers; the retry converges.
+	seeder.err = nil
+	forceRetryNow(t, e.db)
+	if _, err := e.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("retry RunOnce: %v", err)
+	}
+	assertCredentialSync(t, e.db, "IN_SYNC", "UNVERIFIABLE", presentPtr(true))
+}

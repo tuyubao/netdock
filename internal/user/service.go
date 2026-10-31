@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/oklog/ulid/v2"
 
@@ -366,17 +367,34 @@ func (s *Service) nodeForUser(ctx context.Context, userID, op string) (string, e
 	return nodeID, nil
 }
 
-// acquire takes the short DESIRED_WRITE lease for a node. An unknown node is
-// normalized to the core vocabulary.
+// acquire takes the short DESIRED_WRITE lease for a node. A concurrent
+// desired write of the same node is waited for briefly: the lease is short,
+// so the contention resolves in milliseconds. An unknown node is normalized
+// to the core vocabulary.
 func (s *Service) acquire(ctx context.Context, nodeID, op string) (*coordination.Lease, error) {
-	lease, err := s.coord.Acquire(ctx, nodeID, coordination.OwnerDesiredWrite, "svc-"+ulid.Make().String(), desiredWriteLeaseTTL)
-	if err != nil {
+	const contentionAttempts = 10
+	const contentionWait = 100 * time.Millisecond
+
+	var lastErr error
+	for attempt := 0; attempt < contentionAttempts; attempt++ {
+		lease, err := s.coord.Acquire(ctx, nodeID, coordination.OwnerDesiredWrite, "svc-"+ulid.Make().String(), desiredWriteLeaseTTL)
+		if err == nil {
+			return lease, nil
+		}
 		if errors.Is(err, coordination.ErrNodeNotFound) {
 			return nil, core.NewErrorf(core.ErrNotFound, op, "node %q does not exist", nodeID)
 		}
-		return nil, err
+		if !errors.Is(err, coordination.ErrLeaseHeld) {
+			return nil, err
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(contentionWait):
+		}
 	}
-	return lease, nil
+	return nil, lastErr
 }
 
 // release releases a lease and logs the loss at debug level.

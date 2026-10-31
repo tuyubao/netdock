@@ -390,39 +390,45 @@ Run: `git add internal/user tests/integration/user_recovery_test.go && git commi
 - Produces: `Collector.Sample(ctx, NodeID) error`, `EpochManager.Observe(ProcessIdentity)`, `LedgerQuery.UserUsage`, `CycleService.ResetLogical`.
 - Consumes: Task 4 TrafficCounterReader and Task 2 transaction helpers; user creation calls `Repository.SeedKnownZeroUser` before AddUser.
 
-- [ ] **Step 1: Write failing first-sample classification tests**
+- [x] **Step 1: Write failing first-sample classification tests**
 
 Assert `KNOWN_ZERO_NEW_USER` and `KNOWN_ZERO_NEW_EPOCH` count current bytes from zero; `CONTINUOUS` uses persisted cursor; `UNKNOWN_TAKEOVER` writes delta zero plus a gap.
 
-- [ ] **Step 2: Add the immediate-traffic regression test**
+- [x] **Step 2: Add the immediate-traffic regression test**
 
 Seed zero, simulate AddUser, return a nonzero first StatsService counter before any periodic sample, and assert the entire counter is one idempotent ledger delta.
 
-- [ ] **Step 3: Verify failure**
+- [x] **Step 3: Verify failure**
 
 Run: `go test ./internal/traffic ./tests/integration -run 'Traffic|Epoch|Collector' -count=1`
 
 Expected: FAIL.
 
-- [ ] **Step 4: Implement one-transaction cursor and append-only ledger update**
+Observed: `netdock/internal/traffic: no non-test Go files` plus `undefined: Collector / EpochManager / Repository / CycleService / LedgerQuery` and `e.worker.zeroSeeder undefined`.
+
+- [x] **Step 4: Implement one-transaction cursor and append-only ledger update**
 
 The transaction inserts the idempotency key, advances cursor, and updates `last_sampled_at_ms` together. Counter reset closes the old epoch incomplete and counts the new current value from zero in a new epoch.
 
-- [ ] **Step 5: Implement completeness and long-pause gap rules**
+- [x] **Step 5: Implement completeness and long-pause gap rules**
 
 Orderly final sample closes `COMPLETE`. Unavailable API, ungraceful exit, ambiguous identity, or pause+crash closes `INCOMPLETE` with reason and gap beginning at persisted last sample—not the configured poll interval.
 
-- [ ] **Step 6: Add crash-window and logical-reset tests**
+- [x] **Step 6: Add crash-window and logical-reset tests**
 
 Inject failure before transaction, during transaction, and after commit; assert no loss/duplication while Xray lives. Logical reset creates a usage cycle without StatsService reset or ledger deletion.
 
-- [ ] **Step 7: Verify and commit**
+- [x] **Step 7: Verify and commit**
 
 Run: `go test -race ./internal/traffic ./tests/integration -run 'Traffic|Epoch|Collector' -count=1`
 
 Expected: PASS.
 
 Run: `git add internal/traffic tests/integration/traffic_recovery_test.go && git commit -m "feat: persist epoch aware traffic ledger"`
+
+**Implementation note (2026-10-31):** `ApplySample` runs one IMMEDIATE transaction per sample: each counter is classified against its cursor (known-zero new user, known-zero new epoch via START/RESTART/COUNTER_RESET epochs, continuous delta, or takeover baseline with a gap), the ledger row carries `idempotency_key = sha256(node|epoch|direction|before|after)` so replays are silently dropped, and the cursor plus `last_sampled_at_ms` advance in the same transaction. Two deviations from the architecture's letter, both preserving its observable contract: zero cursors are seeded per key (lazily classified) instead of pre-seeding every desired credential, and the replacement epoch after a counter reset opens without a process identity because the rollback disproves the recorded one (the node/pid/start-time uniqueness constraint would otherwise reject it). Epoch continuity rules: a closed epoch of the same pid/start-time has its cursors copied forward as CONTINUOUS (NetDock restarted, the core did not — no loss, no duplication); an identity change closes INCOMPLETE/UNGRACEFUL_EXIT (or API_UNAVAILABLE when the last sample attempt failed) with the gap starting at the persisted last sample; an orderly final sample closes COMPLETE; an ambiguous identity closes INCOMPLETE/IDENTITY_AMBIGUOUS and opens an UNKNOWN epoch. Sampling failures record API_UNAVAILABLE gaps and never touch the ledger or the timestamp; counters without a credential row are recorded as gaps, never fabricated. `Collector.Sample` does not take the mutation lease (read-only, concurrent-safe); a `-race` run exposed the shared `lastSampleFailed` flag and it is now mutex-guarded. The Task 7 integration is the `user.ZeroCursorSeeder` seam: the worker seeds the zero cursor after the checkpoint and before the runtime ADD (REPLACE is idempotent), and a failed seed aborts the mutation into RETRYABLE/DRIFTED. A transient integration failure under `-race` traced to two concurrent desired writes racing the DESIRED_WRITE lease: `Service.acquire` now waits briefly on contention (10 x 100 ms) instead of failing, so concurrent creates serialize instead of erroring. `CycleService.ResetLogical` closes the open cycle and opens a new one with the cumulative usage as baseline — no StatsService reset, no ledger deletion.
+
+**Acceptance note (pending):** Task 8 awaits review; no acceptance decision has been recorded yet.
 
 ### Task 9: Process Controller and Layered Health Checks
 
