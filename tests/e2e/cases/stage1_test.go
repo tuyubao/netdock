@@ -41,26 +41,28 @@ var fixedAPIPortMu sync.Mutex
 const stage1AdminPassword = "stage1-correct-horse-battery-staple"
 
 type stage1Env struct {
-	t               *testing.T
-	root            string
-	workdir         string
-	binary          string
-	netdockBin      string
-	e2eBin          string
-	configPath      string
-	dataDir         string
-	httpPort        int
-	business        int
-	xrayPID         int
-	netdockPID      int
-	netdockCmd      *exec.Cmd
-	netdockLog      string
-	xrayLog         string
-	registry        *e2esupervisor.Registry
-	netdockIdentity *e2esupervisor.ProcessIdentity
-	xrayIdentity    *e2esupervisor.ProcessIdentity
-	netdockDone     chan struct{}
-	netdockWaitErr  error
+	t                *testing.T
+	root             string
+	workdir          string
+	binary           string
+	netdockBin       string
+	e2eBin           string
+	configPath       string
+	dataDir          string
+	httpPort         int
+	business         int
+	xrayPID          int
+	netdockPID       int
+	netdockCmd       *exec.Cmd
+	netdockLog       string
+	xrayLog          string
+	registry         *e2esupervisor.Registry
+	netdockIdentity  *e2esupervisor.ProcessIdentity
+	xrayIdentity     *e2esupervisor.ProcessIdentity
+	netdockDone      chan struct{}
+	netdockWaitErr   error
+	healthCert       string
+	healthServerName string
 }
 
 func freePort(t *testing.T) int {
@@ -257,6 +259,12 @@ func (e *stage1Env) startNetDock(runtimeConfig string) {
 		"NETDOCK_E2E_NETDOCK_PID_FILE="+filepath.Join(e.workdir, "netdock.pid"),
 		"NETDOCK_E2E_WORKDIR="+e.workdir,
 	)
+	if e.healthCert != "" {
+		cmd.Env = append(cmd.Env,
+			"NETDOCK_E2E_TLS_CERT="+e.healthCert,
+			"NETDOCK_E2E_TLS_SERVER_NAME="+e.healthServerName,
+		)
+	}
 	logFile, err := os.OpenFile(e.netdockLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		e.t.Fatalf("open netdock log: %v", err)
@@ -276,16 +284,10 @@ func (e *stage1Env) startNetDock(runtimeConfig string) {
 	}()
 	e.t.Cleanup(func() { _ = logFile.Close() })
 	e.t.Cleanup(e.cleanupProcesses)
-	e.netdockIdentity, err = e.registry.Register(e.netdockPID, e.workdir)
-	if err != nil {
-		e.t.Fatalf("register netdock process: %v", err)
-	}
+	e.netdockIdentity = e.registerIdentity(e.t, e.netdockPID, "netdock")
 	e.waitForFile(filepath.Join(e.workdir, "xray.pid"), 10*time.Second)
 	e.xrayPID = readPID(e.t, filepath.Join(e.workdir, "xray.pid"))
-	e.xrayIdentity, err = e.registry.Register(e.xrayPID, e.workdir)
-	if err != nil {
-		e.t.Fatalf("register xray process: %v", err)
-	}
+	e.xrayIdentity = e.registerIdentity(e.t, e.xrayPID, "xray")
 	e.waitForFile(filepath.Join(e.workdir, "netdock.pid"), 10*time.Second)
 	if got := readPID(e.t, filepath.Join(e.workdir, "netdock.pid")); got != e.netdockPID {
 		e.t.Fatalf("netdock pid file = %d, process = %d", got, e.netdockPID)
@@ -296,6 +298,25 @@ func (e *stage1Env) startNetDock(runtimeConfig string) {
 // the registered identity, so its supervised Xray child stops gracefully;
 // then it terminates any still-live registered Xray identity. Every signal is
 // re-verified by Registry; an identity that changed is never signalled.
+// registerIdentity retries the verified /proc identity read briefly after a
+// process starts: execve and /proc visibility can be a few scheduler ticks
+// apart. The identity checks themselves are unchanged.
+func (e *stage1Env) registerIdentity(t *testing.T, pid int, label string) *e2esupervisor.ProcessIdentity {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		identity, err := e.registry.Register(pid, e.workdir)
+		if err == nil {
+			return identity
+		}
+		lastErr = err
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("register %s process %d: %v", label, pid, lastErr)
+	return nil
+}
+
 func (e *stage1Env) cleanupProcesses() {
 	if e.registry == nil {
 		return

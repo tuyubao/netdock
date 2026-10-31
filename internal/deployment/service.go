@@ -672,25 +672,65 @@ func (s *Service) markRollbackDrift(ctx context.Context, dep *Deployment, desire
 			missing = append(missing, key)
 		}
 	}
-	if len(missing) == 0 {
+	wantedInbounds := desiredInboundTags(desired)
+	restoredInbounds := renderedInboundTags(previousContent)
+	var missingInbounds []string
+	for tag := range wantedInbounds {
+		if !restoredInbounds[tag] {
+			missingInbounds = append(missingInbounds, tag)
+		}
+	}
+	if len(missing) == 0 && len(missingInbounds) == 0 {
 		_ = s.repo.AddCheck(ctx, Check{
 			DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
-			Status: "PASS", Detail: "the restored revision contains every desired runtime key",
+			Status: "PASS", Detail: "the restored revision contains every desired runtime key and inbound tag",
 		})
 		return 0
 	}
-	if err := s.users.MarkRuntimeMissing(ctx, missing); err != nil {
-		_ = s.repo.AddCheck(ctx, Check{
-			DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
-			Status: "FAIL", Detail: "the desired users missing from the restored revision could not be marked DRIFTED",
-		})
-		return len(missing)
+	if len(missing) > 0 {
+		if err := s.users.MarkRuntimeMissing(ctx, missing); err != nil {
+			_ = s.repo.AddCheck(ctx, Check{
+				DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
+				Status: "FAIL", Detail: "the desired users missing from the restored revision could not be marked DRIFTED",
+			})
+			return len(missing) + len(missingInbounds)
+		}
 	}
 	_ = s.repo.AddCheck(ctx, Check{
 		DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
-		Status: "FAIL", Detail: "the restored revision is missing desired runtime users; they are marked DRIFTED for reconciliation",
+		Status: "FAIL", Detail: "the restored revision is missing desired users or inbound tags; missing users are marked DRIFTED for reconciliation",
 	})
-	return len(missing)
+	return len(missing) + len(missingInbounds)
+}
+
+// desiredInboundTags lists every enabled desired inbound tag.
+func desiredInboundTags(desired *user.DesiredSnapshot) map[string]bool {
+	tags := map[string]bool{}
+	for _, inbound := range desired.Config.Inbounds {
+		if inbound.Enabled {
+			tags[inbound.Tag] = true
+		}
+	}
+	return tags
+}
+
+// renderedInboundTags lists the non-api inbound tags of a rendered config.
+func renderedInboundTags(content []byte) map[string]bool {
+	tags := map[string]bool{}
+	var parsed struct {
+		Inbounds []struct {
+			Tag string `json:"tag"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(content, &parsed); err != nil {
+		return tags
+	}
+	for _, inbound := range parsed.Inbounds {
+		if inbound.Tag != "api" {
+			tags[inbound.Tag] = true
+		}
+	}
+	return tags
 }
 
 // desiredRuntimeKeys lists every enabled desired runtime key.

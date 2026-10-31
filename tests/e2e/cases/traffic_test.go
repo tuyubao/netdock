@@ -445,11 +445,7 @@ func (e *stage1Env) startNetDockAdopting(t *testing.T, xrayPID int, runtimeConfi
 		close(e.netdockDone)
 	}()
 	t.Cleanup(func() { _ = logFile.Close() })
-	identity, err := e.registry.Register(e.netdockPID, e.workdir)
-	if err != nil {
-		t.Fatalf("register adopted netdock: %v", err)
-	}
-	e.netdockIdentity = identity
+	e.netdockIdentity = e.registerIdentity(t, e.netdockPID, "adopted netdock")
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(pidPath); err == nil {
