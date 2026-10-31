@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 
 	"netdock/internal/bootstrap"
+	"netdock/internal/core"
 	"netdock/tests/e2e/supervisor"
 )
 
@@ -21,6 +23,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// crashAfterRestartController is a test-only ProcessController decorator. It
+// performs the real restart, writes a marker, and SIGKILLs this test process
+// once. It never signals another process and is never used by cmd/netdock.
+type crashAfterRestartController struct {
+	core.ProcessController
+	marker string
+	armed  *atomic.Bool
+}
+
+func (c *crashAfterRestartController) Restart(ctx context.Context) error {
+	err := c.ProcessController.Restart(ctx)
+	if c.armed != nil && c.armed.CompareAndSwap(true, false) {
+		if c.marker != "" {
+			_ = os.WriteFile(c.marker, []byte("restart completed; crashing NetDock test process\n"), 0o600)
+		}
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		select {}
+	}
+	return err
 }
 
 func run() error {
@@ -70,6 +93,18 @@ func run() error {
 	}
 
 	deps := bootstrap.RuntimeDeps{Controller: supervisorProcess, Identity: supervisorProcess}
+	// Test-only crash boundary: after one real controlled restart, kill this
+	// NetDock test process (not the core) so the real persisted APPLYING
+	// state can be recovered. Production never sets this environment.
+	if os.Getenv("NETDOCK_E2E_CRASH_AFTER_RESTART") == "1" {
+		crash := &crashAfterRestartController{
+			ProcessController: supervisorProcess,
+			marker:            os.Getenv("NETDOCK_E2E_CRASH_MARKER"),
+			armed:             new(atomic.Bool),
+		}
+		crash.armed.Store(true)
+		deps.Controller = crash
+	}
 	if certPath := os.Getenv("NETDOCK_E2E_TLS_CERT"); certPath != "" {
 		pem, err := os.ReadFile(certPath)
 		if err != nil {

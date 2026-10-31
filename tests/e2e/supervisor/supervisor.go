@@ -194,7 +194,14 @@ func (x *Xray) stopLocked() (*ProcessIdentity, error) {
 		hook(syscall.SIGTERM)
 	}
 	if waitForExit(identity, exited, timeout) {
-		return identity, nil
+		// A direct child is reaped before exited closes. An adopted process
+		// can make identity verification fail a moment before /proc reports
+		// it dead; treating that as a completed stop would let the caller
+		// restart while the old PID is still running. Wait out that tiny
+		// window, bounded by the same stop timeout.
+		if waitForPIDDeath(identity, timeout) {
+			return identity, nil
+		}
 	}
 	if err := identity.Signal(syscall.SIGKILL); err != nil {
 		return identity, fmt.Errorf("kill xray pid %d: %w", pid, err)
@@ -202,10 +209,23 @@ func (x *Xray) stopLocked() (*ProcessIdentity, error) {
 	if hook != nil {
 		hook(syscall.SIGKILL)
 	}
-	if !waitForExit(identity, exited, DefaultStopTimeout) {
+	if !waitForExit(identity, exited, DefaultStopTimeout) || !waitForPIDDeath(identity, DefaultStopTimeout) {
 		return identity, fmt.Errorf("xray pid %d survived SIGKILL", pid)
 	}
 	return identity, nil
+}
+
+// waitForPIDDeath waits until the recorded PID is no longer alive (including
+// as a zombie) or the bound expires. It never signals the process.
+func waitForPIDDeath(identity *ProcessIdentity, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for identity.Alive() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
 }
 
 // Restart stops and starts the real Xray process. Start is only reached after
