@@ -85,6 +85,16 @@ const DefaultOperationMaxAttempts = 10
 // and a takeover can proceed.
 const operationLeaseTTL = 60 * time.Second
 
+// restartedCoreReadyTimeout bounds how long the worker waits for the API of a
+// restarted core. ProcessController.Restart reports the process launch, not
+// gRPC readiness: the channel created for the previous process still has to
+// reconnect. Without this bounded window an immediate observation fails, and
+// every retry restarts the core again before it can be observed.
+const restartedCoreReadyTimeout = 10 * time.Second
+
+// restartedCoreReadyInterval is the pause between readiness reads.
+const restartedCoreReadyInterval = 200 * time.Millisecond
+
 // NewOperationWorker returns a worker.
 func NewOperationWorker(cfg WorkerConfig) (*OperationWorker, error) {
 	if cfg.DB == nil {
@@ -233,6 +243,13 @@ func (w *OperationWorker) process(ctx context.Context, op *Operation) (*Operatio
 			w.logger.Warn("drop-all restart outcome is unknown; observing the runtime",
 				slog.String("node_id", op.NodeID), slog.String("operation_id", op.ID),
 				slog.String("error_class", errorClassName(err)))
+		}
+		// A successful Restart only proves the process was launched. Wait for
+		// the restarted API before the authoritative read, otherwise the
+		// observation races the new process and its reconnecting channel, and
+		// every retry restarts the core again.
+		if err := w.waitForRestartedCore(ctx, op); err != nil {
+			return w.observationFailed(ctx, lease, op, err)
 		}
 	} else if mutateErr := w.mutate(ctx, op); mutateErr != nil && !isCandidateSuccess(mutateErr) {
 		return w.mutationFailed(ctx, lease, op, mutateErr)
@@ -507,6 +524,40 @@ func (w *OperationWorker) verify(ctx context.Context, op *Operation) (bool, erro
 		return !present, nil
 	default:
 		return false, core.NewErrorf(core.ErrInternal, "user.OperationWorker.verify", "unknown operation kind %q", op.Kind)
+	}
+}
+
+// waitForRestartedCore waits, with a bound, until the restarted core answers
+// an authoritative runtime read. A failed or unreachable read is never
+// interpreted as success: the call only returns nil when ListRuntimeUsers
+// completed, and the verification right after it still decides the presence.
+func (w *OperationWorker) waitForRestartedCore(ctx context.Context, op *Operation) error {
+	cred, err := w.repo.FindCredential(ctx, op.CredentialID)
+	if err != nil {
+		return err
+	}
+	inbound, err := w.repo.FindInbound(ctx, cred.InboundID)
+	if err != nil {
+		return err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, restartedCoreReadyTimeout)
+	defer cancel()
+	var lastErr error
+	for {
+		if _, err := w.adapter.ListRuntimeUsers(waitCtx, inbound.Tag); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return core.NewErrorf(core.ErrUnavailable, "user.OperationWorker.waitForRestartedCore",
+				"the restarted core did not answer within %s: %v", restartedCoreReadyTimeout, lastErr)
+		case <-time.After(restartedCoreReadyInterval):
+		}
 	}
 }
 

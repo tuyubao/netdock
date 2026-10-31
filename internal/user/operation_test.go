@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -757,4 +758,104 @@ func TestWorkerKeepsTheOperationRetryableWhenTheSeedFails(t *testing.T) {
 		t.Fatalf("retry RunOnce: %v", err)
 	}
 	assertCredentialSync(t, e.db, "IN_SYNC", "UNVERIFIABLE", presentPtr(true))
+}
+
+// restartingAdapter makes the runtime API unavailable for a short window
+// after a controlled restart. It emulates the real sequence: the restarted
+// process is launched, while the existing gRPC channel still has to
+// reconnect before it can answer.
+type restartingAdapter struct {
+	*fakeAdapter
+	downtime time.Duration
+
+	mu               sync.Mutex
+	unavailableUntil time.Time
+}
+
+func (a *restartingAdapter) simulateRestart() {
+	a.fakeAdapter.clear()
+	a.mu.Lock()
+	a.unavailableUntil = time.Now().Add(a.downtime)
+	a.mu.Unlock()
+}
+
+func (a *restartingAdapter) ListRuntimeUsers(ctx context.Context, inboundTag string) ([]core.RuntimeUser, error) {
+	a.mu.Lock()
+	ready := !time.Now().Before(a.unavailableUntil)
+	a.mu.Unlock()
+	if !ready {
+		return nil, core.NewError(core.ErrUnavailable, "ListRuntimeUsers", "core is starting")
+	}
+	return a.fakeAdapter.ListRuntimeUsers(ctx, inboundTag)
+}
+
+// restartingController performs the controlled restart and opens the
+// adapter's simulated startup window.
+type restartingController struct {
+	adapter *restartingAdapter
+
+	mu       sync.Mutex
+	restarts int
+}
+
+func (c *restartingController) Status(context.Context) (core.ProcessStatus, error) {
+	return core.ProcessStatus{Running: true, PID: 4242}, nil
+}
+
+func (c *restartingController) Restart(context.Context) error {
+	c.mu.Lock()
+	c.restarts++
+	c.mu.Unlock()
+	c.adapter.simulateRestart()
+	return nil
+}
+
+func (c *restartingController) restartCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.restarts
+}
+
+// TestDropAllWaitsForTheRestartedCoreAPI pins the isolated Stage 2 failure:
+// Restart returns when the process is launched, but the existing gRPC channel
+// still needs a bounded reconnect window. An immediate observation fails, and
+// a retry restarts the core again before it can be observed, so the user never
+// reaches REVOKED. The worker must wait for the API before the authoritative
+// read and must restart the core exactly once.
+func TestDropAllWaitsForTheRestartedCoreAPI(t *testing.T) {
+	e := newEnv(t)
+
+	op, err := e.service.Create(context.Background(), createReq("alice-secret-1"))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := e.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce (ADD): %v", err)
+	}
+
+	adapter := &restartingAdapter{fakeAdapter: e.adapter, downtime: 300 * time.Millisecond}
+	controller := &restartingController{adapter: adapter}
+	e.worker.adapter = adapter
+	e.worker.controller = controller
+
+	if _, err := e.service.Revoke(context.Background(), credentialUserID(t, e.db, op.CredentialID), RevokeDropAll); err != nil {
+		t.Fatalf("Revoke(DROP_ALL): %v", err)
+	}
+	processed, err := e.worker.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce (DROP_ALL): %v", err)
+	}
+	if processed == nil || processed.State != OperationStateSucceeded {
+		t.Fatalf("processed = %+v, want SUCCEEDED", processed)
+	}
+	if controller.restartCount() != 1 {
+		t.Fatalf("restarts = %d, want exactly 1", controller.restartCount())
+	}
+	var status string
+	if err := e.db.QueryRow(`SELECT status FROM users`).Scan(&status); err != nil {
+		t.Fatalf("read user: %v", err)
+	}
+	if status != "REVOKED" {
+		t.Fatalf("user status = %s, want REVOKED after the observed removal", status)
+	}
 }
