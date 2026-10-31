@@ -47,6 +47,10 @@ type RouterConfig struct {
 	Readiness       ReadinessProvider
 	Audits          *audit.Repository
 	Logger          *slog.Logger
+	// AllowInsecureCookies permits a non-Secure session cookie. It exists
+	// only for local development and automated tests; production
+	// composition must leave it false.
+	AllowInsecureCookies bool
 }
 
 type server struct {
@@ -76,6 +80,9 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: login limiter is required")
 	case cfg.Readiness == nil:
 		return nil, errors.New("api: readiness provider is required")
+	}
+	if !cfg.Sessions.Secure() && !cfg.AllowInsecureCookies {
+		return nil, errors.New("api: the session cookie must be Secure outside local development")
 	}
 	logger := cfg.Logger
 	if logger == nil {

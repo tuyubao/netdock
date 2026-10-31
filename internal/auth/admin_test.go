@@ -202,3 +202,30 @@ func TestLoginLimiterBoundsAttempts(t *testing.T) {
 		t.Fatal("another key was incorrectly limited")
 	}
 }
+
+func TestCSRFIsBoundToTheSession(t *testing.T) {
+	db := testDB(t)
+	repo := newAdminRepo(t, db)
+	admin, err := repo.Create(context.Background(), "alice", "correct horse battery staple")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	manager, err := NewSessionManager(db, SessionConfig{TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	sessionA, _, csrfA, err := manager.Create(context.Background(), admin.ID)
+	if err != nil {
+		t.Fatalf("session A: %v", err)
+	}
+	sessionB, _, csrfB, err := manager.Create(context.Background(), admin.ID)
+	if err != nil {
+		t.Fatalf("session B: %v", err)
+	}
+	if !manager.ValidCSRF(sessionA, csrfA) || !manager.ValidCSRF(sessionB, csrfB) {
+		t.Fatal("a session rejected its own CSRF token")
+	}
+	if manager.ValidCSRF(sessionA, csrfB) || manager.ValidCSRF(sessionB, csrfA) {
+		t.Fatal("a CSRF token was accepted by another session")
+	}
+}

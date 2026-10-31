@@ -1,7 +1,7 @@
 # NetDock — 项目需求与技术架构
 
 版本：v0.5（开发环境迁移至自有 VM）  
-状态：Phase 1 实施计划已确认；Task 1（Go 进程骨架与可复现工具链）、Task 2（SQLite migrations 与事务边界）、Task 3（密钥、脱敏与审计基础）已完成并通过验收；Task 4（核心契约与 Xray gRPC 适配器）已验收通过，六项验收决议记录于 `docs/phase1/ARCHITECTURE_DESIGN.md` §5.4（版本门 fail-closed 待 P1.3、凭据漂移指纹待 P1.4）；Task 5（节点 mutation lease 与 fencing）已验收通过（提交 `ec9b0f0`）；Task 6（确定性 Xray Renderer 与 recovery revision store）已最终验收通过（提交 `b84195a`/`5c790ea`/`6d125ee`，真实 Xray v26.10.21 二进制验收已通过）；Task 7（期望用户、运行时操作与对账）已条件验收通过（提交 `8ac1f5a`/`7ca57cb`）；Task 8（epoch 感知流量账本与 gap 恢复）已条件验收通过（提交 `9aeb0d5`，三项核查修复见 `509305f`）；Task 9（进程控制与分层健康检查）已验收通过（提交 `2ae8221`），身份核查修复见 `2dc9ecf`（PID+boot_id+原始 ticks）；Task 10（完整配置发布与自动回滚）已验收通过（含专项核查修复 `da0a059`）；Task 11（认证、REST API、就绪探针与审计）已实现，等待审核（迁移 0004 admin_sessions、复用 Task 3 密码哈希、只读查询与 `netdock admin create` 引导）；开发环境已迁移至自有 VM（见第 17 节）  
+状态：Phase 1 实施计划已确认；Task 1（Go 进程骨架与可复现工具链）、Task 2（SQLite migrations 与事务边界）、Task 3（密钥、脱敏与审计基础）已完成并通过验收；Task 4（核心契约与 Xray gRPC 适配器）已验收通过，六项验收决议记录于 `docs/phase1/ARCHITECTURE_DESIGN.md` §5.4（版本门 fail-closed 待 P1.3、凭据漂移指纹待 P1.4）；Task 5（节点 mutation lease 与 fencing）已验收通过（提交 `ec9b0f0`）；Task 6（确定性 Xray Renderer 与 recovery revision store）已最终验收通过（提交 `b84195a`/`5c790ea`/`6d125ee`，真实 Xray v26.10.21 二进制验收已通过）；Task 7（期望用户、运行时操作与对账）已条件验收通过（提交 `8ac1f5a`/`7ca57cb`）；Task 8（epoch 感知流量账本与 gap 恢复）已条件验收通过（提交 `9aeb0d5`，三项核查修复见 `509305f`）；Task 9（进程控制与分层健康检查）已验收通过（提交 `2ae8221`），身份核查修复见 `2dc9ecf`（PID+boot_id+原始 ticks）；Task 10（完整配置发布与自动回滚）已验收通过（含专项核查修复 `da0a059`）；Task 11（认证、REST API、就绪探针与审计）已实现并完成专项核查（CLI 隐藏输入、Secure Cookie 强制、CSRF 绑定、限流防伪造、readiness 与 liveness 分离），等待审核；开发环境已迁移至自有 VM（见第 17 节）  
 项目类型：自托管代理服务端管理平台
 
 ---

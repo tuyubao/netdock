@@ -142,6 +142,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		Store: store, Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Admins: adminRepo, Sessions: sessions, Limiter: auth.NewLoginLimiter(5, time.Minute),
 		Readiness: readiness, Audits: audit.NewRepository(db, secret.NewRedactor()),
+		AllowInsecureCookies: true,
 	})
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
@@ -469,5 +470,140 @@ func TestComponentReadinessFailsClosed(t *testing.T) {
 	}
 	if ready, _ := (&ComponentReadiness{Controller: &fakeController{running: true}, Version: &fakeVersion{version: "26.10.21"}, Stats: &fakeStats{err: errors.New("down")}}).Ready(context.Background()); ready {
 		t.Fatal("readiness is true with an unavailable StatsService")
+	}
+}
+
+type noopUsers struct{}
+
+func (noopUsers) Create(context.Context, user.CreateRequest) (*user.Operation, error) {
+	return nil, errors.New("not used")
+}
+func (noopUsers) Suspend(context.Context, string) ([]*user.Operation, error) { return nil, nil }
+func (noopUsers) Resume(context.Context, string) ([]*user.Operation, error)  { return nil, nil }
+func (noopUsers) Revoke(context.Context, string, user.RevokeMode) ([]*user.Operation, error) {
+	return nil, nil
+}
+func (noopUsers) Rotate(context.Context, string, string) ([]*user.Operation, error) {
+	return nil, nil
+}
+
+type noopDeployer struct{}
+
+func (noopDeployer) Publish(context.Context, deployment.Request) (*deployment.Deployment, error) {
+	return nil, nil
+}
+
+func TestNewRouterRejectsInsecureSessionCookies(t *testing.T) {
+	db := testDB(t)
+	key := make([]byte, 32)
+	cipher, err := secret.NewCipher(key, 1)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	adminRepo, err := auth.NewAdminRepository(db, secret.NewHasher())
+	if err != nil {
+		t.Fatalf("NewAdminRepository: %v", err)
+	}
+	store, err := config.NewStore(config.StoreConfig{DB: db, Dir: filepath.Join(t.TempDir(), "config")})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	sessions, err := auth.NewSessionManager(db, auth.SessionConfig{TTL: time.Hour, Secure: false})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	_, err = NewRouter(RouterConfig{
+		Users: noopUsers{}, UserQuery: user.NewRepository(db, cipher, user.HMACFingerprinter{MasterKey: key}),
+		Traffic: traffic.NewRepository(db), Store: store, Deployer: noopDeployer{},
+		DeploymentQuery: deployment.NewRepository(db), Admins: adminRepo, Sessions: sessions,
+		Limiter: auth.NewLoginLimiter(5, time.Minute), Readiness: &fakeReadiness{},
+	})
+	if err == nil {
+		t.Fatal("NewRouter accepted a non-Secure session cookie")
+	}
+}
+
+func TestLogoutRevokesTheServerSession(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	if response := e.do(t, http.MethodPost, "/api/v1/auth/logout", nil, login.cookie, login.csrf); response.Code != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204", response.Code)
+	}
+	if response := e.do(t, http.MethodGet, "/api/v1/auth/me", nil, login.cookie, ""); response.Code != http.StatusUnauthorized {
+		t.Fatalf("me after logout status = %d, want 401", response.Code)
+	}
+}
+
+func TestLoginRateLimitIgnoresForwardedFor(t *testing.T) {
+	e := newAPIEnv(t)
+	bad, _ := json.Marshal(map[string]string{"username": e.adminName, "password": "wrong password value"})
+	var last int
+	for i := 0; i < 6; i++ {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(bad))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+i)))
+		response := httptest.NewRecorder()
+		e.engine.ServeHTTP(response, request)
+		last = response.Code
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("spoofed X-Forwarded-For bypassed the limit: last status = %d", last)
+	}
+}
+
+func TestReadinessFalseDoesNotMutateStoredSyncState(t *testing.T) {
+	e := newAPIEnv(t)
+	if _, err := e.db.Exec(`UPDATE user_credentials SET sync_state='IN_SYNC'`); err != nil {
+		t.Fatalf("update credential: %v", err)
+	}
+	e.readiness.set(false, "the core process is not running")
+	login := e.login(t)
+	if response := e.do(t, http.MethodGet, "/api/v1/users", nil, login.cookie, ""); response.Code != http.StatusOK {
+		t.Fatalf("users status = %d", response.Code)
+	}
+	var stored string
+	if err := e.db.QueryRow(`SELECT sync_state FROM user_credentials LIMIT 1`).Scan(&stored); err != nil {
+		t.Fatalf("read credential: %v", err)
+	}
+	if stored != "IN_SYNC" {
+		t.Fatalf("stored sync_state = %s; a readiness downgrade must not mutate the database", stored)
+	}
+}
+
+func TestManagementEndpointsStayAvailableWhileTheCoreIsDown(t *testing.T) {
+	e := newAPIEnv(t)
+	e.readiness.set(false, "the core process is not running")
+	login := e.login(t)
+	for _, path := range []string{
+		"/api/v1/inbounds",
+		"/api/v1/config/revisions?node_id=node-1",
+		"/api/v1/deployments?node_id=node-1",
+		"/api/v1/runtime?node_id=node-1",
+	} {
+		if response := e.do(t, http.MethodGet, path, nil, login.cookie, ""); response.Code != http.StatusOK {
+			t.Fatalf("%s status = %d while the core is down, want 200", path, response.Code)
+		}
+	}
+}
+
+func TestErrorResponsesDoNotLeakTokens(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	body := []byte(`{"node_id":"node-1","inbound_id":"ib-1","display_name":"bob","protocol":"TROJAN","secret":"bob-secret-value"}`)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "leak-test")
+	request.AddCookie(login.cookie)
+	request.Header.Set("X-CSRF-Token", "wrong-csrf-value")
+	response := httptest.NewRecorder()
+	e.engine.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", response.Code)
+	}
+	responseBody := response.Body.String()
+	for _, secret := range []string{login.cookie.Value, login.csrf, "wrong-csrf-value"} {
+		if strings.Contains(responseBody, secret) {
+			t.Fatalf("the error response leaks a token: %s", responseBody)
+		}
 	}
 }

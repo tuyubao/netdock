@@ -8,6 +8,19 @@ info:
     filesystem paths. IN_SYNC is only reported when a fresh authoritative
     runtime observation exists; credential content is reported as
     UNKNOWN/UNVERIFIABLE and never inferred.
+
+    Health semantics: /health/live reports process liveness only and must be
+    the endpoint a reverse proxy or orchestrator uses to decide whether the
+    management listener stays reachable. /health/ready is an informational
+    readiness signal (core process, observed allowed version, StatsService);
+    a false readiness value never mutates database state and must not gate
+    the management listener, so a core outage cannot cut off administration.
+    Session cookies are HttpOnly, SameSite=Strict, Path=/, and Secure is
+    mandatory outside local development (the API refuses to start with a
+    non-Secure session cookie unless explicitly allowed for tests). TLS may
+    terminate at a reverse proxy; the proxy must not rewrite or strip the
+    Set-Cookie attributes. X-Forwarded-For is not trusted for client
+    identification.
 servers:
   - url: http://127.0.0.1:8080
 paths:
@@ -26,7 +39,14 @@ paths:
             application/json:
               schema: { type: object, properties: { ready: { type: boolean } } }
         "503":
-          description: Not ready; the reason names the failing layer
+          description: Not ready; the reason names the failing layer. This is informational and must not gate the management listener.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ready: { type: boolean, enum: [false] }
+                  reason: { type: string }
   /api/v1/auth/login:
     post:
       summary: Administrator login
@@ -164,8 +184,20 @@ paths:
                 node_id: { type: string }
                 expected_active_hash: { type: string }
       responses:
-        "200": { description: Deployment reached a terminal state; error_code is truthful }
-        "409": { description: Deployment in progress or terminal failure; body carries the truthful deployment state }
+        "200":
+          description: Deployment reached a terminal state; error_code is truthful.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Deployment" }
+        "409":
+          description: >
+            Deployment in progress or a terminal failure (REJECTED,
+            ROLLED_BACK, DEGRADED). The body carries the truthful deployment
+            state and error_code; clients must inspect them rather than treat
+            the HTTP status alone as success.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Deployment" }
   /api/v1/deployments:
     get:
       summary: List deployment history
@@ -196,6 +228,20 @@ components:
       in: header
       name: X-CSRF-Token
   schemas:
+    Deployment:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        candidate_revision_id: { type: string }
+        previous_revision_id: { type: string }
+        state:
+          type: string
+          enum: [VALIDATING, READY, APPLYING, VERIFYING, ACTIVE, ROLLING_BACK, ROLLED_BACK, REJECTED, DEGRADED]
+        fencing_token: { type: integer, format: int64 }
+        started_at_ms: { type: integer, format: int64 }
+        finished_at_ms: { type: integer, format: int64, nullable: true }
+        error_code: { type: string }
     User:
       type: object
       properties:

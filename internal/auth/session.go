@@ -177,6 +177,10 @@ func (m *SessionManager) ValidCSRF(session *Session, presented string) bool {
 // CookieName returns the session cookie name.
 func (m *SessionManager) CookieName() string { return m.cookieName }
 
+// Secure reports whether session cookies are marked Secure. Production
+// composition must require it; the API refuses to start otherwise.
+func (m *SessionManager) Secure() bool { return m.secure }
+
 // Cookie builds the session cookie.
 func (m *SessionManager) Cookie(token string) *http.Cookie {
 	return &http.Cookie{
