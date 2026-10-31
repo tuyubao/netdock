@@ -1,0 +1,248 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"netdock/internal/audit"
+	"netdock/internal/auth"
+	"netdock/internal/config"
+	"netdock/internal/deployment"
+	"netdock/internal/traffic"
+	"netdock/internal/user"
+)
+
+// UserMutations is the application service the user endpoints delegate to.
+type UserMutations interface {
+	Create(ctx context.Context, req user.CreateRequest) (*user.Operation, error)
+	Suspend(ctx context.Context, userID string) ([]*user.Operation, error)
+	Resume(ctx context.Context, userID string) ([]*user.Operation, error)
+	Revoke(ctx context.Context, userID string, mode user.RevokeMode) ([]*user.Operation, error)
+	Rotate(ctx context.Context, userID, secret string) ([]*user.Operation, error)
+}
+
+// Deployer is the deployment service the config endpoints delegate to.
+type Deployer interface {
+	Publish(ctx context.Context, req deployment.Request) (*deployment.Deployment, error)
+}
+
+// RouterConfig wires the API to application services. Every dependency is
+// required; a missing one would silently disable a security or truthfulness
+// control.
+type RouterConfig struct {
+	Users           UserMutations
+	UserQuery       *user.Repository
+	Traffic         *traffic.Repository
+	Store           *config.Store
+	Deployer        Deployer
+	DeploymentQuery *deployment.Repository
+	Admins          *auth.AdminRepository
+	Sessions        *auth.SessionManager
+	Limiter         *auth.LoginLimiter
+	Readiness       ReadinessProvider
+	Audits          *audit.Repository
+	Logger          *slog.Logger
+}
+
+type server struct {
+	cfg RouterConfig
+}
+
+// NewRouter returns the Gin engine of the Phase 1 API.
+func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
+	switch {
+	case cfg.Users == nil:
+		return nil, errors.New("api: user service is required")
+	case cfg.UserQuery == nil:
+		return nil, errors.New("api: user query is required")
+	case cfg.Traffic == nil:
+		return nil, errors.New("api: traffic repository is required")
+	case cfg.Store == nil:
+		return nil, errors.New("api: revision store is required")
+	case cfg.Deployer == nil:
+		return nil, errors.New("api: deployment service is required")
+	case cfg.DeploymentQuery == nil:
+		return nil, errors.New("api: deployment query is required")
+	case cfg.Admins == nil:
+		return nil, errors.New("api: admin repository is required")
+	case cfg.Sessions == nil:
+		return nil, errors.New("api: session manager is required")
+	case cfg.Limiter == nil:
+		return nil, errors.New("api: login limiter is required")
+	case cfg.Readiness == nil:
+		return nil, errors.New("api: readiness provider is required")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cfg.Logger = logger
+	s := &server{cfg: cfg}
+
+	gin.SetMode(gin.ReleaseMode)
+	engine := gin.New()
+	// Trust only the direct peer: X-Forwarded-For must not let a client
+	// evade the login rate limiter or forge its source address.
+	_ = engine.SetTrustedProxies(nil)
+	engine.Use(gin.CustomRecovery(func(c *gin.Context, _ any) {
+		writeError(c, http.StatusInternalServerError, "INTERNAL", "the request could not be completed")
+	}))
+	engine.Use(securityHeaders())
+
+	engine.GET("/health/live", liveHandler)
+	engine.GET("/health/ready", s.readyHandler)
+
+	api := engine.Group("/api/v1")
+	api.POST("/auth/login", s.login)
+	api.POST("/auth/logout", auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions), s.logout)
+
+	protected := api.Group("")
+	protected.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions))
+	protected.GET("/auth/me", s.me)
+	protected.GET("/users", s.listUsers)
+	protected.POST("/users", s.createUser)
+	protected.POST("/users/:id/suspend", s.suspendUser)
+	protected.POST("/users/:id/resume", s.resumeUser)
+	protected.POST("/users/:id/revoke", s.revokeUser)
+	protected.POST("/users/:id/rotate", s.rotateUser)
+	protected.GET("/inbounds", s.listInbounds)
+	protected.GET("/config/revisions", s.listRevisions)
+	protected.POST("/config/deploy", s.deployConfig)
+	protected.GET("/deployments", s.listDeployments)
+	protected.GET("/runtime", s.runtimeState)
+	return engine, nil
+}
+
+// securityHeaders sets conservative response headers for every route.
+func securityHeaders() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Header("Cache-Control", "no-store")
+		c.Next()
+	}
+}
+
+// loginRequest is the only accepted login body.
+type loginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+func (s *server) login(c *gin.Context) {
+	var req loginRequest
+	if err := decodeJSON(c, &req); err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "the request body is invalid")
+		return
+	}
+	// Limit by source address, not by username: rotating usernames must not
+	// bypass the login rate limit.
+	if !s.cfg.Limiter.Allow(c.ClientIP()) {
+		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many login attempts")
+		return
+	}
+	admin, err := s.cfg.Admins.Authenticate(c.Request.Context(), req.Username, req.Password)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			s.audit(c, nil, audit.OutcomeFailure, "admin.login", "admin", "", map[string]any{
+				"username": strings.TrimSpace(req.Username), "reason": "invalid credentials",
+			})
+			writeError(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "the username or password is incorrect")
+			return
+		}
+		mapError(c, err)
+		return
+	}
+	session, token, csrf, err := s.cfg.Sessions.Create(c.Request.Context(), admin.ID)
+	if err != nil {
+		mapError(c, err)
+		return
+	}
+	http.SetCookie(c.Writer, s.cfg.Sessions.Cookie(token))
+	s.audit(c, admin, audit.OutcomeSuccess, "admin.login", "admin", admin.ID, map[string]any{
+		"username": admin.Username, "admin_id": admin.ID, "session_id": session.ID,
+	})
+	c.JSON(http.StatusOK, gin.H{
+		"admin":         gin.H{"id": admin.ID, "username": admin.Username},
+		"csrf_token":    csrf,
+		"expires_at_ms": session.ExpiresAtMs,
+	})
+}
+
+func (s *server) logout(c *gin.Context) {
+	session, _ := auth.SessionFrom(c)
+	token, _ := c.Cookie(s.cfg.Sessions.CookieName())
+	if err := s.cfg.Sessions.Revoke(c.Request.Context(), token); err != nil {
+		mapError(c, err)
+		return
+	}
+	http.SetCookie(c.Writer, s.cfg.Sessions.ClearCookie())
+	s.audit(c, nil, audit.OutcomeSuccess, "admin.logout", "admin", sessionAdminID(session), map[string]any{
+		"session_id": sessionID(session),
+	})
+	c.Status(http.StatusNoContent)
+}
+
+func (s *server) me(c *gin.Context) {
+	session, _ := auth.SessionFrom(c)
+	c.JSON(http.StatusOK, gin.H{
+		"admin_id":      sessionAdminID(session),
+		"session_id":    sessionID(session),
+		"expires_at_ms": sessionExpiry(session),
+	})
+}
+
+// audit appends one event with only reviewed metadata keys. It never
+// carries a request body, a credential, a token, or a fingerprint.
+func (s *server) audit(c *gin.Context, admin *auth.Admin, outcome audit.Outcome, action, resourceType, resourceID string, details map[string]any) {
+	if s.cfg.Audits == nil {
+		return
+	}
+	event := audit.NewEvent(action, resourceType, outcome)
+	event.ActorType = audit.ActorAdmin
+	if admin != nil {
+		event.ActorID = admin.ID
+	}
+	if session, ok := auth.SessionFrom(c); ok && session != nil {
+		if event.ActorID == "" {
+			event.ActorID = session.AdminID
+		}
+		if details == nil {
+			details = map[string]any{}
+		}
+		details["session_id"] = session.ID
+	}
+	event.ResourceID = resourceID
+	event.RequestID = requestID(c)
+	event.Details = details
+	if err := s.cfg.Audits.Append(c.Request.Context(), event); err != nil {
+		s.cfg.Logger.Warn("audit append failed", slog.String("action", action), slog.String("error", err.Error()))
+	}
+}
+
+func sessionAdminID(session *auth.Session) string {
+	if session == nil {
+		return ""
+	}
+	return session.AdminID
+}
+
+func sessionID(session *auth.Session) string {
+	if session == nil {
+		return ""
+	}
+	return session.ID
+}
+
+func sessionExpiry(session *auth.Session) int64 {
+	if session == nil {
+		return 0
+	}
+	return session.ExpiresAtMs
+}

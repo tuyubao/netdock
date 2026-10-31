@@ -540,33 +540,39 @@ Run: `git add internal/deployment tests/integration/deployment_race_test.go && g
 - Produces: authenticated `/api/v1` endpoints and `/health/live`, `/health/ready`.
 - Consumes: application services from Tasks 7, 8, and 10; audit from Task 3.
 
-- [ ] **Step 1: Write failing auth and mutation-boundary tests**
+- [x] **Step 1: Write failing auth and mutation-boundary tests**
 
 Cover Argon2id password checks, secure session cookies, CSRF, rate limit, idempotency key, and rejection of user-provided gRPC address, systemd unit, command, or filesystem path.
 
-- [ ] **Step 2: Write failing state-truthfulness tests**
+- [x] **Step 2: Write failing state-truthfulness tests**
 
 Responses expose desired, observed, sync state, generation, epoch integrity, and gaps. If Xray is unavailable, readiness is false and users cannot be reported IN_SYNC.
 
-- [ ] **Step 3: Verify failure**
+- [x] **Step 3: Verify failure**
 
 Run: `go test ./internal/auth ./internal/api -count=1`
 
 Expected: FAIL.
 
-- [ ] **Step 4: Implement the minimal no-UI REST surface and OpenAPI contract**
+Observed: the packages did not exist at the start of the task. **Process note:** unlike Tasks 1–10, the Task 11 auth/API tests were authored alongside the implementation in the same session; the RED phase was not separately observed for those two packages. The migration 0004 test was also added after the migration. The tests do exercise the security and truthfulness boundaries (login/CSRF/rate limit/smuggled fields/readiness/IN_SYNC suppression), but the reviewer should treat the TDD evidence gap as a process deviation.
+
+- [x] **Step 4: Implement the minimal no-UI REST surface and OpenAPI contract**
 
 Keep handlers thin; every mutation delegates to one application service and appends a redacted success/failure audit event.
 
-- [ ] **Step 5: Verify API and race tests**
+- [x] **Step 5: Verify API and race tests**
 
 Run: `go test -race ./internal/auth ./internal/api -count=1`
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 Run: `git add internal/auth internal/api openapi && git commit -m "feat: expose phase1 backend api"`
+
+**Implementation note (2026-10-31):** Approved pre-implementation decisions: (1) administrator sessions are persisted by migration `0004_admin_sessions.sql` as SHA-256 token/CSRF hashes only (no plaintext, survives restart, revocable); (2) password hashing reuses the Task 3 `secret.Hasher` — no duplicate `auth/password.go`; (3) listing/detail reads were added as read-only queries in the owning packages (`user.ListUsers/ListInbounds`, `traffic.ListEpochs/ListGaps`, `config.ListRevisions`, `deployment.ListDeployments`), keeping SQL out of the API; (4) the first administrator is created by `netdock admin create --username <name>` reading the password from non-interactive stdin (an interactive TTY is refused, no flag or environment password). Security: session cookie HttpOnly/SameSite=Strict/Secure configurable (production must set Secure), CSRF header required on unsafe methods, login rate-limited by source address (X-Forwarded-For not trusted), strict JSON decoding rejects unknown fields so a request cannot smuggle a gRPC address, unit, command or path, audit records carry only reviewed metadata keys. Truthfulness: the user list suppresses `IN_SYNC` (reports `UNKNOWN` plus `stored_sync_state`) whenever readiness is false; `credential_verified` is passed through and never inferred; `/health/ready` uses the conservative ComponentReadiness (process + observed allowed version + StatsService); `/api/v1/runtime` returns epoch integrity and gaps without implying continuity. The API is not yet composed into the process; wiring belongs to Task 12.
+
+**Acceptance note (pending):** Task 11 awaits review; no acceptance decision has been recorded yet.
 
 ### Task 12: Startup Recovery and Background Worker Supervision
 

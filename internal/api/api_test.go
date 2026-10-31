@@ -1,0 +1,473 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"netdock/internal/audit"
+	"netdock/internal/auth"
+	"netdock/internal/config"
+	"netdock/internal/coordination"
+	"netdock/internal/core"
+	"netdock/internal/database"
+	"netdock/internal/deployment"
+	"netdock/internal/secret"
+	"netdock/internal/traffic"
+	"netdock/internal/user"
+)
+
+func testDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := database.Open(database.Config{
+		Path: filepath.Join(t.TempDir(), "netdock.db"), MaxOpenConns: 4, MaxIdleConns: 4, BusyTimeoutMS: 5000,
+	})
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := database.Migrate(context.Background(), db); err != nil {
+		t.Fatalf("database.Migrate: %v", err)
+	}
+	return db
+}
+
+type fakeReadiness struct {
+	mu     sync.Mutex
+	ready  bool
+	reason string
+}
+
+func (f *fakeReadiness) Ready(context.Context) (bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ready, f.reason
+}
+
+func (f *fakeReadiness) set(ready bool, reason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ready, f.reason = ready, reason
+}
+
+type fakeDeployer struct {
+	mu  sync.Mutex
+	req deployment.Request
+	dep *deployment.Deployment
+	err error
+}
+
+func (f *fakeDeployer) Publish(_ context.Context, req deployment.Request) (*deployment.Deployment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.req = req
+	return f.dep, f.err
+}
+
+type apiEnv struct {
+	db        *sql.DB
+	engine    *gin.Engine
+	userRepo  *user.Repository
+	readiness *fakeReadiness
+	deployer  *fakeDeployer
+	adminName string
+	password  string
+}
+
+func newAPIEnv(t *testing.T) *apiEnv {
+	t.Helper()
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO nodes
+		(id, name, core_type, grpc_endpoint, status, created_at_ms, updated_at_ms)
+		VALUES ('node-1','node-1','xray','127.0.0.1:10085','ACTIVE',0,0)`); err != nil {
+		t.Fatalf("insert node: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO inbounds
+		(id, node_id, tag, protocol, enabled, listen_address, listen_port, transport_json, tls_json, created_at_ms, updated_at_ms)
+		VALUES ('ib-1','node-1','trojan-tls','trojan',1,'0.0.0.0',8443,
+		        '{"network":"tcp","security":"tls"}',
+		        '{"enabled":true,"serverName":"example.com","certificateFile":"/tmp/netdock-test/cert.pem","keyFile":"/tmp/netdock-test/key.pem","alpn":["h2","http/1.1"]}',
+		        0,0)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	key := make([]byte, 32)
+	cipher, err := secret.NewCipher(key, 1)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	userRepo := user.NewRepository(db, cipher, user.HMACFingerprinter{MasterKey: key})
+	userService, err := user.NewService(user.ServiceConfig{
+		DB: db, Repo: userRepo, Coordinator: coordination.NewCoordinator(db),
+	})
+	if err != nil {
+		t.Fatalf("user.NewService: %v", err)
+	}
+	if _, err := userService.Create(context.Background(), user.CreateRequest{
+		NodeID: "node-1", InboundID: "ib-1", DisplayName: "alice", Protocol: core.ProtocolTrojan,
+		Secret: "setup-secret", IdempotencyKey: "setup-1",
+	}); err != nil {
+		t.Fatalf("create setup user: %v", err)
+	}
+	store, err := config.NewStore(config.StoreConfig{DB: db, Dir: filepath.Join(t.TempDir(), "config")})
+	if err != nil {
+		t.Fatalf("config.NewStore: %v", err)
+	}
+	adminRepo, err := auth.NewAdminRepository(db, secret.NewHasher())
+	if err != nil {
+		t.Fatalf("NewAdminRepository: %v", err)
+	}
+	const username, password = "admin", "correct horse battery staple"
+	if _, err := adminRepo.Create(context.Background(), username, password); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	sessions, err := auth.NewSessionManager(db, auth.SessionConfig{TTL: time.Hour, Secure: false})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	readiness := &fakeReadiness{}
+	deployer := &fakeDeployer{dep: &deployment.Deployment{ID: "dep-1", NodeID: "node-1", State: deployment.StateActive}}
+	engine, err := NewRouter(RouterConfig{
+		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
+		Store: store, Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
+		Admins: adminRepo, Sessions: sessions, Limiter: auth.NewLoginLimiter(5, time.Minute),
+		Readiness: readiness, Audits: audit.NewRepository(db, secret.NewRedactor()),
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	return &apiEnv{db: db, engine: engine, userRepo: userRepo, readiness: readiness,
+		deployer: deployer, adminName: username, password: password}
+}
+
+type loginResult struct {
+	cookie *http.Cookie
+	csrf   string
+}
+
+func (e *apiEnv) login(t *testing.T) loginResult {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": e.adminName, "password": e.password})
+	response := e.do(t, http.MethodPost, "/api/v1/auth/login", body, nil, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("login status = %d, body = %s", response.Code, response.Body.String())
+	}
+	var parsed struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("parse login response: %v", err)
+	}
+	var sessionCookie *http.Cookie
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == auth.DefaultSessionCookieName {
+			sessionCookie = cookie
+		}
+	}
+	if sessionCookie == nil || !sessionCookie.HttpOnly {
+		t.Fatalf("login did not set an HttpOnly session cookie: %v", response.Result().Cookies())
+	}
+	return loginResult{cookie: sessionCookie, csrf: parsed.CSRFToken}
+}
+
+func (e *apiEnv) do(t *testing.T, method, path string, body []byte, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
+	t.Helper()
+	request := httptest.NewRequest(method, path, bytes.NewReader(body))
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		request.AddCookie(cookie)
+	}
+	if csrf != "" {
+		request.Header.Set("X-CSRF-Token", csrf)
+	}
+	response := httptest.NewRecorder()
+	e.engine.ServeHTTP(response, request)
+	return response
+}
+
+func TestLoginRejectsBadCredentialsAndAudits(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	if login.csrf == "" {
+		t.Fatal("login returned no CSRF token")
+	}
+	bad, _ := json.Marshal(map[string]string{"username": e.adminName, "password": "wrong password value"})
+	response := e.do(t, http.MethodPost, "/api/v1/auth/login", bad, nil, "")
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("bad login status = %d, want 401", response.Code)
+	}
+	var failures int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM audit_logs
+		WHERE action = 'admin.login' AND outcome = 'FAILURE'`).Scan(&failures); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if failures == 0 {
+		t.Fatal("a failed login left no audit record")
+	}
+}
+
+func TestLoginIsRateLimited(t *testing.T) {
+	e := newAPIEnv(t)
+	// Replace the limiter with a tight one through a fresh router is not
+	// possible after construction; the API env uses 5/minute, so six
+	// attempts with the same username hit the limit.
+	bad, _ := json.Marshal(map[string]string{"username": e.adminName, "password": "wrong password value"})
+	var last int
+	for i := 0; i < 6; i++ {
+		last = e.do(t, http.MethodPost, "/api/v1/auth/login", bad, nil, "").Code
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("sixth attempt status = %d, want 429", last)
+	}
+}
+
+func TestProtectedEndpointsRequireSessionAndCSRF(t *testing.T) {
+	e := newAPIEnv(t)
+	if response := e.do(t, http.MethodGet, "/api/v1/users", nil, nil, ""); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET status = %d, want 401", response.Code)
+	}
+	login := e.login(t)
+	body, _ := json.Marshal(map[string]string{"node_id": "node-1", "inbound_id": "ib-1", "display_name": "bob", "protocol": "TROJAN", "secret": "bob-secret-value"})
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "csrf-test")
+	request.AddCookie(login.cookie)
+	response := httptest.NewRecorder()
+	e.engine.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("POST without CSRF status = %d, want 403", response.Code)
+	}
+	if response := e.do(t, http.MethodGet, "/api/v1/users", nil, login.cookie, ""); response.Code != http.StatusOK {
+		t.Fatalf("authenticated GET status = %d, want 200", response.Code)
+	}
+}
+
+func TestUsersListNeverClaimsInSyncWithoutRuntime(t *testing.T) {
+	e := newAPIEnv(t)
+	if _, err := e.db.Exec(`UPDATE user_credentials SET sync_state='IN_SYNC', credential_verified='UNVERIFIABLE'`); err != nil {
+		t.Fatalf("update credential: %v", err)
+	}
+	e.readiness.set(false, "the core process is not running")
+	login := e.login(t)
+	response := e.do(t, http.MethodGet, "/api/v1/users", nil, login.cookie, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET users status = %d", response.Code)
+	}
+	var parsed struct {
+		RuntimeAvailable bool `json:"runtime_available"`
+		Users            []struct {
+			Credentials []struct {
+				SyncState       string `json:"sync_state"`
+				StoredSyncState string `json:"stored_sync_state"`
+				Verified        string `json:"credential_verified"`
+			} `json:"credentials"`
+		} `json:"users"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("parse users: %v", err)
+	}
+	if parsed.RuntimeAvailable {
+		t.Fatal("runtime_available is true while readiness is false")
+	}
+	if len(parsed.Users) == 0 || len(parsed.Users[0].Credentials) == 0 {
+		t.Fatal("the user list is empty")
+	}
+	credential := parsed.Users[0].Credentials[0]
+	if credential.SyncState == "IN_SYNC" {
+		t.Fatal("the API reported IN_SYNC without a runtime observation")
+	}
+	if credential.StoredSyncState != "IN_SYNC" || credential.SyncState != "UNKNOWN" {
+		t.Fatalf("credential = %+v, want UNKNOWN with stored IN_SYNC", credential)
+	}
+	if credential.Verified != "UNVERIFIABLE" {
+		t.Fatalf("credential_verified = %q, want UNVERIFIABLE (never inferred)", credential.Verified)
+	}
+
+	e.readiness.set(true, "")
+	response = e.do(t, http.MethodGet, "/api/v1/users", nil, login.cookie, "")
+	parsed = struct {
+		RuntimeAvailable bool `json:"runtime_available"`
+		Users            []struct {
+			Credentials []struct {
+				SyncState       string `json:"sync_state"`
+				StoredSyncState string `json:"stored_sync_state"`
+				Verified        string `json:"credential_verified"`
+			} `json:"credentials"`
+		} `json:"users"`
+	}{}
+	if err := json.Unmarshal(response.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("parse users: %v", err)
+	}
+	if parsed.Users[0].Credentials[0].SyncState != "IN_SYNC" {
+		t.Fatalf("sync state = %q with runtime available, want the stored IN_SYNC", parsed.Users[0].Credentials[0].SyncState)
+	}
+}
+
+func TestCreateUserRejectsSmuggledFieldsAndRequiresIdempotency(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	smuggled := []byte(`{"node_id":"node-1","inbound_id":"ib-1","display_name":"bob","protocol":"TROJAN","secret":"bob-secret-value","systemd_unit":"ssh.service"}`)
+	response := e.do(t, http.MethodPost, "/api/v1/users", smuggled, login.cookie, login.csrf)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("smuggled-field status = %d, want 400", response.Code)
+	}
+	valid := []byte(`{"node_id":"node-1","inbound_id":"ib-1","display_name":"bob","protocol":"TROJAN","secret":"bob-secret-value"}`)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(valid))
+	request.Header.Set("Content-Type", "application/json")
+	request.AddCookie(login.cookie)
+	request.Header.Set("X-CSRF-Token", login.csrf)
+	response = httptest.NewRecorder()
+	e.engine.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("missing idempotency status = %d, want 400", response.Code)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(valid))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "api-create-1")
+	request.AddCookie(login.cookie)
+	request.Header.Set("X-CSRF-Token", login.csrf)
+	response = httptest.NewRecorder()
+	e.engine.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "bob-secret-value") {
+		t.Fatal("the create response leaks the credential")
+	}
+	var auditDetails string
+	if err := e.db.QueryRow(`SELECT details_json FROM audit_logs
+		WHERE action='user.create' ORDER BY created_at_ms DESC LIMIT 1`).Scan(&auditDetails); err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if strings.Contains(auditDetails, "bob-secret-value") {
+		t.Fatalf("the audit record leaks the credential: %s", auditDetails)
+	}
+
+	first := response.Body.String()
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(valid))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "api-create-1")
+	request.AddCookie(login.cookie)
+	request.Header.Set("X-CSRF-Token", login.csrf)
+	response = httptest.NewRecorder()
+	e.engine.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("replay status = %d", response.Code)
+	}
+	if response.Body.String() != first {
+		t.Fatalf("replay returned a different operation:\n%s\n%s", first, response.Body.String())
+	}
+}
+
+func TestDeployRejectsSmuggledFieldsAndDelegates(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	smuggled := []byte(`{"node_id":"node-1","expected_active_hash":"hash","grpc_endpoint":"10.0.0.1:10085"}`)
+	if response := e.do(t, http.MethodPost, "/api/v1/config/deploy", smuggled, login.cookie, login.csrf); response.Code != http.StatusBadRequest {
+		t.Fatalf("smuggled deploy status = %d, want 400", response.Code)
+	}
+	valid := []byte(`{"node_id":"node-1","expected_active_hash":"hash-1"}`)
+	response := e.do(t, http.MethodPost, "/api/v1/config/deploy", valid, login.cookie, login.csrf)
+	if response.Code != http.StatusOK {
+		t.Fatalf("deploy status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if e.deployer.req.NodeID != "node-1" || e.deployer.req.ExpectedActiveHash != "hash-1" {
+		t.Fatalf("deployer request = %+v", e.deployer.req)
+	}
+	var audits int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action='config.deploy'`).Scan(&audits); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if audits != 1 {
+		t.Fatalf("%d deploy audit records, want 1", audits)
+	}
+}
+
+func TestHealthAndRuntimeAreTruthful(t *testing.T) {
+	e := newAPIEnv(t)
+	if response := e.do(t, http.MethodGet, "/health/live", nil, nil, ""); response.Code != http.StatusOK {
+		t.Fatalf("live status = %d, want 200", response.Code)
+	}
+	e.readiness.set(false, "the core process is not running")
+	response := e.do(t, http.MethodGet, "/health/ready", nil, nil, "")
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ready status = %d, want 503", response.Code)
+	}
+	login := e.login(t)
+	response = e.do(t, http.MethodGet, "/api/v1/runtime?node_id=node-1", nil, login.cookie, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("runtime status = %d", response.Code)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("parse runtime: %v", err)
+	}
+	if parsed["runtime_available"] != false {
+		t.Fatalf("runtime_available = %v, want false", parsed["runtime_available"])
+	}
+	if _, ok := parsed["epochs"]; !ok {
+		t.Fatal("the runtime response carries no epochs")
+	}
+	if _, ok := parsed["gaps"]; !ok {
+		t.Fatal("the runtime response carries no gaps")
+	}
+}
+
+type fakeController struct{ running bool }
+
+func (c *fakeController) Status(context.Context) (core.ProcessStatus, error) {
+	if c.running {
+		return core.ProcessStatus{Running: true, PID: 4242}, nil
+	}
+	return core.ProcessStatus{}, nil
+}
+func (c *fakeController) Restart(context.Context) error { return nil }
+
+type fakeVersion struct {
+	version string
+	err     error
+}
+
+func (v *fakeVersion) CoreVersion(context.Context) (string, error) { return v.version, v.err }
+
+type fakeStats struct{ err error }
+
+func (s *fakeStats) ReadUserCounters(context.Context) (core.CounterSnapshot, error) {
+	return core.CounterSnapshot{}, s.err
+}
+
+func TestComponentReadinessFailsClosed(t *testing.T) {
+	healthy := &ComponentReadiness{
+		Controller: &fakeController{running: true},
+		Version:    &fakeVersion{version: "26.10.21"},
+		Stats:      &fakeStats{},
+	}
+	if ready, reason := healthy.Ready(context.Background()); !ready {
+		t.Fatalf("healthy readiness = false: %s", reason)
+	}
+	if ready, _ := (&ComponentReadiness{Controller: &fakeController{}, Version: &fakeVersion{version: "26.10.21"}, Stats: &fakeStats{}}).Ready(context.Background()); ready {
+		t.Fatal("readiness is true with a stopped process")
+	}
+	if ready, _ := (&ComponentReadiness{Controller: &fakeController{running: true}, Version: &fakeVersion{version: "25.1.0"}, Stats: &fakeStats{}}).Ready(context.Background()); ready {
+		t.Fatal("readiness is true with an unallowed version")
+	}
+	if ready, _ := (&ComponentReadiness{Controller: &fakeController{running: true}, Version: &fakeVersion{err: errors.New("unobservable")}, Stats: &fakeStats{}}).Ready(context.Background()); ready {
+		t.Fatal("readiness is true with an unobservable version")
+	}
+	if ready, _ := (&ComponentReadiness{Controller: &fakeController{running: true}, Version: &fakeVersion{version: "26.10.21"}, Stats: &fakeStats{err: errors.New("down")}}).Ready(context.Background()); ready {
+		t.Fatal("readiness is true with an unavailable StatsService")
+	}
+}

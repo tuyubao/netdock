@@ -1,0 +1,221 @@
+openapi: 3.0.3
+info:
+  title: NetDock Phase 1 API
+  version: 1.0.0
+  description: >
+    Authenticated server-side management API. Responses never contain
+    credentials, session tokens, fingerprints, private keys, or internal
+    filesystem paths. IN_SYNC is only reported when a fresh authoritative
+    runtime observation exists; credential content is reported as
+    UNKNOWN/UNVERIFIABLE and never inferred.
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /health/live:
+    get:
+      summary: Process liveness only
+      responses:
+        "200": { description: The process is alive }
+  /health/ready:
+    get:
+      summary: Readiness (core process, version, StatsService)
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { type: object, properties: { ready: { type: boolean } } }
+        "503":
+          description: Not ready; the reason names the failing layer
+  /api/v1/auth/login:
+    post:
+      summary: Administrator login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              additionalProperties: false
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: Session cookie set; CSRF token returned
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  admin: { type: object }
+                  csrf_token: { type: string }
+                  expires_at_ms: { type: integer, format: int64 }
+        "401": { description: Invalid credentials }
+        "429": { description: Rate limited }
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke the current session
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "204": { description: Session revoked }
+  /api/v1/auth/me:
+    get:
+      summary: Current administrator session
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200": { description: Session identity and expiry }
+  /api/v1/users:
+    get:
+      summary: List users with redacted credential state
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: node_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: >
+            runtime_available is false when readiness fails; stored IN_SYNC
+            values are then reported as UNKNOWN with stored_sync_state.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runtime_available: { type: boolean }
+                  readiness_reason: { type: string }
+                  users:
+                    type: array
+                    items: { $ref: "#/components/schemas/User" }
+    post:
+      summary: Create a user
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [node_id, inbound_id, display_name, protocol, secret]
+              properties:
+                node_id: { type: string }
+                inbound_id: { type: string }
+                display_name: { type: string }
+                protocol: { type: string, enum: [TROJAN, VLESS] }
+                secret: { type: string, format: password }
+      responses:
+        "201": { description: Operation queued }
+        "400": { description: Invalid request or unknown field }
+        "409": { description: Busy or conflicting state }
+  /api/v1/users/{id}/suspend:
+    post: { summary: Suspend a user (REJECT_NEW), security: [{ sessionCookie: [], csrfToken: [] }], responses: { "202": { description: Operation queued } } }
+  /api/v1/users/{id}/resume:
+    post: { summary: Resume a user, security: [{ sessionCookie: [], csrfToken: [] }], responses: { "202": { description: Operation queued } } }
+  /api/v1/users/{id}/revoke:
+    post:
+      summary: Revoke a user; RESTART_CORE_DROP_ALL is rejected in Phase 1
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "202": { description: Operation queued }
+        "400": { description: Unsupported revoke mode }
+  /api/v1/users/{id}/rotate:
+    post:
+      summary: Rotate the credential
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      responses:
+        "202": { description: REPLACE operation queued }
+  /api/v1/inbounds:
+    get:
+      summary: List inbounds
+      security: [{ sessionCookie: [] }]
+      responses: { "200": { description: Inbound list without TLS material or paths } }
+  /api/v1/config/revisions:
+    get:
+      summary: List configuration revisions
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, required: true, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string, enum: [DRAFT, RECOVERY, RELEASE] } }
+      responses: { "200": { description: Revision metadata without content paths } }
+  /api/v1/config/deploy:
+    post:
+      summary: Publish the current desired state as a release
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [node_id]
+              properties:
+                node_id: { type: string }
+                expected_active_hash: { type: string }
+      responses:
+        "200": { description: Deployment reached a terminal state; error_code is truthful }
+        "409": { description: Deployment in progress or terminal failure; body carries the truthful deployment state }
+  /api/v1/deployments:
+    get:
+      summary: List deployment history
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, required: true, schema: { type: string } }
+      responses: { "200": { description: Deployments without candidate content or paths } }
+  /api/v1/runtime:
+    get:
+      summary: Epoch integrity and traffic gaps
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: >
+            runtime_available reflects readiness; epochs carry integrity and
+            anomaly, gaps carry their interval. No traffic continuity is
+            implied.
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: netdock_session
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+  schemas:
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        status: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+        credentials:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              inbound_id: { type: string }
+              protocol: { type: string }
+              runtime_key: { type: string }
+              desired_present: { type: boolean }
+              sync_state: { type: string }
+              stored_sync_state: { type: string }
+              credential_verified: { type: string, enum: [UNKNOWN, UNVERIFIABLE, VERIFIED] }
+              observed_present: { type: boolean, nullable: true }
+              generation: { type: integer, format: int64 }

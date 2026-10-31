@@ -286,3 +286,29 @@ func (r *Repository) DeploymentForRevision(ctx context.Context, revisionID strin
 	}
 	return deployment, nil
 }
+
+// ListDeployments returns the newest deployments of a node.
+func (r *Repository) ListDeployments(ctx context.Context, nodeID string, limit int) ([]Deployment, error) {
+	const op = "deployment.Repository.ListDeployments"
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := r.db.QueryContext(ctx, deploymentColumns+`
+		WHERE node_id = ? ORDER BY started_at_ms DESC LIMIT ?`, nodeID, limit)
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read deployments: %v", err)
+	}
+	defer rows.Close()
+	var deployments []Deployment
+	for rows.Next() {
+		deployment, err := scanDeployment(rows)
+		if err != nil {
+			return nil, core.NewErrorf(core.ErrUnavailable, op, "scan deployment: %v", err)
+		}
+		deployments = append(deployments, *deployment)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read deployments: %v", err)
+	}
+	return deployments, nil
+}

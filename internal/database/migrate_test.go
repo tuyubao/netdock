@@ -15,9 +15,11 @@ import (
 	"netdock/migrations"
 )
 
-// expectedTables lists the 18 reviewed tables of the Phase 1 logical DDL
-// (docs/phase1/ARCHITECTURE_DESIGN.md section 4.2).
+// expectedTables lists the reviewed tables of the Phase 1 logical DDL
+// (docs/phase1/ARCHITECTURE_DESIGN.md section 4.2) plus the approved Task 11
+// admin_sessions table.
 var expectedTables = []string{
+	"admin_sessions",
 	"admins",
 	"audit_logs",
 	"config_revisions",
@@ -825,5 +827,27 @@ func TestMigrate_0003AddsEpochIdentityTicks(t *testing.T) {
 	}
 	if bootID != nil || ticks != nil {
 		t.Fatalf("legacy epoch identity = %v/%v, want NULL defaults", bootID, ticks)
+	}
+}
+
+// TestMigrate_0004CreatesAdminSessions covers the approved Task 11 session
+// persistence: only token hashes are stored, so the migration has no
+// plaintext credential column.
+func TestMigrate_0004CreatesAdminSessions(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	columns, err := tableColumns(t, db, "admin_sessions")
+	if err != nil {
+		t.Fatalf("tableColumns: %v", err)
+	}
+	for _, want := range []string{"admin_id", "token_hash", "csrf_hash", "expires_at_ms", "revoked_at_ms"} {
+		if !columns[want] {
+			t.Fatalf("admin_sessions lacks %q: %v", want, columns)
+		}
+	}
+	if columns["token"] || columns["csrf_token"] {
+		t.Fatalf("admin_sessions stores plaintext tokens: %v", columns)
 	}
 }

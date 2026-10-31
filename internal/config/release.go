@@ -405,3 +405,44 @@ func (s *Store) FindReleaseRevision(ctx context.Context, nodeID string, generati
 	}
 	return s.FindRevision(ctx, id)
 }
+
+// ListRevisions returns the newest revisions of a node, optionally filtered
+// by kind. Paths are returned for internal callers; the API must not expose
+// them.
+func (s *Store) ListRevisions(ctx context.Context, nodeID string, kind Kind, limit int) ([]Revision, error) {
+	const op = "config.Store.ListRevisions"
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	query := `
+		SELECT id, node_id, generation, kind, state, content_path, content_sha256, created_at_ms
+		FROM config_revisions WHERE node_id = ?`
+	args := []any{nodeID}
+	if kind != "" {
+		query += ` AND kind = ?`
+		args = append(args, string(kind))
+	}
+	query += ` ORDER BY created_at_ms DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read revisions: %v", err)
+	}
+	defer rows.Close()
+	var revisions []Revision
+	for rows.Next() {
+		var revision Revision
+		var kindValue, state string
+		if err := rows.Scan(&revision.ID, &revision.NodeID, &revision.Generation, &kindValue,
+			&state, &revision.ContentPath, &revision.ContentSHA256, &revision.CreatedAtMs); err != nil {
+			return nil, core.NewErrorf(core.ErrUnavailable, op, "scan revision: %v", err)
+		}
+		revision.Kind = Kind(kindValue)
+		revision.State = State(state)
+		revisions = append(revisions, revision)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read revisions: %v", err)
+	}
+	return revisions, nil
+}

@@ -1,0 +1,93 @@
+// Package api exposes the authenticated Phase 1 REST surface. Handlers are
+// thin: every mutation delegates to one application service and appends a
+// redacted audit event. Responses never carry a credential, a session token,
+// a fingerprint, a private key, or an internal filesystem path.
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/oklog/ulid/v2"
+
+	"netdock/internal/coordination"
+	"netdock/internal/core"
+)
+
+// maxBodyBytes bounds every request body.
+const maxBodyBytes = 1 << 20
+
+// apiError is the JSON error envelope.
+type apiError struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+// writeError renders a sanitized error. Internal details and remote output
+// are never included; validation details are mapped to fixed messages.
+func writeError(c *gin.Context, status int, code, message string) {
+	requestID := ulid.Make().String()
+	c.Header("X-Request-ID", requestID)
+	c.AbortWithStatusJSON(status, gin.H{"error": apiError{
+		Code: code, Message: message, RequestID: requestID,
+	}})
+}
+
+// mapError maps application error classes to HTTP statuses and fixed
+// messages.
+func mapError(c *gin.Context, err error) {
+	status, code, message := http.StatusInternalServerError, "INTERNAL", "the request could not be completed"
+	switch {
+	case errors.Is(err, core.ErrInvalidArgument):
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", "the request is invalid"
+	case errors.Is(err, core.ErrNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "the requested resource does not exist"
+	case errors.Is(err, core.ErrAlreadyExists):
+		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the resource already exists"
+	case errors.Is(err, coordination.ErrLeaseHeld):
+		status, code, message = http.StatusConflict, "BUSY", "another mutation is in progress"
+	case errors.Is(err, coordination.ErrLeaseLost), errors.Is(err, coordination.ErrGenerationChanged):
+		status, code, message = http.StatusConflict, "STALE_STATE", "the request is based on stale state"
+	case errors.Is(err, core.ErrVersionMismatch):
+		status, code, message = http.StatusServiceUnavailable, "VERSION_MISMATCH", "the core version is not verified"
+	case errors.Is(err, core.ErrUnsupported):
+		status, code, message = http.StatusBadRequest, "UNSUPPORTED", "the operation is not supported"
+	case errors.Is(err, core.ErrDeadlineExceeded), errors.Is(err, core.ErrUnavailable):
+		status, code, message = http.StatusServiceUnavailable, "UNAVAILABLE", "the core is not available"
+	case errors.Is(err, core.ErrIncompleteRuntimeView):
+		status, code, message = http.StatusServiceUnavailable, "INCOMPLETE_RUNTIME", "the runtime view is incomplete"
+	}
+	writeError(c, status, code, message)
+}
+
+// decodeJSON decodes a bounded body and rejects unknown fields, so a request
+// can never smuggle a gRPC address, systemd unit, command, or file path
+// into a handler.
+func decodeJSON(c *gin.Context, target any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if decoder.More() {
+		return errors.New("unexpected trailing data")
+	}
+	// Reject a second JSON document.
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing data")
+	}
+	return nil
+}
+
+// requestID returns the request identifier for audit correlation.
+func requestID(c *gin.Context) string {
+	if value := c.GetHeader("X-Request-ID"); value != "" {
+		return value
+	}
+	return ulid.Make().String()
+}
