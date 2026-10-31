@@ -140,6 +140,9 @@ var (
 	// ErrInvalidTransition marks a transition that does not match the
 	// persisted state.
 	ErrInvalidTransition = errors.New("deployment: invalid state transition")
+	// ErrOwnershipLost marks a worker that lost the node or the active
+	// revision to a newer owner.
+	ErrOwnershipLost = errors.New("deployment: ownership lost")
 )
 
 // audit actions.

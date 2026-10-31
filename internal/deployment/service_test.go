@@ -39,6 +39,7 @@ func testDB(t *testing.T) *sql.DB {
 
 const contentA = `{"inbounds":[{"tag":"trojan-tls","listen":"0.0.0.0","port":8443,"settings":{"clients":[{"email":"nd:a"}]}}]}`
 const contentB = `{"inbounds":[{"tag":"trojan-tls","listen":"0.0.0.0","port":8443,"settings":{"clients":[{"email":"nd:a"},{"email":"nd:b"}]}}]}`
+const contentC = `{"inbounds":[{"tag":"trojan-tls","listen":"0.0.0.0","port":8445,"settings":{"clients":[{"email":"nd:a"}]}}]}`
 
 type fakeRenderer struct {
 	mu      sync.Mutex
@@ -138,17 +139,18 @@ func (e *fakeEpochs) Observe(context.Context, string, core.CoreProcessIdentity, 
 }
 
 type env struct {
-	db        *sql.DB
-	store     *config.Store
-	repo      *Repository
-	coord     *coordination.Coordinator
-	service   *Service
-	renderer  *fakeRenderer
-	health    *fakeHealth
-	ctl       *fakeController
-	users     *user.Repository
-	audits    *audit.Repository
-	validator *fakeValidator
+	db          *sql.DB
+	store       *config.Store
+	repo        *Repository
+	coord       *coordination.Coordinator
+	service     *Service
+	renderer    *fakeRenderer
+	health      *fakeHealth
+	ctl         *fakeController
+	users       *user.Repository
+	audits      *audit.Repository
+	validator   *fakeValidator
+	userService *user.Service
 }
 
 func newEnv(t *testing.T) *env {
@@ -208,7 +210,7 @@ func newEnv(t *testing.T) *env {
 	}
 	return &env{db: db, store: store, repo: service.repo, coord: coordination.NewCoordinator(db),
 		service: service, renderer: renderer, health: fakeHealthChecker, ctl: ctl,
-		users: users, audits: audits, validator: validator}
+		users: users, audits: audits, validator: validator, userService: userService}
 }
 
 func (e *env) bumpGeneration(t *testing.T) {
@@ -496,4 +498,308 @@ func contains(haystack, needle string) bool {
 		}
 	}
 	return false
+}
+
+// contentFromDesired renders a minimal release body from the actual desired
+// runtime keys, so the drift comparison sees real identities.
+func (e *env) contentFromDesired(t *testing.T) string {
+	t.Helper()
+	rows, err := e.db.Query(`SELECT runtime_key FROM user_credentials WHERE desired_present = 1 ORDER BY runtime_key`)
+	if err != nil {
+		t.Fatalf("read runtime keys: %v", err)
+	}
+	defer rows.Close()
+	clients := ""
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatalf("scan key: %v", err)
+		}
+		if clients != "" {
+			clients += ","
+		}
+		clients += `{"email":"` + key + `"}`
+	}
+	return `{"inbounds":[{"tag":"trojan-tls","listen":"0.0.0.0","port":8443,"settings":{"clients":[` + clients + `]}}]}`
+}
+
+// expireLease backdates the node lease so a takeover can proceed.
+func (e *env) expireLease(t *testing.T) {
+	t.Helper()
+	if _, err := e.db.Exec(`UPDATE node_mutation_leases
+		SET acquired_at_ms = acquired_at_ms - 600000,
+		    lease_expires_at_ms = lease_expires_at_ms - 600000
+		WHERE node_id='node-1'`); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+}
+
+// takeover simulates Worker B: it expires Worker A's lease, bumps the
+// desired generation and publishes a new configuration.
+func (e *env) takeover(t *testing.T) *Deployment {
+	t.Helper()
+	if _, err := e.db.Exec(`UPDATE node_mutation_leases
+		SET acquired_at_ms = acquired_at_ms - 600000,
+		    lease_expires_at_ms = lease_expires_at_ms - 600000
+		WHERE node_id='node-1'`); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	e.bumpGeneration(t)
+	e.renderer.set(contentB)
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("takeover Publish: %v", err)
+	}
+	return dep
+}
+
+func (e *env) deploymentState(t *testing.T, id string) State {
+	t.Helper()
+	var state string
+	if err := e.db.QueryRow(`SELECT state FROM deployments WHERE id = ?`, id).Scan(&state); err != nil {
+		t.Fatalf("read deployment state: %v", err)
+	}
+	return State(state)
+}
+
+func TestStaleOwnerCannotActivateAfterTakeover(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+
+	var stale *Deployment
+	var takeErr error
+	e.service.afterRestartHook = func() error {
+		e.service.afterRestartHook = nil
+		stale = nil
+		e.expireLease(t)
+		if _, takeErr = e.service.Recover(context.Background(), "node-1"); takeErr != nil {
+			return nil
+		}
+		e.bumpGeneration(t)
+		e.renderer.set(contentB)
+		_, takeErr = e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+		return nil
+	}
+	e.bumpGeneration(t)
+	e.renderer.set(contentC)
+	_, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if takeErr != nil {
+		t.Fatalf("takeover Publish inside hook: %v", takeErr)
+	}
+	if !errors.Is(err, coordination.ErrLeaseLost) {
+		t.Fatalf("stale worker error = %v, want %v", err, coordination.ErrLeaseLost)
+	}
+	if got := e.activeContent(t); got != contentB {
+		t.Fatalf("active content = %q, want the newer owner's configuration", got)
+	}
+	var latest string
+	if err := e.db.QueryRow(`SELECT state FROM deployments ORDER BY started_at_ms DESC LIMIT 1`).Scan(&latest); err != nil {
+		t.Fatalf("read latest deployment: %v", err)
+	}
+	if latest != "ACTIVE" {
+		t.Fatalf("latest deployment state = %s, want the newer owner ACTIVE", latest)
+	}
+	_ = stale
+}
+
+func TestStaleOwnerSkipsRestartAfterTakeover(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	restartsBefore := e.ctl.restartCount()
+
+	e.service.beforeRestartHook = func() error {
+		e.service.beforeRestartHook = nil
+		e.expireLease(t)
+		if _, err := e.service.Recover(context.Background(), "node-1"); err != nil {
+			return err
+		}
+		e.bumpGeneration(t)
+		e.renderer.set(contentB)
+		if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+			return err
+		}
+		return nil
+	}
+	e.bumpGeneration(t)
+	e.renderer.set(contentB)
+	_, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if !errors.Is(err, coordination.ErrLeaseLost) {
+		t.Fatalf("stale worker error = %v, want %v", err, coordination.ErrLeaseLost)
+	}
+	// The takeover recovery and the takeover publish restart; the stale
+	// worker must not have dispatched its own restart.
+	if got := e.ctl.restartCount(); got != restartsBefore+2 {
+		t.Fatalf("restarts = %d, want %d (the stale worker skipped its restart)", got, restartsBefore+2)
+	}
+	if got := e.activeContent(t); got != contentB {
+		t.Fatalf("active content = %q, want the takeover configuration", got)
+	}
+}
+
+func TestTakeoverDuringHealthFailsTheFinalCAS(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	e.service.beforeHealthHook = func() error {
+		e.service.beforeHealthHook = nil
+		e.expireLease(t)
+		if _, err := e.service.Recover(context.Background(), "node-1"); err != nil {
+			return err
+		}
+		e.bumpGeneration(t)
+		e.renderer.set(contentB)
+		if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+			return err
+		}
+		return nil
+	}
+	e.bumpGeneration(t)
+	e.renderer.set(contentB)
+	_, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if !errors.Is(err, coordination.ErrLeaseLost) {
+		t.Fatalf("stale worker error = %v, want %v", err, coordination.ErrLeaseLost)
+	}
+	if got := e.activeContent(t); got != contentB {
+		t.Fatalf("active content = %q, want the takeover configuration", got)
+	}
+	var latest string
+	if err := e.db.QueryRow(`SELECT state FROM deployments ORDER BY started_at_ms DESC LIMIT 1`).Scan(&latest); err != nil {
+		t.Fatalf("read latest deployment: %v", err)
+	}
+	if latest != "ACTIVE" {
+		t.Fatalf("latest deployment state = %s, want the takeover deployment ACTIVE", latest)
+	}
+}
+
+// fakeRuntimeAdapter is an in-memory RuntimeUserManager for convergence.
+type fakeRuntimeAdapter struct {
+	mu    sync.Mutex
+	users map[string][]core.RuntimeUser
+}
+
+func (a *fakeRuntimeAdapter) ListRuntimeUsers(_ context.Context, tag string) ([]core.RuntimeUser, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]core.RuntimeUser(nil), a.users[tag]...), nil
+}
+
+func (a *fakeRuntimeAdapter) AddRuntimeUser(_ context.Context, tag string, u core.RuntimeUser) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.users[tag] = append(a.users[tag], u)
+	return nil
+}
+
+func (a *fakeRuntimeAdapter) RemoveRuntimeUser(_ context.Context, tag, key string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	users := a.users[tag]
+	for i := range users {
+		if users[i].RuntimeKey == key {
+			a.users[tag] = append(users[:i], users[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
+func TestRollbackMarksDesiredDriftAndReconciliationConverges(t *testing.T) {
+	e := newEnv(t)
+	e.renderer.set(e.contentFromDesired(t))
+	if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+
+	// A second desired user appears after the first release.
+	if _, err := e.userService.Create(context.Background(), user.CreateRequest{
+		NodeID: "node-1", InboundID: "ib-1", DisplayName: "bob", Protocol: core.ProtocolTrojan,
+		Secret: "bob-secret", IdempotencyKey: "bob-1",
+	}); err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+	var bobKey string
+	if err := e.db.QueryRow(`SELECT c.runtime_key FROM user_credentials c
+		JOIN users u ON u.id = c.user_id WHERE u.display_name = 'bob'`).Scan(&bobKey); err != nil {
+		t.Fatalf("read bob key: %v", err)
+	}
+	e.renderer.set(e.contentFromDesired(t))
+	e.health.push(unhealthy(), healthy())
+
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err == nil {
+		t.Fatal("Publish succeeded despite the health failure")
+	}
+	if dep.State != StateRolledBack {
+		t.Fatalf("state = %s, want ROLLED_BACK", dep.State)
+	}
+	var errorCode string
+	if err := e.db.QueryRow(`SELECT COALESCE(error_code,'') FROM deployments WHERE id = ?`, dep.ID).Scan(&errorCode); err != nil {
+		t.Fatalf("read error code: %v", err)
+	}
+	if errorCode != "ROLLED_BACK_WITH_DESIRED_DRIFT" {
+		t.Fatalf("error code = %s, want ROLLED_BACK_WITH_DESIRED_DRIFT", errorCode)
+	}
+	var syncState string
+	var observed sql.NullInt64
+	if err := e.db.QueryRow(`SELECT sync_state, observed_present FROM user_credentials WHERE runtime_key = ?`, bobKey).Scan(&syncState, &observed); err != nil {
+		t.Fatalf("read bob credential: %v", err)
+	}
+	if syncState != "DRIFTED" || !observed.Valid || observed.Int64 != 0 {
+		t.Fatalf("bob = %s/%v, want DRIFTED with observed_present=0", syncState, observed)
+	}
+	var checks int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM deployment_checks
+		WHERE deployment_id = ? AND check_type = 'desired_drift' AND status = 'FAIL'`, dep.ID).Scan(&checks); err != nil {
+		t.Fatalf("count drift checks: %v", err)
+	}
+	if checks != 1 {
+		t.Fatalf("%d desired_drift FAIL checks, want 1", checks)
+	}
+
+	// The next reconciliation converges the desired users again.
+	adapter := &fakeRuntimeAdapter{users: map[string][]core.RuntimeUser{}}
+	checkpointer, err := config.NewCheckpointer(config.CheckpointerConfig{
+		Store: e.store, Renderer: e.renderer, Validator: e.validator,
+		Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewCheckpointer: %v", err)
+	}
+	reconciler, err := user.NewReconciler(user.ReconcilerConfig{
+		DB: e.db, Repo: e.users, Coordinator: e.coord, Checkpointer: checkpointer,
+		Adapter: adapter, Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewReconciler: %v", err)
+	}
+	worker, err := user.NewOperationWorker(user.WorkerConfig{
+		DB: e.db, Repo: e.users, Coordinator: e.coord, Checkpointer: checkpointer,
+		Adapter: adapter, Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewOperationWorker: %v", err)
+	}
+	if _, err := reconciler.ReconcileNode(context.Background(), "node-1"); err != nil {
+		t.Fatalf("ReconcileNode: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		processed, err := worker.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+		if processed == nil {
+			break
+		}
+	}
+	if err := e.db.QueryRow(`SELECT sync_state FROM user_credentials WHERE runtime_key = ?`, bobKey).Scan(&syncState); err != nil {
+		t.Fatalf("read bob credential: %v", err)
+	}
+	if syncState != "IN_SYNC" {
+		t.Fatalf("bob sync state = %s after reconciliation, want IN_SYNC", syncState)
+	}
 }

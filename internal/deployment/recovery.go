@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"strings"
 
@@ -81,6 +82,9 @@ func (s *Service) Recover(ctx context.Context, nodeID string) (*Deployment, erro
 		if matchesPrevious {
 			return s.completeRecoveredRollback(ctx, lease, dep, generation, previous)
 		}
+		if s.activeRevisionIsNewer(ctx, dep, candidate, previous) {
+			return s.rejectSuperseded(ctx, lease, dep, generation)
+		}
 		return s.recoverDegrade(ctx, lease, dep, generation, "UNKNOWN_ACTIVE_CONTENT",
 			ErrUnknownActiveContent)
 
@@ -90,6 +94,9 @@ func (s *Service) Recover(ctx context.Context, nodeID string) (*Deployment, erro
 		}
 		if matchesCandidate && previous != nil {
 			return s.recoverRollback(ctx, lease, dep, generation, previous)
+		}
+		if s.activeRevisionIsNewer(ctx, dep, candidate, previous) {
+			return s.rejectSuperseded(ctx, lease, dep, generation)
 		}
 		return s.recoverDegrade(ctx, lease, dep, generation, "UNKNOWN_ACTIVE_CONTENT",
 			ErrUnknownActiveContent)
@@ -118,13 +125,14 @@ func (s *Service) finishRecoveredCandidate(ctx context.Context, lease *coordinat
 	}
 	report := s.health.Check(ctx, dc)
 	s.recordHealth(ctx, dep, PhaseActive, report)
+	desired, _ := s.users.SnapshotDesired(ctx, dep.NodeID)
 	if !report.Healthy {
-		return s.startRollback(ctx, lease, dep, generation, "RECOVERY_HEALTH_FAILED",
+		return s.startRollback(ctx, lease, dep, generation, desired, "RECOVERY_HEALTH_FAILED",
 			core.NewErrorf(core.ErrUnavailable, "deployment.Recover", "the recovered health checks failed: %s", strings.Join(report.FailedLayers(), ",")))
 	}
 	if s.reconciler != nil {
 		if _, err := s.reconciler.ReconcileNode(ctx, dep.NodeID); err != nil {
-			return s.startRollback(ctx, lease, dep, generation, "RECOVERY_RECONCILE_FAILED", err)
+			return s.startRollback(ctx, lease, dep, generation, desired, "RECOVERY_RECONCILE_FAILED", err)
 		}
 	}
 	if err := s.store.MarkReleaseActive(ctx, lease, candidate); err != nil {
@@ -180,11 +188,16 @@ func (s *Service) restoreAndVerifyRollback(ctx context.Context, lease *coordinat
 			core.NewErrorf(core.ErrUnavailable, "deployment.Recover", "the rollback health checks failed: %s", strings.Join(report.FailedLayers(), ",")))
 	}
 	s.observeEpoch(ctx, dep, dc)
-	if err := s.repo.Transition(ctx, lease, dep.ID, StateRollingBack, StateRolledBack, generation, "", ""); err != nil {
+	desired, _ := s.users.SnapshotDesired(ctx, dep.NodeID)
+	code := "RECOVERED_ROLLBACK"
+	if s.markRollbackDrift(ctx, dep, desired, content) > 0 {
+		code = "ROLLED_BACK_WITH_DESIRED_DRIFT"
+	}
+	if err := s.repo.Transition(ctx, lease, dep.ID, StateRollingBack, StateRolledBack, generation, code, ""); err != nil {
 		return nil, err
 	}
 	dep.State = StateRolledBack
-	s.audit(ctx, audit.OutcomeFailure, actionRollback, "", dep, "RECOVERED_ROLLBACK")
+	s.audit(ctx, audit.OutcomeFailure, actionRollback, "", dep, code)
 	return dep, nil
 }
 
@@ -193,4 +206,34 @@ func (s *Service) recoverDegrade(ctx context.Context, lease *coordination.Lease,
 	s.transitionOrLog(ctx, lease, dep, StateDegraded, generation, code, cause.Error())
 	s.audit(ctx, audit.OutcomeFailure, actionDegraded, "", dep, code)
 	return dep, core.NewErrorf(core.ErrUnavailable, "deployment.Recover", "deployment %s is DEGRADED: %s", dep.ID, code)
+}
+
+// activeRevisionIsNewer reports that the node points at a release revision
+// that is neither this deployment's candidate nor its previous revision: a
+// newer deployment superseded this one.
+func (s *Service) activeRevisionIsNewer(ctx context.Context, dep *Deployment, candidate, previous *config.Revision) bool {
+	var active sql.NullString
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT active_revision_id FROM nodes WHERE id = ?`, dep.NodeID).Scan(&active); err != nil {
+		return false
+	}
+	if !active.Valid || active.String == "" {
+		return false
+	}
+	if active.String == candidate.ID {
+		return false
+	}
+	if previous != nil && active.String == previous.ID {
+		return false
+	}
+	return true
+}
+
+// rejectSuperseded terminates a stale deployment without touching the
+// active configuration: a newer deployment already owns the node.
+func (s *Service) rejectSuperseded(ctx context.Context, lease *coordination.Lease, dep *Deployment, generation int64) (*Deployment, error) {
+	s.transitionOrLog(ctx, lease, dep, StateRejected, generation, "SUPERSEDED_BY_NEWER_RELEASE",
+		"a newer deployment already owns the active configuration")
+	s.audit(ctx, audit.OutcomeFailure, actionPublish, "", dep, "SUPERSEDED_BY_NEWER_RELEASE")
+	return dep, nil
 }

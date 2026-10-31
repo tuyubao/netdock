@@ -53,6 +53,11 @@ type Service struct {
 	epochs     EpochObserver
 	audits     *audit.Repository
 	logger     *slog.Logger
+
+	// Test seams at the fencing boundaries; nil in production.
+	beforeRestartHook func() error
+	afterRestartHook  func() error
+	beforeHealthHook  func() error
 }
 
 // ServiceConfig configures a Service.
@@ -244,7 +249,7 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 	if err != nil {
 		// The active file may or may not have been replaced; do not assume
 		// either way. A verified previous revision is the only safe restore.
-		return s.failAfterApply(ctx, lease, dep, req, generation, previous, "ACTIVATION_FAILED", err)
+		return s.failAfterApply(ctx, lease, dep, req, generation, snapshot, previous, "ACTIVATION_FAILED", err)
 	}
 	_ = activated
 	if previous != nil {
@@ -254,35 +259,67 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 		dep.PreviousRevisionID = previous.ID
 	}
 
+	if s.beforeRestartHook != nil {
+		if err := s.beforeRestartHook(); err != nil {
+			return nil, err
+		}
+	}
+	// Pre-restart ownership proof: a stale owner must not dispatch a
+	// systemd restart after a newer owner took the node over. The check is a
+	// point-in-time proof; a lease that expires immediately afterwards can
+	// still race the systemctl call, which is why the post-restart proof and
+	// the final CAS below exist as detection and convergence.
+	if err := s.repo.AssertOwnership(ctx, lease, generation, dep.NodeID, revision.ID); err != nil {
+		return nil, err
+	}
+
 	// The restart outcome is not judged here: the real identity and health
 	// below decide what happened.
 	restartErr := s.controller.Restart(ctx)
 	s.recordRestartCheck(ctx, dep, restartErr)
 
+	if s.afterRestartHook != nil {
+		if err := s.afterRestartHook(); err != nil {
+			return nil, err
+		}
+	}
+	// Post-restart ownership proof: if another owner completed a deployment
+	// while this worker restarted, its state is authoritative; this worker
+	// never interprets the result as its own.
+	if err := s.repo.AssertOwnership(ctx, lease, generation, dep.NodeID, revision.ID); err != nil {
+		return nil, err
+	}
+
 	if err := s.repo.Transition(ctx, lease, dep.ID, StateApplying, StateVerifying, generation, "", ""); err != nil {
 		return nil, err
 	}
 	dep.State = StateVerifying
+	if s.beforeHealthHook != nil {
+		if err := s.beforeHealthHook(); err != nil {
+			return nil, err
+		}
+	}
 
 	healthContext, err := contextFromRendered(rendered.Content)
 	if err != nil {
-		return s.startRollback(ctx, lease, dep, generation, "HEALTH_CONTEXT_INVALID", err)
+		return s.startRollback(ctx, lease, dep, generation, snapshot, "HEALTH_CONTEXT_INVALID", err)
 	}
 	healthContext.PreviousPID = previousPID
 	healthReport := s.health.Check(ctx, healthContext)
 	s.recordHealth(ctx, dep, PhaseActive, healthReport)
 	if !healthReport.Healthy {
-		return s.startRollback(ctx, lease, dep, generation, "HEALTH_FAILED",
+		return s.startRollback(ctx, lease, dep, generation, snapshot, "HEALTH_FAILED",
 			core.NewErrorf(core.ErrUnavailable, op, "the health checks failed: %s", strings.Join(healthReport.FailedLayers(), ",")))
 	}
 	if s.reconciler != nil {
 		if _, err := s.reconciler.ReconcileNode(ctx, req.NodeID); err != nil {
-			return s.startRollback(ctx, lease, dep, generation, "RECONCILE_FAILED", err)
+			return s.startRollback(ctx, lease, dep, generation, snapshot, "RECONCILE_FAILED", err)
 		}
 	}
 	s.observeEpoch(ctx, dep, healthContext)
 
-	if err := s.repo.Transition(ctx, lease, dep.ID, StateVerifying, StateActive, generation, "", ""); err != nil {
+	if err := s.repo.TransitionActive(ctx, lease, dep.ID, StateVerifying, generation,
+		dep.NodeID, revision.ID, "", ""); err != nil {
 		return nil, err
 	}
 	dep.State = StateActive
@@ -296,17 +333,17 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 // failAfterApply handles an activation error without assuming the active
 // file state: a verified previous revision is restored when one exists,
 // otherwise the deployment is DEGRADED.
-func (s *Service) failAfterApply(ctx context.Context, lease *coordination.Lease, dep *Deployment, req Request, generation int64, previous *config.Revision, code string, cause error) (*Deployment, error) {
+func (s *Service) failAfterApply(ctx context.Context, lease *coordination.Lease, dep *Deployment, req Request, generation int64, snapshot *user.DesiredSnapshot, previous *config.Revision, code string, cause error) (*Deployment, error) {
 	if previous != nil {
 		dep.PreviousRevisionID = previous.ID
 		_ = s.repo.SetPrevious(ctx, lease, dep.ID, previous.ID, generation)
 	}
-	return s.startRollback(ctx, lease, dep, generation, code, cause)
+	return s.startRollback(ctx, lease, dep, generation, snapshot, code, cause)
 }
 
 // startRollback moves the deployment into ROLLING_BACK and restores the
 // previous verified revision. Any failure ends in DEGRADED.
-func (s *Service) startRollback(ctx context.Context, lease *coordination.Lease, dep *Deployment, generation int64, code string, cause error) (*Deployment, error) {
+func (s *Service) startRollback(ctx context.Context, lease *coordination.Lease, dep *Deployment, generation int64, desired *user.DesiredSnapshot, code string, cause error) (*Deployment, error) {
 	if err := s.repo.Transition(ctx, lease, dep.ID, dep.State, StateRollingBack, generation, code, cause.Error()); err != nil {
 		return nil, err
 	}
@@ -340,6 +377,10 @@ func (s *Service) startRollback(ctx context.Context, lease *coordination.Lease, 
 			core.NewErrorf(core.ErrUnavailable, "deployment.rollback", "the rollback health checks failed: %s", strings.Join(report.FailedLayers(), ",")))
 	}
 	s.observeEpoch(ctx, dep, rollbackContext)
+	drifted := s.markRollbackDrift(ctx, dep, desired, content)
+	if drifted > 0 {
+		code = "ROLLED_BACK_WITH_DESIRED_DRIFT"
+	}
 	if err := s.repo.Transition(ctx, lease, dep.ID, StateRollingBack, StateRolledBack, generation, code, cause.Error()); err != nil {
 		return nil, err
 	}
@@ -503,6 +544,88 @@ func contextFromRendered(content []byte) (health.DeploymentContext, error) {
 		dc.Inbounds = append(dc.Inbounds, expectation)
 	}
 	return dc, nil
+}
+
+// markRollbackDrift records the desired users that the restored previous
+// revision does not contain. ROLLED_BACK only means the previous revision
+// is active; it never claims that the current desired state is restored.
+// The affected credentials become DRIFTED so the next reconciliation
+// converges them, and the drift survives in the deployment checks.
+func (s *Service) markRollbackDrift(ctx context.Context, dep *Deployment, desired *user.DesiredSnapshot, previousContent []byte) int {
+	if desired == nil {
+		_ = s.repo.AddCheck(ctx, Check{
+			DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
+			Status: "SKIP", Detail: "the desired state could not be read; drift is unknown",
+		})
+		return 0
+	}
+	wanted := desiredRuntimeKeys(desired)
+	restored := renderedRuntimeKeys(previousContent)
+	var missing []string
+	for key := range wanted {
+		if !restored[key] {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) == 0 {
+		_ = s.repo.AddCheck(ctx, Check{
+			DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
+			Status: "PASS", Detail: "the restored revision contains every desired runtime key",
+		})
+		return 0
+	}
+	if err := s.users.MarkRuntimeMissing(ctx, missing); err != nil {
+		_ = s.repo.AddCheck(ctx, Check{
+			DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
+			Status: "FAIL", Detail: "the desired users missing from the restored revision could not be marked DRIFTED",
+		})
+		return len(missing)
+	}
+	_ = s.repo.AddCheck(ctx, Check{
+		DeploymentID: dep.ID, Phase: PhaseRollback, CheckType: "desired_drift",
+		Status: "FAIL", Detail: "the restored revision is missing desired runtime users; they are marked DRIFTED for reconciliation",
+	})
+	return len(missing)
+}
+
+// desiredRuntimeKeys lists every enabled desired runtime key.
+func desiredRuntimeKeys(desired *user.DesiredSnapshot) map[string]bool {
+	keys := map[string]bool{}
+	for _, inbound := range desired.Config.Inbounds {
+		for _, u := range inbound.Users {
+			if u.Enabled {
+				keys[u.RuntimeKey] = true
+			}
+		}
+	}
+	return keys
+}
+
+// renderedRuntimeKeys lists the client emails of a rendered configuration.
+func renderedRuntimeKeys(content []byte) map[string]bool {
+	keys := map[string]bool{}
+	var parsed struct {
+		Inbounds []struct {
+			Tag      string `json:"tag"`
+			Settings struct {
+				Clients []struct {
+					Email string `json:"email"`
+				} `json:"clients"`
+			} `json:"settings"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(content, &parsed); err != nil {
+		return keys
+	}
+	for _, inbound := range parsed.Inbounds {
+		if inbound.Tag == "api" {
+			continue
+		}
+		for _, client := range inbound.Settings.Clients {
+			keys[client.Email] = true
+		}
+	}
+	return keys
 }
 
 // snapshotSecrets collects the credentials of the snapshot for validator

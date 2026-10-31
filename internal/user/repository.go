@@ -659,3 +659,30 @@ func nullableString(value string) any {
 	}
 	return value
 }
+
+// MarkRuntimeMissing marks desired credentials that the restored previous
+// configuration does not contain as DRIFTED with an observed absence. It is
+// the honest state after a rollback: the previous revision is active, but
+// the current desired users are not in it, and the next reconciliation has
+// to converge them.
+func (r *Repository) MarkRuntimeMissing(ctx context.Context, runtimeKeys []string) error {
+	if len(runtimeKeys) == 0 {
+		return nil
+	}
+	const op = "user.Repository.MarkRuntimeMissing"
+	return database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
+		for _, key := range runtimeKeys {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE user_credentials
+				SET sync_state = 'DRIFTED', credential_verified = 'UNKNOWN',
+				    observed_present = 0,
+				    last_error_code = 'ROLLBACK_DESIRED_DRIFT',
+				    last_error_message = 'the restored revision does not contain this desired user',
+				    reconciled_at_ms = `+dbNow+`, updated_at_ms = `+dbNow+`
+				WHERE runtime_key = ? AND desired_present = 1`, key); err != nil {
+				return core.NewErrorf(core.ErrUnavailable, op, "mark runtime drift: %v", err)
+			}
+		}
+		return nil
+	})
+}

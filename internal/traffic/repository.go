@@ -393,7 +393,22 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 			return core.NewErrorf(core.ErrUnavailable, "traffic.Repository.ApplySample", "no open epoch for node %q", nodeID)
 		}
 		if current.ID != epoch.ID {
-			epoch = current
+			// The epoch this sample was read under is gone. Applying the
+			// counters to the new epoch would attribute another process'
+			// traffic to it, so the sample is discarded and the window is
+			// recorded as a gap.
+			since := epoch.OpenedAtMs
+			if epoch.LastSampledAtMs != nil {
+				since = *epoch.LastSampledAtMs
+			}
+			if err := r.recordGapTx(ctx, tx, nodeID, epoch.ID, gapReasonCollectorPaused,
+				nil, since, nil, `{"note":"sample arrived after its epoch was closed"}`); err != nil {
+				return err
+			}
+			result.Gaps = append(result.Gaps, Gap{
+				NodeID: nodeID, EpochID: epoch.ID, Reason: gapReasonCollectorPaused, StartedAtMs: since,
+			})
+			return errStaleSample
 		}
 
 		// Phase 1: resolve every counter and detect rollbacks before any
@@ -579,11 +594,19 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 		}
 		return nil
 	})
+	if errors.Is(err, errStaleSample) {
+		// The gap was committed with the transaction; report the discard.
+		return result, ErrStaleSample
+	}
 	if err != nil {
 		return ApplyResult{}, err
 	}
 	return result, nil
 }
+
+// errStaleSample is the internal marker used to commit the gap and skip the
+// sample; callers see ErrStaleSample.
+var errStaleSample = errors.New("traffic: stale sample")
 
 // identityProvenNewEpoch reports whether the epoch was opened because a
 // full process identity was observed to be new. Only then may counters

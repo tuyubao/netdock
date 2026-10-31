@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"testing"
@@ -688,5 +689,111 @@ func TestEpochIdentityIgnoresWallClockAdjustments(t *testing.T) {
 	}
 	if third.Reason != "RESTART" {
 		t.Fatalf("epoch reason = %s, want RESTART", third.Reason)
+	}
+}
+
+// TestStaleEpochSampleIsRejected pins the late-sample rule: a sample whose
+// epoch was already replaced must never be attributed to the new epoch.
+func TestStaleEpochSampleIsRejected(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	oldEpoch, err := manager.Observe(context.Background(), "node-1", identity(41), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if err := repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", oldEpoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 500},
+	}); err != nil {
+		t.Fatalf("first ApplySample: %v", err)
+	}
+	newEpoch, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe after restart: %v", err)
+	}
+
+	// The delayed sample carries the old process' counter value.
+	if _, err := repo.ApplySample(context.Background(), "node-1", oldEpoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 800},
+	}); !errors.Is(err, ErrStaleSample) {
+		t.Fatalf("stale ApplySample error = %v, want %v", err, ErrStaleSample)
+	}
+	var entries, sum int
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&entries, &sum); err != nil {
+		t.Fatalf("count ledger: %v", err)
+	}
+	if entries != 1 || sum != 500 {
+		t.Fatalf("ledger = %d rows / %d bytes, want only the old epoch's 500", entries, sum)
+	}
+
+	// The new epoch counts the new process' value from zero.
+	result, err := repo.ApplySample(context.Background(), "node-1", newEpoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 200},
+	})
+	if err != nil {
+		t.Fatalf("new ApplySample: %v", err)
+	}
+	if len(result.LedgerEntries) != 1 || result.LedgerEntries[0].DeltaBytes != 200 {
+		t.Fatalf("ledger = %+v, want the new epoch's 200", result.LedgerEntries)
+	}
+}
+
+// TestLegacyEpochWithoutIdentityIsNotTrusted pins the migration-0003 rule: a
+// legacy epoch carries only a wall-clock start time, so an observed
+// identity upgrade must not be treated as a trusted restart (which would
+// assume a zero counter baseline).
+func TestLegacyEpochWithoutIdentityIsNotTrusted(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	if _, err := db.Exec(`INSERT INTO core_epochs
+		(id, node_id, pid, process_started_ms, reason, integrity_status, opened_at_ms)
+		VALUES ('legacy-epoch','node-1',42,?, 'START','OPEN',1)`, time.Unix(1000, 0).UnixMilli()); err != nil {
+		t.Fatalf("insert legacy epoch: %v", err)
+	}
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	// The wall clock moved; the observed identity carries raw ticks.
+	shifted := core.CoreProcessIdentity{
+		PID: 42, BootID: "boot-a", StartTicks: 12345,
+		StartedAt: time.Unix(4600, 0), UptimeSeconds: 1,
+	}
+	epoch, err := manager.Observe(context.Background(), "node-1", shifted, false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if epoch.ID == "legacy-epoch" {
+		t.Fatal("the legacy epoch was treated as continuous without identity evidence")
+	}
+	var anomaly string
+	if err := db.QueryRow(`SELECT COALESCE(anomaly_reason,'') FROM core_epochs WHERE id='legacy-epoch'`).Scan(&anomaly); err != nil {
+		t.Fatalf("read legacy epoch: %v", err)
+	}
+	if anomaly != "IDENTITY_AMBIGUOUS" {
+		t.Fatalf("legacy epoch anomaly = %s, want IDENTITY_AMBIGUOUS", anomaly)
+	}
+	if epoch.Reason != "UNKNOWN" {
+		t.Fatalf("new epoch reason = %s, want UNKNOWN (no zero-baseline claim)", epoch.Reason)
+	}
+	result, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 800},
+	})
+	if err != nil {
+		t.Fatalf("ApplySample: %v", err)
+	}
+	if len(result.LedgerEntries) != 0 {
+		t.Fatalf("ledger = %+v, want no zero-baseline entry", result.LedgerEntries)
+	}
+	if len(result.Gaps) == 0 {
+		t.Fatal("no gap was recorded for the untrusted legacy identity")
 	}
 }

@@ -133,6 +133,27 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil, nil, nil)
 			return err
 
+		case legacyIdentityUpgrade(open, identity):
+			// The open epoch predates migration 0003 and carries only a
+			// wall-clock start time. Comparing it with a raw-ticks identity
+			// would misread a clock adjustment as a restart and could count
+			// counters from zero without evidence. Close it as ambiguous and
+			// open an UNKNOWN epoch whose counters are baselined, not
+			// zero-counted.
+			if err := m.repo.closeEpochTx(ctx, tx, open, epochIntegrityIncomplete, anomalyIdentityAmbiguous); err != nil {
+				return err
+			}
+			since := open.OpenedAtMs
+			if open.IncompleteSinceMs != nil {
+				since = *open.IncompleteSinceMs
+			}
+			if err := m.repo.recordGapTx(ctx, tx, nodeID, open.ID, gapReasonCollectorPaused,
+				nil, since, nil, `{"note":"the historical epoch identity is not trustworthy"}`); err != nil {
+				return err
+			}
+			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil, nil, nil)
+			return err
+
 		case !sameIdentity(open, identity):
 			// Identity change: the core restarted.
 			if orderlyPrevious {
@@ -174,6 +195,16 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 		return nil, err
 	}
 	return epoch, nil
+}
+
+// legacyIdentityUpgrade reports whether the open epoch has a wall-clock
+// identity only (migration 0003 rows) while the observation carries the new
+// raw-ticks identity. Continuity cannot be proven in that case.
+func legacyIdentityUpgrade(open *Epoch, identity core.CoreProcessIdentity) bool {
+	if open.PID == nil || open.StartTicks != nil || open.BootID != nil {
+		return false
+	}
+	return identity.StartTicks > 0 || identity.BootID != ""
 }
 
 // sameIdentity decides whether the observed identity continues the open

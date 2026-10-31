@@ -158,6 +158,9 @@ var (
 	// ErrSamplingFailed marks a sample that could not be taken; the
 	// collector records a gap for it.
 	ErrSamplingFailed = errors.New("traffic: sampling failed")
+	// ErrStaleSample marks a sample whose epoch was already replaced. It is
+	// never applied: attributing it to the new epoch would mix processes.
+	ErrStaleSample = errors.New("traffic: sample belongs to a closed epoch")
 )
 
 // ProcessIdentityProbe observes the identity of the core process. The

@@ -112,6 +112,28 @@ func (c *Collector) Sample(ctx context.Context, nodeID string) error {
 	}
 	c.setLastSampleFailed(false)
 
+	// The counters were read over an interval during which the core may
+	// have restarted. A second identity observation proves the sample is
+	// still from the same process; otherwise the counters are discarded and
+	// the window becomes a gap.
+	after, probeErr := c.probe.Probe(ctx)
+	if probeErr != nil || !sameCoreIdentity(identity, after) {
+		since := epoch.OpenedAtMs
+		if epoch.LastSampledAtMs != nil {
+			since = *epoch.LastSampledAtMs
+		}
+		detail := `{"note":"the core identity was not stable while the sample was read"}`
+		if probeErr != nil {
+			detail = `{"note":"the core identity could not be re-observed after the sample"}`
+		}
+		if err := c.repo.RecordGap(ctx, nodeID, epoch.ID, gapReasonCollectorPaused,
+			nil, since, nil, detail); err != nil {
+			c.logger.Warn("traffic gap recording failed", slog.String("node_id", nodeID), slog.String("error_class", errorClassName(err)))
+		}
+		return core.NewErrorf(core.ErrAbnormalResponse, "traffic.Collector.Sample",
+			"the core identity changed while the sample was read; the sample was discarded")
+	}
+
 	if _, err := c.repo.ApplySample(ctx, nodeID, epoch, snapshot.Counters); err != nil {
 		c.logger.Warn("traffic sample application failed",
 			slog.String("node_id", nodeID), slog.String("error_class", errorClassName(err)))
@@ -130,6 +152,25 @@ func (c *Collector) setLastSampleFailed(value bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastSampleFailed = value
+}
+
+// sameCoreIdentity reports whether two identity observations describe the
+// same process. Raw ticks and boot id win; a legacy identity without them
+// falls back to the PID and wall-clock start time.
+func sameCoreIdentity(first, second core.CoreProcessIdentity) bool {
+	if first.PID != second.PID {
+		return false
+	}
+	if first.StartTicks > 0 && second.StartTicks > 0 {
+		if first.StartTicks != second.StartTicks {
+			return false
+		}
+		if first.BootID != "" && second.BootID != "" && first.BootID != second.BootID {
+			return false
+		}
+		return true
+	}
+	return first.StartedAt.Equal(second.StartedAt)
 }
 
 func errorClassName(err error) string {

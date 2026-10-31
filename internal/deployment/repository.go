@@ -186,6 +186,65 @@ func scanDeployment(row interface{ Scan(...any) error }) (*Deployment, error) {
 	return &d, nil
 }
 
+// AssertOwnership proves, inside a fenced transaction, that this lease still
+// owns the node and that the node still points at the given release
+// revision. A stale owner detects a takeover before dispatching any further
+// external side effect.
+func (r *Repository) AssertOwnership(ctx context.Context, lease *coordination.Lease, generation int64, nodeID, revisionID string) error {
+	const op = "deployment.Repository.AssertOwnership"
+	if lease == nil {
+		return core.NewError(core.ErrInvalidArgument, op, "lease is required")
+	}
+	return database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
+		if err := lease.AssertCurrent(tx, generation); err != nil {
+			return err
+		}
+		var active sql.NullString
+		if err := tx.QueryRowContext(ctx,
+			`SELECT active_revision_id FROM nodes WHERE id = ?`, nodeID).Scan(&active); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "read the node active revision: %v", err)
+		}
+		if !active.Valid || active.String != revisionID {
+			return ErrOwnershipLost
+		}
+		return nil
+	})
+}
+
+// TransitionActive is the final deployment CAS: it additionally requires the
+// node to still point at the candidate revision, so a stale owner can never
+// mark a superseded deployment ACTIVE.
+func (r *Repository) TransitionActive(ctx context.Context, lease *coordination.Lease, id string, from State, generation int64, nodeID, revisionID, code, message string) error {
+	const op = "deployment.Repository.TransitionActive"
+	if lease == nil {
+		return core.NewError(core.ErrInvalidArgument, op, "lease is required")
+	}
+	return database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
+		if err := lease.AssertCurrent(tx, generation); err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `
+			UPDATE deployments
+			SET state = 'ACTIVE', fencing_token = ?, lease_owner = ?,
+			    error_code = ?, error_message = ?, finished_at_ms = `+dbNow+`
+			WHERE id = ? AND state = ?
+			  AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND active_revision_id = ?)`,
+			lease.FencingToken, lease.OwnerID, nullableString(code), nullableString(message),
+			id, string(from), nodeID, revisionID)
+		if err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "activate deployment: %v", err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "count activation: %v", err)
+		}
+		if affected != 1 {
+			return ErrOwnershipLost
+		}
+		return nil
+	})
+}
+
 func isUniqueViolation(err error) bool {
 	return err != nil && stringsContains(err.Error(), "UNIQUE constraint failed")
 }

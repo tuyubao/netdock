@@ -26,9 +26,13 @@ func (p *fakeProbe) Probe(context.Context) (core.CoreProcessIdentity, error) {
 type fakeCounters struct {
 	snapshot core.CounterSnapshot
 	err      error
+	hook     func()
 }
 
 func (c *fakeCounters) ReadUserCounters(context.Context) (core.CounterSnapshot, error) {
+	if c.hook != nil {
+		c.hook()
+	}
 	return c.snapshot, c.err
 }
 
@@ -235,5 +239,54 @@ func TestSampleHonorsTheTransactionBoundary(t *testing.T) {
 	}
 	if entries != 0 {
 		t.Fatalf("%d ledger entries survived the failed transaction, want 0", entries)
+	}
+}
+
+// TestSampleDiscardsCountersWhenTheIdentityChangesMidRead covers the restart
+// race: the counters were read while the core restarted, so they can belong
+// to either process. The sample is discarded, a gap is recorded, and the
+// next sample counts the new process from zero in a RESTART epoch.
+func TestSampleDiscardsCountersWhenTheIdentityChangesMidRead(t *testing.T) {
+	db, probe, counters, collector := sampleEnv(t)
+	if err := collector.repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
+	counters.snapshot = core.CounterSnapshot{
+		Counters: []core.UserCounter{{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 900}},
+	}
+	counters.hook = func() { probe.identity = identity(43) }
+
+	if err := collector.Sample(context.Background(), "node-1"); err == nil {
+		t.Fatal("Sample succeeded although the identity changed mid-read")
+	}
+	var entries int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM usage_ledger`).Scan(&entries); err != nil {
+		t.Fatalf("count ledger: %v", err)
+	}
+	if entries != 0 {
+		t.Fatalf("%d ledger entries after the discarded sample, want 0", entries)
+	}
+	var gaps int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM traffic_gaps WHERE reason = 'COLLECTOR_PAUSED'`).Scan(&gaps); err != nil {
+		t.Fatalf("count gaps: %v", err)
+	}
+	if gaps == 0 {
+		t.Fatal("the discarded sample left no gap")
+	}
+
+	// The next stable sample belongs to the new process and counts from zero.
+	counters.hook = nil
+	counters.snapshot = core.CounterSnapshot{
+		Counters: []core.UserCounter{{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 200}},
+	}
+	if err := collector.Sample(context.Background(), "node-1"); err != nil {
+		t.Fatalf("second Sample: %v", err)
+	}
+	var sum int
+	if err := db.QueryRow(`SELECT COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&sum); err != nil {
+		t.Fatalf("sum ledger: %v", err)
+	}
+	if sum != 200 {
+		t.Fatalf("ledger sum = %d, want the new process' 200 only", sum)
 	}
 }
