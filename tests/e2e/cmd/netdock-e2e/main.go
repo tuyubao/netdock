@@ -39,7 +39,13 @@ func run() error {
 		return err
 	}
 	supervisorProcess := e2esupervisor.New(binary, configPath, logPath, pidPath, workdir)
-	if adoptText := os.Getenv("NETDOCK_E2E_ADOPT_PID"); adoptText != "" {
+	adoptText := os.Getenv("NETDOCK_E2E_ADOPT_PID")
+	keepAdoptedCore := os.Getenv("NETDOCK_E2E_KEEP_ADOPTED_CORE") == "1"
+	if keepAdoptedCore && adoptText == "" {
+		return fmt.Errorf("NETDOCK_E2E_KEEP_ADOPTED_CORE requires NETDOCK_E2E_ADOPT_PID")
+	}
+	stopSupervisedCore := true
+	if adoptText != "" {
 		pid, err := strconv.Atoi(adoptText)
 		if err != nil {
 			return fmt.Errorf("invalid adopt pid: %w", err)
@@ -47,10 +53,18 @@ func run() error {
 		if err := supervisorProcess.Adopt(pid); err != nil {
 			return err
 		}
+		// E2E-3 keeps the test-owned core alive across a NetDock-only
+		// restart. This opt-in is valid only with an adopted core and never
+		// changes the default start/stop path.
+		if keepAdoptedCore {
+			stopSupervisedCore = false
+		}
 	} else if err := supervisorProcess.Start(); err != nil {
 		return fmt.Errorf("start xray: %w", err)
 	}
-	defer func() { _ = supervisorProcess.Stop() }()
+	if stopSupervisedCore {
+		defer func() { _ = supervisorProcess.Stop() }()
+	}
 	if netdockPIDPath != "" {
 		_ = os.WriteFile(netdockPIDPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
 	}
