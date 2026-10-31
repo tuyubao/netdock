@@ -151,6 +151,21 @@ func (p *ProcessIdentity) Alive() bool {
 	return state != 'Z' && state != 'X'
 }
 
+// MatchesCurrent re-reads the process identity and reports whether the PID
+// still names the same process incarnation. It returns false for an exited,
+// zombie or reused PID, and whenever the identity or work-directory ownership
+// cannot be proven.
+func (p *ProcessIdentity) MatchesCurrent() bool {
+	if p == nil || !p.Alive() {
+		return false
+	}
+	current, err := RegisterProcess(p.PID, p.Workdir)
+	if err != nil {
+		return false
+	}
+	return p.SameProcess(current)
+}
+
 // Signal re-reads the process identity and sends SIGTERM or SIGKILL only when
 // every recorded field still matches and the work-directory ownership is
 // proven again. A pidfd pins the process instance before the re-check, so a
@@ -244,20 +259,20 @@ func (r *Registry) Terminate(pid int, timeout time.Duration) (string, error) {
 		return "", err
 	}
 	deadline := time.Now().Add(timeout)
-	for identity.Alive() && time.Now().Before(deadline) {
+	for identity.MatchesCurrent() && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !identity.Alive() {
+	if !identity.MatchesCurrent() {
 		return TerminationSIGTERM, nil
 	}
 	if err := identity.Signal(syscall.SIGKILL); err != nil {
 		return TerminationSIGTERM, err
 	}
 	deadline = time.Now().Add(5 * time.Second)
-	for identity.Alive() && time.Now().Before(deadline) {
+	for identity.MatchesCurrent() && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if identity.Alive() {
+	if identity.MatchesCurrent() {
 		return TerminationSIGKILL, fmt.Errorf("pid %d survived SIGKILL", pid)
 	}
 	return TerminationSIGKILL, nil

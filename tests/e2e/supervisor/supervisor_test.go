@@ -319,3 +319,34 @@ func startRawXrayHelper(t *testing.T, workdir, config, ready string, ignoreTerm 
 	t.Fatalf("raw helper pid %d did not become ready", cmd.Process.Pid)
 	return nil
 }
+
+// TestXrayStatusAndProbeRejectReusedIdentity ensures Status and Probe never
+// report a PID reused by another process incarnation as the supervised core.
+func TestXrayStatusAndProbeRejectReusedIdentity(t *testing.T) {
+	env := newXrayTestEnv(t, false)
+	original := env.start(t)
+	tampered := *original
+	tampered.StartTicks++
+	env.setIdentity(&tampered)
+	t.Cleanup(func() { env.setIdentity(original) })
+
+	status, err := env.x.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.Running {
+		t.Fatal("Status reported a reused-PID identity as running")
+	}
+	probe, err := env.x.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if probe.PID != 0 || probe.StartTicks != 0 {
+		t.Fatalf("Probe returned a reused-PID identity: %+v", probe)
+	}
+
+	env.setIdentity(original)
+	if err := env.x.Stop(); err != nil {
+		t.Fatalf("cleanup Stop: %v", err)
+	}
+}

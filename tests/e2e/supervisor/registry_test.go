@@ -351,3 +351,36 @@ func TestRegisterRejectsSiblingWorkdirPrefix(t *testing.T) {
 		t.Fatal("a sibling path satisfied the workdir prefix check")
 	}
 }
+
+// TestRegistryMatchesCurrentRejectsReusedIdentity simulates a PID reused by a
+// different process incarnation: every identity field change must make the
+// recorded identity non-current.
+func TestRegistryMatchesCurrentRejectsReusedIdentity(t *testing.T) {
+	workdir := t.TempDir()
+	cmd := startRegistryHelper(t, workdir, false)
+	registry := &Registry{}
+	identity := mustRegister(t, registry, cmd.Process.Pid, workdir)
+	defer stopHelper(t, cmd, identity)
+
+	if !identity.MatchesCurrent() {
+		t.Fatal("the live matching identity is not current")
+	}
+	cases := []struct {
+		name   string
+		mutate func(*ProcessIdentity)
+	}{
+		{"start_ticks", func(p *ProcessIdentity) { p.StartTicks++ }},
+		{"executable", func(p *ProcessIdentity) { p.Exe = "/bin/false" }},
+		{"boot_id", func(p *ProcessIdentity) { p.BootID = "not-this-boot" }},
+		{"workdir", func(p *ProcessIdentity) { p.Workdir = t.TempDir() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tampered := *identity
+			tc.mutate(&tampered)
+			if tampered.MatchesCurrent() {
+				t.Fatal("a reused-PID simulation was reported current")
+			}
+		})
+	}
+}

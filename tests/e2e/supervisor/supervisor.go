@@ -227,13 +227,15 @@ func (x *Xray) Restart(ctx context.Context) error {
 	return x.startLocked()
 }
 
-// Status reports whether the supervised process is alive.
+// Status reports whether the supervised process is alive. A reused PID with a
+// different identity is not the supervised process and is reported not
+// running.
 func (x *Xray) Status(context.Context) (core.ProcessStatus, error) {
 	x.mu.Lock()
 	pid := x.pid
 	identity := x.identity
 	x.mu.Unlock()
-	running := identity != nil && identity.Alive()
+	running := identity != nil && identity.MatchesCurrent()
 	return core.ProcessStatus{Running: running, PID: pid}, nil
 }
 
@@ -250,7 +252,7 @@ func (x *Xray) Probe(context.Context) (core.CoreProcessIdentity, error) {
 	pid := x.pid
 	identity := x.identity
 	x.mu.Unlock()
-	if pid == 0 || identity == nil || !identity.Alive() {
+	if pid == 0 || identity == nil || !identity.MatchesCurrent() {
 		return core.CoreProcessIdentity{}, nil
 	}
 	uptimeContent, err := os.ReadFile("/proc/uptime")
@@ -352,7 +354,7 @@ func waitForExit(identity *ProcessIdentity, exited <-chan struct{}, timeout time
 			default:
 			}
 		}
-		if !identity.Alive() {
+		if !identity.MatchesCurrent() {
 			return true
 		}
 		if time.Now().After(deadline) {
