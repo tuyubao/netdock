@@ -585,3 +585,101 @@ func forceRetryNow(t *testing.T, db *sql.DB) {
 }
 
 func presentPtr(value bool) *bool { return &value }
+
+// TestRotateDispatchesTheRuntimeReplacementAndNeverClaimsVerified pins the
+// rotation chain: the runtime already holds the old credential before the
+// rotation, so the only way the runtime can end up with the new secret is
+// the dispatched Remove+Add. The content axis stays UNVERIFIABLE: presence
+// is observed, credential equality is not.
+func TestRotateDispatchesTheRuntimeReplacementAndNeverClaimsVerified(t *testing.T) {
+	e := newEnv(t)
+
+	op, err := e.service.Create(context.Background(), createReq("old-secret"))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := e.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce (ADD): %v", err)
+	}
+	if _, err := e.service.Rotate(context.Background(), credentialUserID(t, e.db, op.CredentialID), "new-secret"); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	processed, err := e.worker.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce (REPLACE): %v", err)
+	}
+	if processed == nil || processed.State != OperationStateSucceeded {
+		t.Fatalf("processed = %+v, want SUCCEEDED", processed)
+	}
+
+	// Dispatch evidence: the runtime key existed with the old secret before
+	// the rotation; after it, the runtime must hold the new one.
+	users, err := e.adapter.ListRuntimeUsers(context.Background(), "trojan-tls")
+	if err != nil {
+		t.Fatalf("ListRuntimeUsers: %v", err)
+	}
+	if len(users) != 1 || users[0].Credential.Secret != "new-secret" {
+		t.Fatalf("runtime users = %+v, want exactly the rotated credential", users)
+	}
+
+	// Claim evidence: the operation succeeded on presence + UNVERIFIABLE
+	// content, and the VERIFIED state is never written by this flow.
+	assertCredentialSync(t, e.db, "IN_SYNC", "UNVERIFIABLE", presentPtr(true))
+	var verifiedRows int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM user_credentials WHERE credential_verified = 'VERIFIED'`).Scan(&verifiedRows); err != nil {
+		t.Fatalf("count verified rows: %v", err)
+	}
+	if verifiedRows != 0 {
+		t.Fatalf("%d rows claim VERIFIED without comparison evidence", verifiedRows)
+	}
+}
+
+// TestCheckpointSuccessWithFailedMutationStaysRecoverable pins the rule for
+// the checkpoint-succeeded-but-mutation-failed window: the recovery
+// revision exists, the operation is RETRYABLE, the credential is DRIFTED
+// and never IN_SYNC; the retry converges with exactly one revision.
+func TestCheckpointSuccessWithFailedMutationStaysRecoverable(t *testing.T) {
+	e := newEnv(t)
+
+	if _, err := e.service.Create(context.Background(), createReq("alice-secret-1")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	e.adapter.errAdd = core.NewError(core.ErrDeadlineExceeded, "AddUser", "timeout")
+
+	if _, err := e.worker.RunOnce(context.Background()); err == nil {
+		t.Fatal("RunOnce succeeded despite the mutation timeout")
+	}
+	// The checkpoint ran and published before the mutation failed.
+	calls := e.calls.snapshot()
+	if len(calls) < 3 || calls[0] != "render" || calls[1] != "validate" {
+		t.Fatalf("calls = %v, want render+validate before the failed mutation", calls)
+	}
+	for _, call := range calls {
+		if call == "list_users" {
+			t.Fatalf("calls = %v: no observation happened before the failed mutation", calls)
+		}
+	}
+	var revisions int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM config_revisions WHERE kind='RECOVERY'`).Scan(&revisions); err != nil {
+		t.Fatalf("count revisions: %v", err)
+	}
+	if revisions != 1 {
+		t.Fatalf("%d recovery revisions after the failed mutation, want 1 (the checkpoint succeeded)", revisions)
+	}
+	assertOperationState(t, e.db, OperationStateRetryable)
+	assertCredentialSync(t, e.db, "DRIFTED", "", nil)
+
+	// The retry converges on the same revision.
+	e.adapter.errAdd = nil
+	forceRetryNow(t, e.db)
+	if _, err := e.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("retry RunOnce: %v", err)
+	}
+	assertCredentialSync(t, e.db, "IN_SYNC", "UNVERIFIABLE", presentPtr(true))
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM config_revisions WHERE kind='RECOVERY'`).Scan(&revisions); err != nil {
+		t.Fatalf("count revisions: %v", err)
+	}
+	if revisions != 1 {
+		t.Fatalf("%d recovery revisions after the retry, want still 1", revisions)
+	}
+}
