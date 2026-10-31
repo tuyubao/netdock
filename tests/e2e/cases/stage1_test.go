@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -31,26 +32,35 @@ import (
 	"netdock/internal/core/xray"
 	"netdock/internal/database"
 	"netdock/internal/secret"
+	e2esupervisor "netdock/tests/e2e/supervisor"
 )
+
+// fixedAPIPortMu serializes tests that need the fixed Xray API port.
+var fixedAPIPortMu sync.Mutex
 
 const stage1AdminPassword = "stage1-correct-horse-battery-staple"
 
 type stage1Env struct {
-	t          *testing.T
-	root       string
-	workdir    string
-	binary     string
-	netdockBin string
-	e2eBin     string
-	configPath string
-	dataDir    string
-	httpPort   int
-	business   int
-	xrayPID    int
-	netdockPID int
-	netdockCmd *exec.Cmd
-	netdockLog string
-	xrayLog    string
+	t               *testing.T
+	root            string
+	workdir         string
+	binary          string
+	netdockBin      string
+	e2eBin          string
+	configPath      string
+	dataDir         string
+	httpPort        int
+	business        int
+	xrayPID         int
+	netdockPID      int
+	netdockCmd      *exec.Cmd
+	netdockLog      string
+	xrayLog         string
+	registry        *e2esupervisor.Registry
+	netdockIdentity *e2esupervisor.ProcessIdentity
+	xrayIdentity    *e2esupervisor.ProcessIdentity
+	netdockDone     chan struct{}
+	netdockWaitErr  error
 }
 
 func freePort(t *testing.T) int {
@@ -129,8 +139,10 @@ func newStage1Env(t *testing.T) *stage1Env {
 	if binary == "" || !filepath.IsAbs(binary) {
 		t.Fatalf("NETDOCK_XRAY_BINARY must be an absolute path")
 	}
+	fixedAPIPortMu.Lock()
+	t.Cleanup(fixedAPIPortMu.Unlock)
 	if !portFree(10085) {
-		t.Fatalf("STOP: fixed Xray API port 10085 is occupied by an external process")
+		t.Skip("BLOCKED: fixed Xray API port 10085 is occupied by an external process")
 	}
 	e := &stage1Env{
 		t: t, root: root, workdir: workdir, binary: binary,
@@ -139,6 +151,7 @@ func newStage1Env(t *testing.T) *stage1Env {
 		e2eBin:     filepath.Join(workdir, "netdock-e2e"),
 		netdockLog: filepath.Join(workdir, "netdock.log"),
 		xrayLog:    filepath.Join(workdir, "xray.log"),
+		registry:   &e2esupervisor.Registry{},
 	}
 	e.dataDir = filepath.Join(workdir, "data")
 	e.configPath = filepath.Join(workdir, "config.json")
@@ -242,6 +255,7 @@ func (e *stage1Env) startNetDock(runtimeConfig string) {
 		"NETDOCK_E2E_XRAY_LOG="+e.xrayLog,
 		"NETDOCK_E2E_XRAY_PID_FILE="+filepath.Join(e.workdir, "xray.pid"),
 		"NETDOCK_E2E_NETDOCK_PID_FILE="+filepath.Join(e.workdir, "netdock.pid"),
+		"NETDOCK_E2E_WORKDIR="+e.workdir,
 	)
 	logFile, err := os.OpenFile(e.netdockLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -255,13 +269,85 @@ func (e *stage1Env) startNetDock(runtimeConfig string) {
 	}
 	e.netdockCmd = cmd
 	e.netdockPID = cmd.Process.Pid
+	e.netdockDone = make(chan struct{})
+	go func() {
+		e.netdockWaitErr = cmd.Wait()
+		close(e.netdockDone)
+	}()
 	e.t.Cleanup(func() { _ = logFile.Close() })
+	e.t.Cleanup(e.cleanupProcesses)
+	e.netdockIdentity, err = e.registry.Register(e.netdockPID, e.workdir)
+	if err != nil {
+		e.t.Fatalf("register netdock process: %v", err)
+	}
 	e.waitForFile(filepath.Join(e.workdir, "xray.pid"), 10*time.Second)
-	e.waitForFile(filepath.Join(e.workdir, "netdock.pid"), 10*time.Second)
 	e.xrayPID = readPID(e.t, filepath.Join(e.workdir, "xray.pid"))
+	e.xrayIdentity, err = e.registry.Register(e.xrayPID, e.workdir)
+	if err != nil {
+		e.t.Fatalf("register xray process: %v", err)
+	}
+	e.waitForFile(filepath.Join(e.workdir, "netdock.pid"), 10*time.Second)
 	if got := readPID(e.t, filepath.Join(e.workdir, "netdock.pid")); got != e.netdockPID {
 		e.t.Fatalf("netdock pid file = %d, process = %d", got, e.netdockPID)
 	}
+}
+
+// cleanupProcesses is the last-resort cleanup. It stops NetDock first, through
+// the registered identity, so its supervised Xray child stops gracefully;
+// then it terminates any still-live registered Xray identity. Every signal is
+// re-verified by Registry; an identity that changed is never signalled.
+func (e *stage1Env) cleanupProcesses() {
+	if e.registry == nil {
+		return
+	}
+	if e.netdockIdentity != nil {
+		if e.netdockIdentity.Alive() {
+			used, err := e.registry.Terminate(e.netdockPID, 15*time.Second)
+			if err != nil {
+				e.t.Logf("cleanup: netdock pid %d termination failed: %v", e.netdockPID, err)
+			} else {
+				e.t.Logf("cleanup: netdock pid %d termination=%s", e.netdockPID, used)
+			}
+		}
+		if e.netdockDone != nil {
+			select {
+			case <-e.netdockDone:
+			case <-time.After(5 * time.Second):
+				e.t.Logf("cleanup: netdock pid %d was not reaped", e.netdockPID)
+			}
+		}
+	}
+	if e.xrayIdentity != nil && e.xrayIdentity.Alive() {
+		used, err := e.registry.Terminate(e.xrayPID, 5*time.Second)
+		if err != nil {
+			e.t.Logf("cleanup: xray pid %d termination failed: %v", e.xrayPID, err)
+		} else {
+			e.t.Logf("cleanup: xray pid %d termination=%s", e.xrayPID, used)
+		}
+	}
+	for _, entry := range e.registry.Cleanup(e.workdir) {
+		e.t.Logf("cleanup: %s", entry)
+	}
+}
+
+// stopNetDockGracefully sends SIGTERM through the registered identity, waits
+// for exit, and requests SIGKILL only after the timeout. It returns which
+// signal ended the process so the test can assert graceful termination.
+func (e *stage1Env) stopNetDockGracefully(t *testing.T, timeout time.Duration) string {
+	t.Helper()
+	used, err := e.registry.Terminate(e.netdockPID, timeout)
+	if err != nil {
+		t.Fatalf("terminate netdock pid %d: %v", e.netdockPID, err)
+	}
+	if used == e2esupervisor.TerminationNone {
+		t.Fatalf("netdock pid %d was not running before termination", e.netdockPID)
+	}
+	select {
+	case <-e.netdockDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("netdock pid %d was not reaped after %s", e.netdockPID, used)
+	}
+	return used
 }
 
 func readPID(t *testing.T, path string) int {
@@ -336,25 +422,6 @@ func (e *stage1Env) verifyListener(port, pid int) {
 	e.t.Fatalf("cannot prove listener :%d belongs to pid %d\n%s", port, pid, output)
 }
 
-func (e *stage1Env) verifyOwnership(pid int, binary string) {
-	e.t.Helper()
-	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		e.t.Fatalf("read exe of pid %d: %v", pid, err)
-	}
-	if strings.TrimSuffix(exe, " (deleted)") != binary {
-		e.t.Fatalf("pid %d exe = %s, want %s", pid, exe, binary)
-	}
-}
-
-func (e *stage1Env) signalOwned(pid int, binary string, signal syscall.Signal) {
-	e.t.Helper()
-	e.verifyOwnership(pid, binary)
-	if err := syscall.Kill(pid, signal); err != nil {
-		e.t.Fatalf("signal pid %d: %v", pid, err)
-	}
-}
-
 func TestStage1RealProcessLifecycle(t *testing.T) {
 	e := newStage1Env(t)
 	certPath, keyPath := writeStage1Certificate(t, e.workdir)
@@ -362,28 +429,15 @@ func TestStage1RealProcessLifecycle(t *testing.T) {
 	runtimeConfig := e.writeRuntimeConfig(certPath, keyPath)
 	e.bootstrapAdmin()
 	e.startNetDock(runtimeConfig)
-	t.Cleanup(func() {
-		stopOwned := func(pid int, binary string) {
-			if pid <= 0 || !processAlive(pid) {
-				return
-			}
-			exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-			if err != nil || strings.TrimSuffix(exe, " (deleted)") != binary {
-				return
-			}
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
-		stopOwned(e.netdockPID, e.e2eBin)
-		stopOwned(e.xrayPID, e.binary)
-	})
-	e.verifyOwnership(e.netdockPID, e.e2eBin)
-	e.verifyOwnership(e.xrayPID, e.binary)
+	if e.xrayIdentity == nil || e.netdockIdentity == nil {
+		t.Fatal("the test processes were not registered with verified identities")
+	}
 	cmdline, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", e.xrayPID))
 	if !strings.Contains(string(cmdline), runtimeConfig) {
 		t.Fatalf("the Xray process does not reference the runtime configuration: %q", cmdline)
 	}
-	t.Logf("xray pid=%d exe=%s config=%s", e.xrayPID, e.binary, runtimeConfig)
-	t.Logf("netdock pid=%d exe=%s http_port=%d business_port=%d", e.netdockPID, e.e2eBin, e.httpPort, e.business)
+	t.Logf("xray pid=%d exe=%s config=%s", e.xrayIdentity.PID, e.xrayIdentity.Exe, runtimeConfig)
+	t.Logf("netdock pid=%d exe=%s http_port=%d business_port=%d", e.netdockIdentity.PID, e.netdockIdentity.Exe, e.httpPort, e.business)
 
 	liveCode, liveBody := e.waitForStatus("/health/live", http.StatusOK, 30*time.Second)
 	if liveCode != http.StatusOK {
@@ -457,7 +511,9 @@ func TestStage1RealProcessLifecycle(t *testing.T) {
 		t.Logf("me after logout=%d", code)
 	}
 
-	e.signalOwned(e.xrayPID, e.binary, syscall.SIGTERM)
+	if err := e.registry.Signal(e.xrayPID, syscall.SIGTERM); err != nil {
+		t.Fatalf("stop xray pid %d: %v", e.xrayPID, err)
+	}
 	deadline := time.Now().Add(30 * time.Second)
 	var downCode int
 	for time.Now().Before(deadline) {
@@ -493,29 +549,24 @@ func TestStage1RealProcessLifecycle(t *testing.T) {
 		t.Logf("management inbounds while Xray down=%d", code)
 	}
 
-	e.signalOwned(e.netdockPID, e.e2eBin, syscall.SIGTERM)
-	waited := make(chan error, 1)
-	go func() { waited <- e.netdockCmd.Wait() }()
-	select {
-	case <-waited:
-	case <-time.After(30 * time.Second):
-		t.Fatal("NetDock did not exit after SIGTERM")
+	used := e.stopNetDockGracefully(t, 30*time.Second)
+	if used != e2esupervisor.TerminationSIGTERM {
+		t.Fatalf("NetDock required %s; graceful SIGTERM did not terminate it", used)
 	}
-	if processAlive(e.netdockPID) {
+	if e.netdockIdentity.Alive() {
 		t.Fatal("NetDock process survived SIGTERM")
 	}
 	time.Sleep(300 * time.Millisecond)
+	if e.xrayIdentity.Alive() {
+		t.Fatal("the test Xray survived the NetDock shutdown")
+	}
 	if !portFree(10085) {
 		t.Fatal("port 10085 is still bound after cleanup")
 	}
 	if !portFree(e.httpPort) {
 		t.Fatal("management port is still bound after cleanup")
 	}
-	t.Logf("graceful exit: netdock pid=%d gone, ports 10085 and %d released", e.netdockPID, e.httpPort)
-}
-
-func processAlive(pid int) bool {
-	return pid > 0 && syscall.Kill(pid, 0) == nil
+	t.Logf("graceful exit: netdock pid=%d gone (termination=%s), ports 10085 and %d released", e.netdockPID, used, e.httpPort)
 }
 
 func tail(path string) string {

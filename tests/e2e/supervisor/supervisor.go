@@ -1,7 +1,12 @@
 // Package e2esupervisor runs a real Xray child process for the isolated
-// Task 14A end-to-end checks. It only ever signals the PID it started or
-// adopted after verifying /proc/<pid>/exe matches the pinned binary. It never
-// uses pkill/killall and never touches host services.
+// Task 14A end-to-end checks. It never uses systemd, pkill or killall and
+// never touches host services.
+//
+// Every signal sent to the supervised child goes through the registered
+// ProcessIdentity: the full identity (PID, executable, boot id, start ticks,
+// work directory) is re-read and the configuration argument is re-proved
+// before a pidfd is used. An unreadable, incomplete or changed identity fails
+// closed and is never signalled.
 package e2esupervisor
 
 import (
@@ -21,36 +26,74 @@ import (
 	"netdock/internal/core"
 )
 
+// DefaultStopTimeout bounds the SIGTERM grace period before SIGKILL.
+const DefaultStopTimeout = 5 * time.Second
+
 // Xray supervises one real Xray process.
 type Xray struct {
 	BinaryPath string
 	ConfigPath string
 	LogPath    string
 	PIDPath    string
+	// Workdir is the isolated test directory the child must prove ownership
+	// of through its argument vector.
+	Workdir string
 
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	pid    int
-	exited chan struct{}
+	// control serializes Start, Stop and Restart. mu guards the fields below.
+	control sync.Mutex
+	mu      sync.Mutex
+
+	cmd      *exec.Cmd
+	pid      int
+	identity *ProcessIdentity
+	exited   chan struct{}
+
+	// Test seams. args defaults to the fixed `run -c <config>` argv.
+	args        []string
+	onSignal    func(syscall.Signal)
+	stopTimeout time.Duration
 }
 
-// New returns a supervisor.
-func New(binaryPath, configPath, logPath, pidPath string) *Xray {
-	return &Xray{BinaryPath: binaryPath, ConfigPath: configPath, LogPath: logPath, PIDPath: pidPath}
-}
-
-// Start launches Xray with the fixed argv `run -c <config>`.
-func (x *Xray) Start() error {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if x.pid != 0 && processAlive(x.pid) {
-		return fmt.Errorf("xray is already running with pid %d", x.pid)
+// New returns a supervisor. The work directory is mandatory: no child is
+// started, adopted or signalled without it.
+func New(binaryPath, configPath, logPath, pidPath, workdir string) *Xray {
+	return &Xray{
+		BinaryPath: binaryPath, ConfigPath: configPath, LogPath: logPath,
+		PIDPath: pidPath, Workdir: workdir, stopTimeout: DefaultStopTimeout,
 	}
+}
+
+// Start launches Xray with the fixed argv `run -c <config>` (or the test
+// argv), immediately registers the full process identity, and writes the PID
+// file only after registration succeeded.
+func (x *Xray) Start() error {
+	x.control.Lock()
+	defer x.control.Unlock()
+	return x.startLocked()
+}
+
+func (x *Xray) startLocked() error {
+	if err := x.validate(); err != nil {
+		return err
+	}
+	x.mu.Lock()
+	pid := x.pid
+	identity := x.identity
+	x.mu.Unlock()
+	if pid != 0 {
+		if identity == nil {
+			return fmt.Errorf("refusing to start: pid %d has no verified identity", pid)
+		}
+		if identity.Alive() {
+			return fmt.Errorf("xray is already running with pid %d", pid)
+		}
+	}
+
 	logFile, err := os.OpenFile(x.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(x.BinaryPath, "run", "-c", x.ConfigPath)
+	cmd := exec.Command(x.BinaryPath, x.commandArgs()...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
@@ -58,13 +101,26 @@ func (x *Xray) Start() error {
 		return err
 	}
 	_ = logFile.Close()
+
+	pid = cmd.Process.Pid
+	identity, err = x.registerProcess(pid)
+	if err != nil {
+		// A child we cannot prove is never signalled through the normal
+		// path, but it is our own just-started child and must not leak.
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		return fmt.Errorf("register xray identity: %w", err)
+	}
+	exited := make(chan struct{})
+	x.mu.Lock()
 	x.cmd = cmd
-	x.pid = cmd.Process.Pid
-	x.exited = make(chan struct{})
-	pid := x.pid
+	x.pid = pid
+	x.identity = identity
+	x.exited = exited
+	x.mu.Unlock()
 	go func() {
 		_ = cmd.Wait()
-		close(x.exited)
+		close(exited)
 	}()
 	if x.PIDPath != "" {
 		_ = os.WriteFile(x.PIDPath, []byte(strconv.Itoa(pid)+"\n"), 0o600)
@@ -72,65 +128,113 @@ func (x *Xray) Start() error {
 	return nil
 }
 
-// Adopt records an already-running Xray process after verifying its binary.
+// Adopt records an already-running Xray process. It proves the same full
+// identity as Start and additionally requires the configured path to appear
+// as an argument; an executable-only check is insufficient.
 func (x *Xray) Adopt(pid int) error {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if err := verifyOwnership(pid, x.BinaryPath); err != nil {
+	x.control.Lock()
+	defer x.control.Unlock()
+	if err := x.validate(); err != nil {
 		return err
 	}
+	identity, err := RegisterProcess(pid, x.Workdir)
+	if err != nil {
+		return fmt.Errorf("adopt pid %d: %w", pid, err)
+	}
+	if err := verifyConfigArg(pid, x.ConfigPath); err != nil {
+		return fmt.Errorf("adopt pid %d: %w", pid, err)
+	}
+	if !sameExecutable(identity.Exe, x.BinaryPath) {
+		return fmt.Errorf("adopt pid %d: exe %s does not match %s", pid, identity.Exe, x.BinaryPath)
+	}
+	x.mu.Lock()
 	x.pid = pid
+	x.identity = identity
 	x.cmd = nil
 	x.exited = nil
+	x.mu.Unlock()
 	return nil
 }
 
-// Stop terminates only the supervised PID after re-verifying its binary.
+// Stop terminates only the supervised process through its registered
+// identity. SIGTERM is sent first through a pidfd; after the bounded grace
+// period the same identity is re-verified and SIGKILL is sent through a
+// pidfd. A missing or changed identity returns an error without signalling.
 func (x *Xray) Stop() error {
+	x.control.Lock()
+	defer x.control.Unlock()
+	_, err := x.stopLocked()
+	return err
+}
+
+func (x *Xray) stopLocked() (*ProcessIdentity, error) {
 	x.mu.Lock()
 	pid := x.pid
+	identity := x.identity
 	exited := x.exited
+	timeout := x.stopTimeout
+	hook := x.onSignal
 	x.mu.Unlock()
-	if pid == 0 || !processAlive(pid) {
-		return nil
+	if pid == 0 {
+		return nil, nil
 	}
-	if err := verifyOwnership(pid, x.BinaryPath); err != nil {
+	if identity == nil {
+		return nil, fmt.Errorf("refusing to stop pid %d: no verified identity", pid)
+	}
+	if timeout <= 0 {
+		timeout = DefaultStopTimeout
+	}
+	if !identity.Alive() {
+		return identity, nil
+	}
+	if err := identity.Signal(syscall.SIGTERM); err != nil {
+		return identity, fmt.Errorf("stop xray pid %d: %w", pid, err)
+	}
+	if hook != nil {
+		hook(syscall.SIGTERM)
+	}
+	if waitForExit(identity, exited, timeout) {
+		return identity, nil
+	}
+	if err := identity.Signal(syscall.SIGKILL); err != nil {
+		return identity, fmt.Errorf("kill xray pid %d: %w", pid, err)
+	}
+	if hook != nil {
+		hook(syscall.SIGKILL)
+	}
+	if !waitForExit(identity, exited, DefaultStopTimeout) {
+		return identity, fmt.Errorf("xray pid %d survived SIGKILL", pid)
+	}
+	return identity, nil
+}
+
+// Restart stops and starts the real Xray process. Start is only reached after
+// the previous identity is confirmed terminated, and the new process gets its
+// own full identity.
+func (x *Xray) Restart(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_ = syscall.Kill(pid, syscall.SIGTERM)
-	if exited != nil {
-		select {
-		case <-exited:
-			return nil
-		case <-time.After(5 * time.Second):
-		}
-	} else {
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if !processAlive(pid) {
-				return nil
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+	x.control.Lock()
+	defer x.control.Unlock()
+	old, err := x.stopLocked()
+	if err != nil {
+		return err
 	}
-	_ = syscall.Kill(pid, syscall.SIGKILL)
-	return nil
+	if old != nil && old.Alive() {
+		return fmt.Errorf("refusing to start: previous xray pid %d is still running", old.PID)
+	}
+	return x.startLocked()
 }
 
 // Status reports whether the supervised process is alive.
 func (x *Xray) Status(context.Context) (core.ProcessStatus, error) {
 	x.mu.Lock()
 	pid := x.pid
+	identity := x.identity
 	x.mu.Unlock()
-	return core.ProcessStatus{Running: pid != 0 && processAlive(pid), PID: pid}, nil
-}
-
-// Restart stops and starts the real Xray process.
-func (x *Xray) Restart(context.Context) error {
-	if err := x.Stop(); err != nil {
-		return err
-	}
-	return x.Start()
+	running := identity != nil && identity.Alive()
+	return core.ProcessStatus{Running: running, PID: pid}, nil
 }
 
 // PID returns the supervised PID.
@@ -144,17 +248,10 @@ func (x *Xray) PID() int {
 func (x *Xray) Probe(context.Context) (core.CoreProcessIdentity, error) {
 	x.mu.Lock()
 	pid := x.pid
+	identity := x.identity
 	x.mu.Unlock()
-	if pid == 0 || !processAlive(pid) {
+	if pid == 0 || identity == nil || !identity.Alive() {
 		return core.CoreProcessIdentity{}, nil
-	}
-	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return core.CoreProcessIdentity{}, err
-	}
-	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		return core.CoreProcessIdentity{}, err
 	}
 	uptimeContent, err := os.ReadFile("/proc/uptime")
 	if err != nil {
@@ -168,55 +265,15 @@ func (x *Xray) Probe(context.Context) (core.CoreProcessIdentity, error) {
 	if err != nil {
 		return core.CoreProcessIdentity{}, err
 	}
-	ticks, err := startTicks(stat)
-	if err != nil {
-		return core.CoreProcessIdentity{}, err
-	}
-	age := uptime - float64(ticks)/100.0
+	age := uptime - float64(identity.StartTicks)/100.0
 	if age < 0 {
 		return core.CoreProcessIdentity{}, fmt.Errorf("inconsistent process start time")
 	}
 	return core.CoreProcessIdentity{
-		PID: pid, BootID: strings.TrimSpace(string(bootID)), StartTicks: ticks,
+		PID: identity.PID, BootID: identity.BootID, StartTicks: identity.StartTicks,
 		StartedAt:     time.Now().Add(-time.Duration(age * float64(time.Second))),
 		UptimeSeconds: uint32(age),
 	}, nil
-}
-
-func startTicks(stat []byte) (uint64, error) {
-	closing := strings.LastIndex(string(stat), ")")
-	if closing < 0 {
-		return 0, fmt.Errorf("malformed stat")
-	}
-	fields := strings.Fields(string(stat[closing+1:]))
-	if len(fields) < 20 {
-		return 0, fmt.Errorf("truncated stat")
-	}
-	return strconv.ParseUint(fields[19], 10, 64)
-}
-
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	return syscall.Kill(pid, 0) == nil
-}
-
-// verifyOwnership compares /proc/<pid>/exe with the pinned binary.
-func verifyOwnership(pid int, binary string) error {
-	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		return fmt.Errorf("read process executable: %w", err)
-	}
-	want, err := filepath.EvalSymlinks(binary)
-	if err != nil {
-		want = binary
-	}
-	got := strings.TrimSuffix(exe, " (deleted)")
-	if got != want {
-		return fmt.Errorf("pid %d is not the test Xray (exe %s, want %s)", pid, got, want)
-	}
-	return nil
 }
 
 // BinaryDigest returns the SHA-256 of the supervised binary.
@@ -227,4 +284,80 @@ func (x *Xray) BinaryDigest() (string, error) {
 	}
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// commandArgs returns the fixed production argv unless a test seam is set.
+func (x *Xray) commandArgs() []string {
+	if len(x.args) > 0 {
+		return append([]string(nil), x.args...)
+	}
+	return []string{"run", "-c", x.ConfigPath}
+}
+
+func (x *Xray) validate() error {
+	if strings.TrimSpace(x.BinaryPath) == "" || !filepath.IsAbs(x.BinaryPath) {
+		return fmt.Errorf("xray binary path must be absolute")
+	}
+	if !filepath.IsAbs(x.ConfigPath) {
+		return fmt.Errorf("xray config path must be absolute")
+	}
+	if !filepath.IsAbs(x.Workdir) || filepath.Clean(x.Workdir) == string(filepath.Separator) {
+		return fmt.Errorf("test workdir must be an absolute non-root directory")
+	}
+	return nil
+}
+
+// registerProcess establishes the full identity and proves the config and
+// workdir ownership. Startup can race exec briefly, so the registration is
+// retried with a strict bound.
+func (x *Xray) registerProcess(pid int) (*ProcessIdentity, error) {
+	deadline := time.Now().Add(2 * time.Second)
+	var lastErr error
+	for {
+		identity, err := RegisterProcess(pid, x.Workdir)
+		if err == nil {
+			if err = verifyConfigArg(pid, x.ConfigPath); err == nil {
+				if sameExecutable(identity.Exe, x.BinaryPath) {
+					return identity, nil
+				}
+				err = fmt.Errorf("pid %d exe %s does not match %s", pid, identity.Exe, x.BinaryPath)
+			}
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// sameExecutable compares the /proc executable with the pinned binary path.
+func sameExecutable(got, binary string) bool {
+	want, err := filepath.EvalSymlinks(binary)
+	if err != nil {
+		want = binary
+	}
+	return strings.TrimSuffix(got, " (deleted)") == want
+}
+
+// waitForExit waits for a direct child to be reaped (exited) or, for an
+// adopted process, for its identity to stop being alive.
+func waitForExit(identity *ProcessIdentity, exited <-chan struct{}, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if exited != nil {
+			select {
+			case <-exited:
+				return true
+			default:
+			}
+		}
+		if !identity.Alive() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

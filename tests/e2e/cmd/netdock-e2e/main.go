@@ -30,14 +30,15 @@ func run() error {
 	logPath := os.Getenv("NETDOCK_E2E_XRAY_LOG")
 	pidPath := os.Getenv("NETDOCK_E2E_XRAY_PID_FILE")
 	netdockPIDPath := os.Getenv("NETDOCK_E2E_NETDOCK_PID_FILE")
-	if cfgPath == "" || binary == "" || configPath == "" {
-		return fmt.Errorf("NETDOCK_CONFIG, NETDOCK_XRAY_BINARY and NETDOCK_E2E_XRAY_CONFIG are required")
+	workdir := os.Getenv("NETDOCK_E2E_WORKDIR")
+	if cfgPath == "" || binary == "" || configPath == "" || workdir == "" {
+		return fmt.Errorf("NETDOCK_CONFIG, NETDOCK_XRAY_BINARY, NETDOCK_E2E_XRAY_CONFIG and NETDOCK_E2E_WORKDIR are required")
 	}
 	cfg, err := bootstrap.LoadConfigFrom(cfgPath)
 	if err != nil {
 		return err
 	}
-	supervisorProcess := e2esupervisor.New(binary, configPath, logPath, pidPath)
+	supervisorProcess := e2esupervisor.New(binary, configPath, logPath, pidPath, workdir)
 	if adoptText := os.Getenv("NETDOCK_E2E_ADOPT_PID"); adoptText != "" {
 		pid, err := strconv.Atoi(adoptText)
 		if err != nil {
