@@ -102,6 +102,26 @@ func (r *leaseRepo) takeover(ctx context.Context, tx *sql.Tx, nodeID string, kin
 	return n == 1, nil
 }
 
+// replaceOwner performs the fenced half of a proven-dead process takeover.
+// Matching every old identity field makes the liveness observation a CAS:
+// if the lease changed after it was read, no replacement occurs.
+func (r *leaseRepo) replaceOwner(ctx context.Context, tx *sql.Tx, old leaseState, kind OwnerKind, ownerID string, ttl time.Duration) (bool, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE node_mutation_leases
+		SET owner_kind = ?, owner_id = ?, fencing_token = fencing_token + 1,
+		    acquired_at_ms = (`+dbNowMS+`), lease_expires_at_ms = (`+dbNowMS+`) + ?
+		WHERE node_id = ? AND owner_kind = ? AND owner_id = ? AND fencing_token = ?`,
+		kind, ownerID, ttl.Milliseconds(), old.NodeID, old.OwnerKind, old.OwnerID, old.Token)
+	if err != nil {
+		return false, busyMapped("replace owner", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, busyMapped("replace owner", err)
+	}
+	return n == 1, nil
+}
+
 // renew extends a live, still-owned lease to now+ttl. It returns false when
 // the row no longer carries the caller's token and owner or when the lease
 // has already expired: an expired lease can only be recovered by acquiring

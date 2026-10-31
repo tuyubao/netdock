@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -443,6 +444,12 @@ func (v *CommandValidator) Validate(ctx context.Context, candidatePath string, s
 	if strings.TrimSpace(candidatePath) == "" {
 		return core.ValidationReport{}, core.NewError(core.ErrInvalidArgument, op, "candidate path is required")
 	}
+	if validationErr := validateTLSMaterial(candidatePath); validationErr != "" {
+		return core.ValidationReport{
+			Valid: false, Errors: []string{validationErr}, Validator: "netdock tls preflight",
+			BinarySHA256: v.binarySHA256,
+		}, nil
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, v.timeout)
 	defer cancel()
@@ -461,6 +468,49 @@ func (v *CommandValidator) Validate(ctx context.Context, candidatePath string, s
 		report.Errors = append(report.Errors, redactOutput(err, output, secrets))
 	}
 	return report, nil
+}
+
+// validateTLSMaterial closes a gap in `xray run -test`: some Xray versions
+// accept malformed PEM or a certificate paired with the wrong private key.
+// The candidate is untrusted input, so failures are deliberately generic and
+// never include file contents or parser output.
+func validateTLSMaterial(candidatePath string) string {
+	content, err := os.ReadFile(candidatePath)
+	if err != nil {
+		return "TLS preflight could not read the candidate configuration"
+	}
+	var candidate struct {
+		Inbounds []struct {
+			StreamSettings struct {
+				Security string `json:"security"`
+				TLS      *struct {
+					Certificates []xrayCertificate `json:"certificates"`
+				} `json:"tlsSettings"`
+			} `json:"streamSettings"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(content, &candidate); err != nil {
+		return "TLS preflight could not parse the candidate configuration"
+	}
+	for _, inbound := range candidate.Inbounds {
+		if inbound.StreamSettings.Security != "tls" || inbound.StreamSettings.TLS == nil {
+			continue
+		}
+		if len(inbound.StreamSettings.TLS.Certificates) == 0 {
+			return "TLS preflight found no certificate material"
+		}
+		for _, certificate := range inbound.StreamSettings.TLS.Certificates {
+			certPEM, certErr := os.ReadFile(certificate.CertificateFile)
+			keyPEM, keyErr := os.ReadFile(certificate.KeyFile)
+			if certErr != nil || keyErr != nil {
+				return "TLS preflight could not read a certificate or private key"
+			}
+			if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+				return "TLS preflight rejected malformed or mismatched certificate material"
+			}
+		}
+	}
+	return ""
 }
 
 // redactOutput renders the validator failure without leaking a credential.

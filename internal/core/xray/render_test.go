@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -629,6 +630,89 @@ func writeFakeBinary(t *testing.T, content string) string {
 	return path
 }
 
+func writeTLSCandidate(t *testing.T, certPath, keyPath string) string {
+	t.Helper()
+	content := []byte(`{"inbounds":[{"streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificateFile":` +
+		strconv.Quote(certPath) + `,"keyFile":` + strconv.Quote(keyPath) + `}]}}}]}`)
+	path := filepath.Join(t.TempDir(), "candidate.json")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatalf("write candidate: %v", err)
+	}
+	return path
+}
+
+func TestCommandValidatorRejectsInvalidAndMismatchedTLSMaterialBeforeXray(t *testing.T) {
+	tests := []struct {
+		name     string
+		material func(t *testing.T) (string, string)
+	}{
+		{
+			name: "invalid PEM",
+			material: func(t *testing.T) (string, string) {
+				dir := t.TempDir()
+				certPath := filepath.Join(dir, "cert.pem")
+				keyPath := filepath.Join(dir, "key.pem")
+				if err := os.WriteFile(certPath, []byte("not a certificate"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(keyPath, []byte("not a key"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return certPath, keyPath
+			},
+		},
+		{
+			name: "mismatched key",
+			material: func(t *testing.T) (string, string) {
+				certPath, _ := writeTestCertificate(t)
+				_, otherKeyPath := writeTestCertificate(t)
+				return certPath, otherKeyPath
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			certPath, keyPath := tt.material(t)
+			runner := &fakeRunner{}
+			validator, err := xray.NewCommandValidator(xray.ValidatorConfig{
+				BinaryPath: writeFakeBinary(t, "fake-xray"), Runner: runner,
+			})
+			if err != nil {
+				t.Fatalf("NewCommandValidator: %v", err)
+			}
+			report, err := validator.Validate(context.Background(), writeTLSCandidate(t, certPath, keyPath), nil)
+			if err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+			if report.Valid || len(report.Errors) == 0 {
+				t.Fatalf("report = %+v, want an invalid TLS report", report)
+			}
+			if runner.name != "" {
+				t.Fatal("Xray was invoked before TLS material passed preflight validation")
+			}
+		})
+	}
+}
+
+func TestCommandValidatorRunsXrayAfterTLSMaterialPassesPreflight(t *testing.T) {
+	certPath, keyPath := writeTestCertificate(t)
+	runner := &fakeRunner{}
+	validator, err := xray.NewCommandValidator(xray.ValidatorConfig{
+		BinaryPath: writeFakeBinary(t, "fake-xray"), Runner: runner,
+	})
+	if err != nil {
+		t.Fatalf("NewCommandValidator: %v", err)
+	}
+	report, err := validator.Validate(context.Background(), writeTLSCandidate(t, certPath, keyPath), nil)
+	if err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if !report.Valid || runner.name == "" {
+		t.Fatalf("report = %+v, runner = %q; want Xray validation", report, runner.name)
+	}
+}
+
 func TestCommandValidatorRunsTheFixedArgvWithoutAShell(t *testing.T) {
 	binary := writeFakeBinary(t, "fake-xray-binary")
 	runner := &fakeRunner{output: []byte("Configuration OK.\n")}
@@ -785,11 +869,10 @@ func TestNewCommandValidatorRejectsAMissingBinary(t *testing.T) {
 	}
 }
 
-// TestCommandValidatorRedactsSecretsFromTheRealXrayOutput makes the real
-// pinned binary fail in a way that echoes a marker string (an unopenable
-// certificate path), then asserts the validator replaces it. The marker is a
-// test fixture, not a credential.
-func TestCommandValidatorRedactsSecretsFromTheRealXrayOutput(t *testing.T) {
+// TestCommandValidatorDoesNotLeakTLSPaths makes TLS preflight fail on a path
+// containing a marker and verifies the generic report does not disclose it.
+// Runner-output redaction is covered separately with the injected runner.
+func TestCommandValidatorDoesNotLeakTLSPaths(t *testing.T) {
 	binary := os.Getenv("NETDOCK_XRAY_BINARY")
 	if binary == "" {
 		t.Skip("NETDOCK_XRAY_BINARY is not set")
@@ -839,8 +922,8 @@ func TestCommandValidatorRedactsSecretsFromTheRealXrayOutput(t *testing.T) {
 	if strings.Contains(joined, marker) {
 		t.Fatalf("the report leaks the marker: %q", joined)
 	}
-	if !strings.Contains(joined, "[REDACTED]") {
-		t.Fatalf("the report does not mark the redaction: %q", joined)
+	if !strings.Contains(joined, "TLS preflight") {
+		t.Fatalf("the report does not identify TLS preflight: %q", joined)
 	}
 }
 

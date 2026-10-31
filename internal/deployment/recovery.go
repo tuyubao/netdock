@@ -27,8 +27,12 @@ func (s *Service) Recover(ctx context.Context, nodeID string) (*Deployment, erro
 	if strings.TrimSpace(nodeID) == "" {
 		return nil, core.NewError(core.ErrInvalidArgument, op, "node id is required")
 	}
-	lease, err := s.coord.Acquire(ctx, nodeID, coordination.OwnerDeployment,
-		"deployment-recover-"+ulid.Make().String(), deploymentLeaseTTL)
+	ownerID, err := coordination.NewProcessOwnerID("deployment-recover-" + ulid.Make().String())
+	if err != nil {
+		return nil, err
+	}
+	lease, err := s.coord.AcquireAfterProcessExit(ctx, nodeID, coordination.OwnerDeployment,
+		ownerID, deploymentLeaseTTL)
 	if err != nil {
 		return nil, err
 	}

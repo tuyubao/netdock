@@ -138,8 +138,12 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 	if strings.TrimSpace(req.NodeID) == "" {
 		return nil, core.NewError(core.ErrInvalidArgument, op, "node id is required")
 	}
-	lease, err := s.coord.Acquire(ctx, req.NodeID, coordination.OwnerDeployment,
-		"deployment-"+ulid.Make().String(), deploymentLeaseTTL)
+	ownerID, err := coordination.NewProcessOwnerID("deployment-" + ulid.Make().String())
+	if err != nil {
+		return nil, err
+	}
+	lease, err := s.coord.AcquireAfterProcessExit(ctx, req.NodeID, coordination.OwnerDeployment,
+		ownerID, deploymentLeaseTTL)
 	if err != nil {
 		return nil, err
 	}

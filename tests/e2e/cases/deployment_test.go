@@ -1353,16 +1353,14 @@ func TestStage4CrashRecoveryStates(t *testing.T) {
 	t.Logf("crash recovery cleanup: netdock=SIGTERM xray=%s; ports released", termination)
 }
 
-// TestStage4TrueCrashLeaseRecoveryBlocker records a real SIGKILL boundary.
+// TestStage4TrueCrashLeaseRecovery records a real SIGKILL boundary.
 // The test-only netdock-e2e controller crash decorator kills the NetDock test
 // process after the controlled restart of a publish. Recovery state is real
 // (candidate ACTIVE, runtime written, deployment APPLYING), but the node
-// mutation lease is still persisted with its 5-minute TTL: an immediate
-// restart cannot acquire it, so startup recovery is blocked until expiry.
-//
-// This test passes only as evidence of truthful non-recovery. It deliberately
-// does not claim true-crash convergence to ACTIVE.
-func TestStage4TrueCrashLeaseRecoveryBlocker(t *testing.T) {
+// mutation lease is still persisted with its 5-minute TTL. The restarted
+// process proves the structured lease owner is dead, fences it out, and
+// converges the interrupted deployment without waiting for TTL expiry.
+func TestStage4TrueCrashLeaseRecovery(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "crash.marker")
 	t.Setenv("NETDOCK_E2E_CRASH_AFTER_RESTART", "1")
 	t.Setenv("NETDOCK_E2E_CRASH_MARKER", marker)
@@ -1427,41 +1425,36 @@ func TestStage4TrueCrashLeaseRecoveryBlocker(t *testing.T) {
 	}
 	t.Logf("true SIGKILL after restart: deployment %s APPLYING, candidate %s ACTIVE, runtime written", deploymentID, candidateID)
 
-	// Restart NetDock. The persisted lease still belongs to the dead process,
-	// so recovery cannot acquire it until the 5-minute TTL expires.
+	// Restart NetDock. Recovery must replace the proven-dead process owner
+	// immediately, restart Xray for verification, and converge to ACTIVE.
 	t.Setenv("NETDOCK_E2E_CRASH_AFTER_RESTART", "0")
 	e.restartAdopting(t)
-	e.assertXrayUnchanged(t)
-	if code, body := e.get("/health/ready", ""); code != http.StatusServiceUnavailable {
-		t.Fatalf("readiness after true crash without recovery = %d %s, want 503", code, body)
+	e.refreshXrayIdentity(t, e.xrayIdentity)
+	if code, body := e.waitForStatus("/health/ready", http.StatusOK, 30*time.Second); code != http.StatusOK {
+		t.Fatalf("readiness after true-crash recovery = %d %s", code, body)
 	}
-	latest := e.waitForDeploymentState(t, "node-1", "APPLYING", 10*time.Second)
+	latest := e.waitForDeploymentState(t, "node-1", "ACTIVE", 30*time.Second)
 	if latest[0].ID != deploymentID {
 		t.Fatalf("latest deployment = %s, want the crashed %s", latest[0].ID, deploymentID)
 	}
-	var ownerKind string
-	var liveLease int
-	if err := db.QueryRow(`SELECT owner_kind,
-		CASE WHEN lease_expires_at_ms > CAST(unixepoch('subsec')*1000 AS INTEGER) THEN 1 ELSE 0 END
-		FROM node_mutation_leases WHERE node_id = 'node-1'`).Scan(&ownerKind, &liveLease); err != nil {
+	var leaseFree int
+	if err := db.QueryRow(`SELECT CASE WHEN owner_kind IS NULL AND owner_id IS NULL
+		AND acquired_at_ms IS NULL AND lease_expires_at_ms IS NULL THEN 1 ELSE 0 END
+		FROM node_mutation_leases WHERE node_id = 'node-1'`).Scan(&leaseFree); err != nil {
 		t.Fatalf("read lease: %v", err)
 	}
-	if ownerKind != "DEPLOYMENT" || liveLease != 1 {
-		t.Fatalf("lease after true crash = %s/live=%d, want a live DEPLOYMENT lease", ownerKind, liveLease)
-	}
-	logTail := tail(e.netdockLog)
-	if !strings.Contains(logTail, "lease held by another owner") {
-		t.Fatalf("startup recovery did not report the live lease:\n%s", logTail)
+	if leaseFree != 1 {
+		t.Fatal("the recovered deployment did not release its lease")
 	}
 	var successAudits int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE resource_id = ?
 		AND action = 'deployment.publish' AND outcome = 'SUCCESS'`, deploymentID).Scan(&successAudits); err != nil {
 		t.Fatalf("count publication audits: %v", err)
 	}
-	if successAudits != 0 {
-		t.Fatalf("the crashed deployment has %d success audit(s); ACTIVE was not proven", successAudits)
+	if successAudits != 1 {
+		t.Fatalf("the recovered deployment has %d success audit(s), want 1", successAudits)
 	}
-	t.Log("BLOCKED: immediate true-crash recovery waits for the stale lease TTL; deployment remains APPLYING and readiness stays 503")
+	t.Log("true SIGKILL recovery fenced the dead lease owner and converged immediately to ACTIVE")
 
 	if used := e.stopNetDockGracefully(t, 30*time.Second); used != e2esupervisor.TerminationSIGTERM {
 		t.Fatalf("final NetDock shutdown used %s", used)

@@ -264,6 +264,58 @@ func TestReleaseFreesTheLeaseButKeepsTheToken(t *testing.T) {
 	}
 }
 
+func TestAcquireAfterProcessExitReplacesOnlyAProvenDeadOwner(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	coord := coordination.NewCoordinator(db)
+
+	aliveOwner, err := coordination.NewProcessOwnerID("alive")
+	if err != nil {
+		t.Fatalf("NewProcessOwnerID: %v", err)
+	}
+	first, err := coord.Acquire(context.Background(), "node-1", coordination.OwnerDeployment, aliveOwner, time.Minute)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	newOwner, err := coordination.NewProcessOwnerID("replacement")
+	if err != nil {
+		t.Fatalf("NewProcessOwnerID: %v", err)
+	}
+	if _, err := coord.AcquireAfterProcessExit(context.Background(), "node-1", coordination.OwnerDeployment, newOwner, time.Minute); !errors.Is(err, coordination.ErrLeaseHeld) {
+		t.Fatalf("live owner takeover error = %v, want ErrLeaseHeld", err)
+	}
+
+	parts := strings.Split(aliveOwner, ":")
+	parts[3] = "2147483647"
+	deadOwner := strings.Join(parts, ":")
+	if _, err := db.Exec(`UPDATE node_mutation_leases SET owner_id = ? WHERE node_id = ?`, deadOwner, "node-1"); err != nil {
+		t.Fatalf("replace fixture owner: %v", err)
+	}
+	taken, err := coord.AcquireAfterProcessExit(context.Background(), "node-1", coordination.OwnerDeployment, newOwner, time.Minute)
+	if err != nil {
+		t.Fatalf("dead owner takeover: %v", err)
+	}
+	if taken.FencingToken != first.FencingToken+1 {
+		t.Fatalf("takeover token = %d, want %d", taken.FencingToken, first.FencingToken+1)
+	}
+}
+
+func TestAcquireAfterProcessExitLeavesLegacyOwnerProtected(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	coord := coordination.NewCoordinator(db)
+	if _, err := coord.Acquire(context.Background(), "node-1", coordination.OwnerDeployment, "legacy-owner", time.Minute); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	newOwner, err := coordination.NewProcessOwnerID("replacement")
+	if err != nil {
+		t.Fatalf("NewProcessOwnerID: %v", err)
+	}
+	if _, err := coord.AcquireAfterProcessExit(context.Background(), "node-1", coordination.OwnerDeployment, newOwner, time.Minute); !errors.Is(err, coordination.ErrLeaseHeld) {
+		t.Fatalf("legacy owner takeover error = %v, want ErrLeaseHeld", err)
+	}
+}
+
 func TestReleaseRejectsALostLease(t *testing.T) {
 	db := testDB(t)
 	insertNode(t, db, "node-1")
