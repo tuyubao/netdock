@@ -146,7 +146,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	api.POST("/auth/logout", auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions), s.logout)
 
 	protected := api.Group("")
-	protected.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions))
+	protected.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions),
+		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly())
 	protected.GET("/auth/me", s.me)
 	protected.GET("/users", s.listUsers)
 	protected.POST("/users", s.createUser)
@@ -159,7 +160,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.POST("/inbounds", s.createInbound)
 	protected.PATCH("/inbounds/:id", s.updateInbound)
 	protected.DELETE("/inbounds/:id", s.deleteInbound)
-	protected.GET("/config/draft", s.getDraft)
+	protected.GET("/config/draft",
+		auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.getDraft)
 	protected.PUT("/config/draft", s.saveDraft)
 	protected.POST("/config/validate", s.validateDraft)
 	protected.GET("/config/revisions", s.listRevisions)
@@ -177,6 +179,13 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.GET("/traffic/series", s.trafficSeries)
 	protected.GET("/traffic/ranking", s.trafficRanking)
 	protected.GET("/traffic/export.csv", s.trafficExportCSV)
+
+	adminRoutes := protected.Group("/admins")
+	adminRoutes.Use(auth.RequireRoles(auth.RoleOwner))
+	adminRoutes.GET("", s.listAdmins)
+	adminRoutes.POST("", s.createAdmin)
+	adminRoutes.PATCH("/:id", s.updateAdminRole)
+	adminRoutes.DELETE("/:id", s.deleteAdmin)
 	return engine, nil
 }
 
@@ -231,7 +240,8 @@ func (s *server) login(c *gin.Context) {
 		"username": admin.Username, "admin_id": admin.ID, "session_id": session.ID,
 	})
 	c.JSON(http.StatusOK, gin.H{
-		"admin":         gin.H{"id": admin.ID, "username": admin.Username},
+		"admin":         gin.H{"id": admin.ID, "username": admin.Username, "role": admin.Role},
+		"role":          admin.Role,
 		"csrf_token":    csrf,
 		"expires_at_ms": session.ExpiresAtMs,
 	})
@@ -253,11 +263,17 @@ func (s *server) logout(c *gin.Context) {
 
 func (s *server) me(c *gin.Context) {
 	session, _ := auth.SessionFrom(c)
-	c.JSON(http.StatusOK, gin.H{
+	admin, _ := auth.AdminFrom(c)
+	response := gin.H{
 		"admin_id":      sessionAdminID(session),
 		"session_id":    sessionID(session),
 		"expires_at_ms": sessionExpiry(session),
-	})
+	}
+	if admin != nil {
+		response["admin"] = gin.H{"id": admin.ID, "username": admin.Username, "role": admin.Role}
+		response["role"] = admin.Role
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // audit appends one event with only reviewed metadata keys. It never

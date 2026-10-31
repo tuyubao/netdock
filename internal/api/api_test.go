@@ -98,6 +98,7 @@ type apiEnv struct {
 	rollbacker *fakeRollbacker
 	operator   *fakeOperator
 	system     *fakeSystem
+	adminRepo  *auth.AdminRepository
 	adminName  string
 	password   string
 }
@@ -198,7 +199,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	return &apiEnv{db: db, engine: engine, userRepo: userRepo, readiness: readiness,
 		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir, store: store,
 		drafts: drafts, rollbacker: rollbacker, operator: operator, system: system,
-		adminName: username, password: password}
+		adminRepo: adminRepo, adminName: username, password: password}
 }
 
 // writeAPITestCertificate creates a throwaway pair for inbound API tests.
@@ -240,7 +241,12 @@ type loginResult struct {
 
 func (e *apiEnv) login(t *testing.T) loginResult {
 	t.Helper()
-	body, _ := json.Marshal(map[string]string{"username": e.adminName, "password": e.password})
+	return e.loginAs(t, e.adminName, e.password)
+}
+
+func (e *apiEnv) loginAs(t *testing.T, username, password string) loginResult {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": username, "password": password})
 	response := e.do(t, http.MethodPost, "/api/v1/auth/login", body, nil, "")
 	if response.Code != http.StatusOK {
 		t.Fatalf("login status = %d, body = %s", response.Code, response.Body.String())

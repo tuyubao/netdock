@@ -16,10 +16,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/oklog/ulid/v2"
-
 	"netdock/internal/core"
-	"netdock/internal/database"
 	"netdock/internal/secret"
 )
 
@@ -30,6 +27,12 @@ type Admin struct {
 	ID string
 	// Username is the login name.
 	Username string
+	// Role is OWNER, ADMIN or VIEWER.
+	Role Role
+	// DisabledAtMs is set when the account is disabled.
+	DisabledAtMs *int64
+	// CreatedAtMs and UpdatedAtMs come from the database clock.
+	CreatedAtMs, UpdatedAtMs int64
 }
 
 // Error classes of the auth package.
@@ -41,6 +44,13 @@ var (
 	ErrAdminExists = errors.New("auth: administrator already exists")
 	// ErrInvalidAdminInput marks an unusable username or password.
 	ErrInvalidAdminInput = errors.New("auth: invalid administrator input")
+	// ErrInvalidRole marks an unknown role.
+	ErrInvalidRole = errors.New("auth: invalid administrator role")
+	// ErrLastOwner marks a demotion or deletion that would leave no active
+	// OWNER.
+	ErrLastOwner = errors.New("auth: the last owner cannot be removed or demoted")
+	// ErrAdminNotFound marks an unknown administrator.
+	ErrAdminNotFound = errors.New("auth: administrator not found")
 )
 
 const (
@@ -79,31 +89,10 @@ func NewAdminRepository(db *sql.DB, hasher *secret.Hasher) (*AdminRepository, er
 	return &AdminRepository{db: db, hasher: hasher, dummyHash: dummy}, nil
 }
 
-// Create stores a new administrator with an Argon2id password hash.
+// Create stores a new OWNER administrator. It is the bootstrap entry used by
+// the netdock CLI; the management API uses CreateWithRole.
 func (r *AdminRepository) Create(ctx context.Context, username, password string) (*Admin, error) {
-	const op = "auth.AdminRepository.Create"
-	username = strings.TrimSpace(username)
-	if err := validateAdminInput(username, password); err != nil {
-		return nil, core.NewErrorf(core.ErrInvalidArgument, op, "%v", err)
-	}
-	hash, err := r.hasher.Hash(password)
-	if err != nil {
-		return nil, core.NewErrorf(core.ErrInternal, op, "hash password: %v", err)
-	}
-	admin := &Admin{ID: ulid.Make().String(), Username: username}
-	err = database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO admins (id, username, password_hash, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, `+dbNow+`, `+dbNow+`)`, admin.ID, admin.Username, hash)
-		return err
-	})
-	if err != nil {
-		if isUniqueViolation(err) {
-			return nil, core.NewErrorf(ErrAdminExists, op, "the username is already taken")
-		}
-		return nil, core.NewErrorf(core.ErrUnavailable, op, "insert administrator: %v", err)
-	}
-	return admin, nil
+	return r.CreateWithRole(ctx, username, password, RoleOwner)
 }
 
 // Authenticate verifies a username and password. Unknown users, wrong
@@ -119,12 +108,13 @@ func (r *AdminRepository) Authenticate(ctx context.Context, username, password s
 	var (
 		admin    Admin
 		hash     string
+		role     string
 		disabled sql.NullInt64
 	)
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, username, password_hash, disabled_at_ms
+		SELECT id, username, password_hash, role, disabled_at_ms
 		FROM admins WHERE username = ? COLLATE NOCASE`, strings.TrimSpace(username)).Scan(
-		&admin.ID, &admin.Username, &hash, &disabled)
+		&admin.ID, &admin.Username, &hash, &role, &disabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		_ = r.hasher.Verify(password, r.dummyHash)
 		return nil, ErrInvalidCredentials
@@ -138,6 +128,7 @@ func (r *AdminRepository) Authenticate(ctx context.Context, username, password s
 	if disabled.Valid {
 		return nil, ErrInvalidCredentials
 	}
+	admin.Role = Role(role)
 	return &admin, nil
 }
 

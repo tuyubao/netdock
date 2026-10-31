@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -116,4 +117,91 @@ func (l *LoginLimiter) Allow(key string) bool {
 	}
 	l.attempts[key] = append(kept, now)
 	return true
+}
+
+// AdminContextKey is the Gin context key of the authenticated administrator.
+const AdminContextKey = "netdock.admin"
+
+// RequireAdmin loads the administrator of the current session on every
+// request, so a role change, disablement or deletion takes effect without
+// re-login. It never trusts a role stored in the session or a header.
+func RequireAdmin(repo *AdminRepository) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		session, ok := SessionFrom(c)
+		if !ok {
+			unauthorized(c, "authentication required")
+			return
+		}
+		admin, err := repo.Find(c.Request.Context(), session.AdminID)
+		if err != nil {
+			if errors.Is(err, ErrAdminNotFound) {
+				unauthorized(c, "authentication required")
+				return
+			}
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{"code": "UNAVAILABLE", "message": "the administrator could not be resolved"},
+			})
+			return
+		}
+		if admin.DisabledAtMs != nil {
+			unauthorized(c, "authentication required")
+			return
+		}
+		c.Set(AdminContextKey, admin)
+		c.Next()
+	}
+}
+
+// AdminFrom returns the authenticated administrator of the request.
+func AdminFrom(c *gin.Context) (*Admin, bool) {
+	value, ok := c.Get(AdminContextKey)
+	if !ok {
+		return nil, false
+	}
+	admin, ok := value.(*Admin)
+	return admin, ok
+}
+
+// RequireRoles restricts a route to the listed roles.
+func RequireRoles(roles ...Role) gin.HandlerFunc {
+	allowed := map[Role]bool{}
+	for _, role := range roles {
+		allowed[role] = true
+	}
+	return func(c *gin.Context) {
+		admin, ok := AdminFrom(c)
+		if !ok {
+			unauthorized(c, "authentication required")
+			return
+		}
+		if !allowed[admin.Role] {
+			forbidden(c, "FORBIDDEN", "the administrator role is not permitted for this operation")
+			return
+		}
+		c.Next()
+	}
+}
+
+// ViewerReadOnly rejects unsafe methods for a VIEWER. Authentication, CSRF
+// and the administrator lookup run first, so this only narrows an already
+// authenticated request.
+func ViewerReadOnly() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.Request.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			c.Next()
+			return
+		}
+		if admin, ok := AdminFrom(c); ok && admin.Role == RoleViewer {
+			forbidden(c, "READ_ONLY", "a viewer may only perform read operations")
+			return
+		}
+		c.Next()
+	}
+}
+
+func forbidden(c *gin.Context, code, message string) {
+	c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+		"error": gin.H{"code": code, "message": message},
+	})
 }

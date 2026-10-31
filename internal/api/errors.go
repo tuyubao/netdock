@@ -14,6 +14,7 @@ import (
 	"github.com/oklog/ulid/v2"
 
 	"netdock/internal/audit"
+	"netdock/internal/auth"
 	"netdock/internal/config"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
@@ -78,6 +79,14 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "OPERATION_STALE", "the operation belongs to an older desired generation"
 	case errors.Is(err, user.ErrOperationNotRetryable):
 		status, code, message = http.StatusConflict, "OPERATION_NOT_RETRYABLE", "only a retryable or failed operation can be retried"
+	case errors.Is(err, auth.ErrLastOwner):
+		status, code, message = http.StatusConflict, "LAST_OWNER", "the last owner cannot be removed or demoted"
+	case errors.Is(err, auth.ErrAdminNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "the administrator does not exist"
+	case errors.Is(err, auth.ErrInvalidRole):
+		status, code, message = http.StatusBadRequest, "INVALID_ROLE", "the administrator role is invalid"
+	case errors.Is(err, auth.ErrAdminExists):
+		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the administrator already exists"
 	case errors.Is(err, audit.ErrInvalidQuery), errors.Is(err, traffic.ErrInvalidReportQuery):
 		status, code, message = http.StatusBadRequest, "INVALID_QUERY", "the query violates the reviewed bounds"
 	case errors.Is(err, inbound.ErrInUse):

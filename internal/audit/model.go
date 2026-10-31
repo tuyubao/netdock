@@ -108,6 +108,8 @@ var AllowedDetailKeys = map[string]bool{
 	"content_sha256": true,
 	"size_bytes":     true,
 	"operation_id":   true,
+	"role":           true,
+	"old_role":       true,
 
 	// Counters and versions.
 	"count":         true,
