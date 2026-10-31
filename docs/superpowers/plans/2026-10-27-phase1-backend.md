@@ -486,39 +486,45 @@ Run: `git add internal/process internal/health && git commit -m "feat: add contr
 - Produces: `DeploymentService.Publish`, `DeploymentService.Recover`, deployment state queries.
 - Consumes: Task 5 lease, Task 6 revision store, Task 9 process/health, Task 7 reconciler, Task 8 epoch manager.
 
-- [ ] **Step 1: Write failing state-machine and rollback tests**
+- [x] **Step 1: Write failing state-machine and rollback tests**
 
 Assert VALIDATING→READY→APPLYING→VERIFYING→ACTIVE and every failure branch through ROLLING_BACK/ROLLED_BACK or DEGRADED.
 
-- [ ] **Step 2: Verify failure**
+- [x] **Step 2: Verify failure**
 
 Run: `go test ./internal/deployment ./tests/integration -run Deployment -count=1`
 
 Expected: FAIL.
 
-- [ ] **Step 3: Implement fenced publish with expected hash and generation checks**
+Observed: `no non-test Go files` in `internal/deployment` plus `undefined: Service / StateActive / NewService` and the missing release primitives on `config.Store`.
+
+- [x] **Step 3: Implement fenced publish with expected hash and generation checks**
 
 Hold the common node lease through final health/reconcile. Reject stale active hash, stale desired generation, and old fencing token before rename and before terminal state.
 
-- [ ] **Step 4: Implement restart, health verification, rollback, and restart recovery**
+- [x] **Step 4: Implement restart, health verification, rollback, and restart recovery**
 
 Recover nonterminal deployments by inspecting active/candidate/previous hashes; unknown content enters DEGRADED without overwrite.
 
-- [ ] **Step 5: Add dynamic-user versus publish concurrency test**
+- [x] **Step 5: Add dynamic-user versus publish concurrency test**
 
 Race AddUser with Publish using barriers. Assert one deterministic lease order and eventual equality of DB desired keys, active/recovery generation, and GetInboundUsers.
 
-- [ ] **Step 6: Add stale-worker takeover test**
+- [x] **Step 6: Add stale-worker takeover test**
 
 Expire the first deployment lease, complete with a new token, resume the old worker, and assert its rename/finalization operations are rejected.
 
-- [ ] **Step 7: Verify and commit**
+- [x] **Step 7: Verify and commit**
 
 Run: `go test -race ./internal/deployment ./tests/integration -run 'Deployment|PublishRace' -count=1`
 
 Expected: PASS.
 
 Run: `git add internal/deployment tests/integration/deployment_race_test.go && git commit -m "feat: publish and rollback xray config"`
+
+**Implementation note (2026-10-31):** The release path extends the revision store without changing its Task 6 semantics: a validated candidate is recorded as a RELEASE revision before publication, `ActivatePreparedRevision` renames the revision file, atomically replaces `<store>/active/<node>.json`, supersedes the previous ACTIVE release and records `nodes.active_revision_id` inside one fenced IMMEDIATE transaction, and `RestoreActive` re-verifies a historical revision's digest before writing it back. The deployment holds the node `DEPLOYMENT` lease for its whole lifetime; every transition is a fenced CAS on the expected state, stale active hash and stale lease/generation are rejected before the rename, and the terminal ACTIVE transition happens only after layered health plus user reconciliation pass. A restart timeout/unknown outcome is never judged directly: the flow proceeds to the real process/health observation, and a health failure rolls back. Rollback only ever uses the recorded previous revision, verified against its digest; a missing/tampered previous revision or an active file matching neither candidate nor previous ends in DEGRADED without overwrite. Recovery compares the active file hash with the candidate and previous revisions, re-dispatches one controlled restart (its outcome is unknown after a crash) and re-runs health; VALIDATING/READY crashes reject with no side effect. Publication is idempotent per desired generation: a replayed publish reuses the deterministic revision and returns the existing deployment. After each successful start or rollback restart the traffic epoch is observed with `orderlyPrevious=false`, so the old epoch closes INCOMPLETE with a gap and no traffic continuity is assumed; recovery revisions, dynamic-user records and the ledger are never deleted by a deployment. Health expectations are parsed from the actually published rendered bytes, so health never verifies a different desired state. The audit records only node/deployment identifiers and error codes.
+
+**Acceptance note (pending):** Task 10 awaits review; no acceptance decision has been recorded yet.
 
 ### Task 11: Authentication, REST API, Readiness, and Audit
 

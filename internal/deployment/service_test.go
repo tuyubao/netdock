@@ -1,0 +1,499 @@
+package deployment
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"netdock/internal/audit"
+	"netdock/internal/config"
+	"netdock/internal/coordination"
+	"netdock/internal/core"
+	"netdock/internal/database"
+	"netdock/internal/health"
+	"netdock/internal/secret"
+	"netdock/internal/traffic"
+	"netdock/internal/user"
+)
+
+func testDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := database.Open(database.Config{
+		Path: filepath.Join(t.TempDir(), "netdock.db"), MaxOpenConns: 4, MaxIdleConns: 4, BusyTimeoutMS: 5000,
+	})
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := database.Migrate(context.Background(), db); err != nil {
+		t.Fatalf("database.Migrate: %v", err)
+	}
+	return db
+}
+
+const contentA = `{"inbounds":[{"tag":"trojan-tls","listen":"0.0.0.0","port":8443,"settings":{"clients":[{"email":"nd:a"}]}}]}`
+const contentB = `{"inbounds":[{"tag":"trojan-tls","listen":"0.0.0.0","port":8443,"settings":{"clients":[{"email":"nd:a"},{"email":"nd:b"}]}}]}`
+
+type fakeRenderer struct {
+	mu      sync.Mutex
+	content string
+}
+
+func (r *fakeRenderer) Render(core.DesiredConfig) (core.RenderedConfig, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return core.RenderedConfig{Content: []byte(r.content), Digest: sha256Hex([]byte(r.content))}, nil
+}
+
+func (r *fakeRenderer) set(content string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.content = content
+}
+
+type fakeValidator struct{ valid bool }
+
+func (v *fakeValidator) Validate(context.Context, string, []string) (core.ValidationReport, error) {
+	if v.valid {
+		return core.ValidationReport{Valid: true}, nil
+	}
+	return core.ValidationReport{Valid: false, Errors: []string{"bad configuration"}}, nil
+}
+
+type fakeHealth struct {
+	mu      sync.Mutex
+	reports []health.HealthReport
+}
+
+func (h *fakeHealth) Check(context.Context, health.DeploymentContext) health.HealthReport {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reports) == 0 {
+		return health.HealthReport{Healthy: true, Results: []health.CheckResult{{Name: "process", Passed: true}}}
+	}
+	report := h.reports[0]
+	h.reports = h.reports[1:]
+	return report
+}
+
+func (h *fakeHealth) push(reports ...health.HealthReport) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.reports = append(h.reports, reports...)
+}
+
+func healthy() health.HealthReport {
+	return health.HealthReport{Healthy: true, Results: []health.CheckResult{{Name: "process", Passed: true}}}
+}
+
+func unhealthy() health.HealthReport {
+	return health.HealthReport{Healthy: false, Results: []health.CheckResult{{Name: "process", Passed: false}}}
+}
+
+type fakeController struct {
+	mu       sync.Mutex
+	restarts int
+	err      error
+}
+
+func (c *fakeController) Status(context.Context) (core.ProcessStatus, error) {
+	return core.ProcessStatus{Running: true, PID: 4242}, nil
+}
+
+func (c *fakeController) Restart(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.restarts++
+	return c.err
+}
+
+func (c *fakeController) restartCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.restarts
+}
+
+type fakeIdentity struct{ identity core.CoreProcessIdentity }
+
+func (p *fakeIdentity) Probe(context.Context) (core.CoreProcessIdentity, error) {
+	return p.identity, nil
+}
+
+type fakeEpochs struct {
+	mu     sync.Mutex
+	epochs int
+}
+
+func (e *fakeEpochs) Observe(context.Context, string, core.CoreProcessIdentity, bool, bool) (*traffic.Epoch, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.epochs++
+	return &traffic.Epoch{ID: "epoch"}, nil
+}
+
+type env struct {
+	db        *sql.DB
+	store     *config.Store
+	repo      *Repository
+	coord     *coordination.Coordinator
+	service   *Service
+	renderer  *fakeRenderer
+	health    *fakeHealth
+	ctl       *fakeController
+	users     *user.Repository
+	audits    *audit.Repository
+	validator *fakeValidator
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO nodes
+		(id, name, core_type, grpc_endpoint, status, created_at_ms, updated_at_ms)
+		VALUES ('node-1','node-1','xray','127.0.0.1:10085','ACTIVE',0,0)`); err != nil {
+		t.Fatalf("insert node: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO inbounds
+		(id, node_id, tag, protocol, enabled, listen_address, listen_port, transport_json, tls_json, created_at_ms, updated_at_ms)
+		VALUES ('ib-1','node-1','trojan-tls','trojan',1,'0.0.0.0',8443,
+		        '{"network":"tcp","security":"tls"}',
+		        '{"enabled":true,"serverName":"example.com","certificateFile":"/tmp/netdock-test/cert.pem","keyFile":"/tmp/netdock-test/key.pem","alpn":["h2","http/1.1"]}',
+		        0,0)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	key := make([]byte, 32)
+	cipher, err := secret.NewCipher(key, 1)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	users := user.NewRepository(db, cipher, user.HMACFingerprinter{MasterKey: key})
+	userService, err := user.NewService(user.ServiceConfig{
+		DB: db, Repo: users, Coordinator: coordination.NewCoordinator(db),
+		Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("user.NewService: %v", err)
+	}
+	if _, err := userService.Create(context.Background(), user.CreateRequest{
+		NodeID: "node-1", InboundID: "ib-1", DisplayName: "alice", Protocol: core.ProtocolTrojan,
+		Secret: "deployment-test-secret", IdempotencyKey: "deploy-setup-1",
+	}); err != nil {
+		t.Fatalf("create desired user: %v", err)
+	}
+
+	store, err := config.NewStore(config.StoreConfig{DB: db, Dir: filepath.Join(t.TempDir(), "config")})
+	if err != nil {
+		t.Fatalf("config.NewStore: %v", err)
+	}
+	renderer := &fakeRenderer{content: contentA}
+	validator := &fakeValidator{valid: true}
+	fakeHealthChecker := &fakeHealth{}
+	ctl := &fakeController{}
+	audits := audit.NewRepository(db, secret.NewRedactor())
+	service, err := NewService(ServiceConfig{
+		DB: db, Store: store, Renderer: renderer, Validator: validator,
+		Coordinator: coordination.NewCoordinator(db), Users: users,
+		Health: fakeHealthChecker, Controller: ctl,
+		Identity: &fakeIdentity{identity: core.CoreProcessIdentity{PID: 4242, BootID: "boot", StartTicks: 1, StartedAt: time.Unix(1, 0)}},
+		Epochs:   &fakeEpochs{}, Audits: audits, Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return &env{db: db, store: store, repo: service.repo, coord: coordination.NewCoordinator(db),
+		service: service, renderer: renderer, health: fakeHealthChecker, ctl: ctl,
+		users: users, audits: audits, validator: validator}
+}
+
+func (e *env) bumpGeneration(t *testing.T) {
+	t.Helper()
+	if _, err := e.db.Exec(`UPDATE nodes SET desired_generation = desired_generation + 1 WHERE id='node-1'`); err != nil {
+		t.Fatalf("bump generation: %v", err)
+	}
+}
+
+func (e *env) activeContent(t *testing.T) string {
+	t.Helper()
+	content, err := os.ReadFile(e.store.ActivePath("node-1"))
+	if err != nil {
+		t.Fatalf("read active file: %v", err)
+	}
+	return string(content)
+}
+
+func TestPublishActivatesTheCandidate(t *testing.T) {
+	e := newEnv(t)
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if dep.State != StateActive {
+		t.Fatalf("state = %s, want ACTIVE", dep.State)
+	}
+	if e.activeContent(t) != contentA {
+		t.Fatalf("active content = %q, want the candidate", e.activeContent(t))
+	}
+	revision, err := e.store.FindRevision(context.Background(), dep.CandidateRevisionID)
+	if err != nil {
+		t.Fatalf("FindRevision: %v", err)
+	}
+	if revision.State != config.StateActive {
+		t.Fatalf("revision state = %s, want ACTIVE", revision.State)
+	}
+	if e.ctl.restartCount() != 1 {
+		t.Fatalf("restarts = %d, want 1", e.ctl.restartCount())
+	}
+	var checks int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM deployment_checks WHERE deployment_id = ?`, dep.ID).Scan(&checks); err != nil {
+		t.Fatalf("count checks: %v", err)
+	}
+	if checks == 0 {
+		t.Fatal("no deployment checks were recorded")
+	}
+	var audits int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action = 'deployment.publish'`).Scan(&audits); err != nil {
+		t.Fatalf("count audits: %v", err)
+	}
+	if audits != 1 {
+		t.Fatalf("%d publish audit records, want 1", audits)
+	}
+}
+
+func TestPublishRejectsAnInvalidCandidate(t *testing.T) {
+	e := newEnv(t)
+	e.validator.valid = false
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if !errors.Is(err, config.ErrValidationFailed) {
+		t.Fatalf("Publish error = %v, want %v", err, config.ErrValidationFailed)
+	}
+	if dep.State != StateRejected {
+		t.Fatalf("state = %s, want REJECTED", dep.State)
+	}
+	if e.ctl.restartCount() != 0 {
+		t.Fatal("an invalid candidate triggered a restart")
+	}
+	if _, err := os.Stat(e.store.ActivePath("node-1")); !os.IsNotExist(err) {
+		t.Fatal("an invalid candidate published an active file")
+	}
+	revision, err := e.store.FindRevision(context.Background(), dep.CandidateRevisionID)
+	if err != nil {
+		t.Fatalf("FindRevision: %v", err)
+	}
+	if revision.State != config.StateRejected {
+		t.Fatalf("revision state = %s, want REJECTED", revision.State)
+	}
+}
+
+func TestPublishRejectsAStaleActiveHash(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	e.bumpGeneration(t)
+	_, err := e.service.Publish(context.Background(), Request{NodeID: "node-1", ExpectedActiveHash: "stale-hash"})
+	if !errors.Is(err, ErrActiveHashMismatch) {
+		t.Fatalf("Publish error = %v, want %v", err, ErrActiveHashMismatch)
+	}
+	var count int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM deployments`).Scan(&count); err != nil {
+		t.Fatalf("count deployments: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("%d deployments, want only the first", count)
+	}
+}
+
+func TestPublishRollsBackOnHealthFailure(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	e.bumpGeneration(t)
+	e.renderer.set(contentB)
+	e.health.push(unhealthy(), healthy())
+
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err == nil {
+		t.Fatal("Publish succeeded despite the health failure")
+	}
+	if dep.State != StateRolledBack {
+		t.Fatalf("state = %s, want ROLLED_BACK", dep.State)
+	}
+	if got := e.activeContent(t); got != contentA {
+		t.Fatalf("active content = %q, want the previous revision restored", got)
+	}
+	if e.ctl.restartCount() != 3 { // publish restart, rollback restart; plus the first publish
+		t.Fatalf("restarts = %d, want 3", e.ctl.restartCount())
+	}
+	var rollbackAudits int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action = 'deployment.rollback'`).Scan(&rollbackAudits); err != nil {
+		t.Fatalf("count rollback audits: %v", err)
+	}
+	if rollbackAudits != 1 {
+		t.Fatalf("%d rollback audit records, want 1", rollbackAudits)
+	}
+}
+
+func TestPublishDegradesWithoutAPreviousRevision(t *testing.T) {
+	e := newEnv(t)
+	e.health.push(unhealthy())
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err == nil {
+		t.Fatal("Publish succeeded despite the health failure")
+	}
+	if dep.State != StateDegraded {
+		t.Fatalf("state = %s, want DEGRADED", dep.State)
+	}
+	var audits int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action = 'deployment.degraded'`).Scan(&audits); err != nil {
+		t.Fatalf("count degraded audits: %v", err)
+	}
+	if audits != 1 {
+		t.Fatalf("%d degraded audit records, want 1", audits)
+	}
+}
+
+func TestRollbackRefusesATamperedPreviousRevision(t *testing.T) {
+	e := newEnv(t)
+	first, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("first Publish: %v", err)
+	}
+	previous, err := e.store.FindRevision(context.Background(), first.CandidateRevisionID)
+	if err != nil {
+		t.Fatalf("FindRevision: %v", err)
+	}
+	if err := os.WriteFile(previous.ContentPath, []byte("tampered"), 0o600); err != nil {
+		t.Fatalf("tamper revision: %v", err)
+	}
+	e.bumpGeneration(t)
+	e.renderer.set(contentB)
+	e.health.push(unhealthy())
+
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err == nil {
+		t.Fatal("Publish succeeded despite the health failure")
+	}
+	if dep.State != StateDegraded {
+		t.Fatalf("state = %s, want DEGRADED", dep.State)
+	}
+	if got := e.activeContent(t); got != contentB {
+		t.Fatalf("active content = %q, want the candidate left (never overwritten with an unverified file)", got)
+	}
+}
+
+func TestRestartTimeoutIsResolvedByObservation(t *testing.T) {
+	e := newEnv(t)
+	e.ctl.err = core.NewError(core.ErrDeadlineExceeded, "Restart", "timed out")
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if dep.State != StateActive {
+		t.Fatalf("state = %s, want ACTIVE decided by the health observation", dep.State)
+	}
+	var status string
+	if err := e.db.QueryRow(`SELECT status FROM deployment_checks WHERE check_type='restart'`).Scan(&status); err != nil {
+		t.Fatalf("read restart check: %v", err)
+	}
+	if status != "SKIP" {
+		t.Fatalf("restart check status = %s, want SKIP for the unknown outcome", status)
+	}
+}
+
+func TestStaleLeaseCannotActivateARelease(t *testing.T) {
+	e := newEnv(t)
+	lease, err := e.coord.Acquire(context.Background(), "node-1", coordination.OwnerDeployment, "stale", time.Minute)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	generation, err := e.users.Generation(context.Background(), "node-1")
+	if err != nil {
+		t.Fatalf("Generation: %v", err)
+	}
+	prepared, err := e.store.Prepare(context.Background(), config.PrepareRequest{
+		NodeID: "node-1", Generation: generation, Kind: config.KindRelease, Content: []byte(contentA),
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	revision, err := e.store.InsertPreparedRevision(context.Background(), lease, prepared, config.StateValidated)
+	if err != nil {
+		t.Fatalf("InsertPreparedRevision: %v", err)
+	}
+	if _, err := e.db.Exec(`UPDATE node_mutation_leases
+		SET acquired_at_ms = acquired_at_ms - 600000, lease_expires_at_ms = lease_expires_at_ms - 600000
+		WHERE node_id='node-1'`); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	if _, err := e.coord.Acquire(context.Background(), "node-1", coordination.OwnerDeployment, "takeover", time.Minute); err != nil {
+		t.Fatalf("takeover: %v", err)
+	}
+	if _, _, err := e.store.ActivatePreparedRevision(context.Background(), lease, revision.ID, prepared); !errors.Is(err, coordination.ErrLeaseLost) {
+		t.Fatalf("activation error = %v, want %v", err, coordination.ErrLeaseLost)
+	}
+	if _, err := os.Stat(e.store.ActivePath("node-1")); !os.IsNotExist(err) {
+		t.Fatal("a stale lease published the active file")
+	}
+}
+
+func TestGenerationChangeRejectsBeforeTheActiveFileChanges(t *testing.T) {
+	e := newEnv(t)
+	lease, err := e.coord.Acquire(context.Background(), "node-1", coordination.OwnerDeployment, "worker", time.Minute)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	generation, err := e.users.Generation(context.Background(), "node-1")
+	if err != nil {
+		t.Fatalf("Generation: %v", err)
+	}
+	prepared, err := e.store.Prepare(context.Background(), config.PrepareRequest{
+		NodeID: "node-1", Generation: generation, Kind: config.KindRelease, Content: []byte(contentA),
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	revision, err := e.store.InsertPreparedRevision(context.Background(), lease, prepared, config.StateValidated)
+	if err != nil {
+		t.Fatalf("InsertPreparedRevision: %v", err)
+	}
+	e.bumpGeneration(t)
+	if _, _, err := e.store.ActivatePreparedRevision(context.Background(), lease, revision.ID, prepared); !errors.Is(err, coordination.ErrGenerationChanged) {
+		t.Fatalf("activation error = %v, want %v", err, coordination.ErrGenerationChanged)
+	}
+	if _, err := os.Stat(e.store.ActivePath("node-1")); !os.IsNotExist(err) {
+		t.Fatal("a stale generation published the active file")
+	}
+}
+
+func TestPublishAuditNeverCarriesCredentials(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	var details string
+	if err := e.db.QueryRow(`SELECT details_json FROM audit_logs ORDER BY created_at_ms DESC LIMIT 1`).Scan(&details); err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if len(details) == 0 {
+		t.Fatal("the audit record has no details")
+	}
+	if contains(details, "deployment-test-secret") {
+		t.Fatalf("the audit record leaks the credential: %s", details)
+	}
+}
+
+func contains(haystack, needle string) bool {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}

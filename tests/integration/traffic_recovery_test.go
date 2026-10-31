@@ -23,6 +23,9 @@ import (
 type trafficEnv struct {
 	db        *sql.DB
 	core      *fakeCore
+	coord     *coordination.Coordinator
+	userRepo  *user.Repository
+	store     *config.Store
 	service   *user.Service
 	worker    *user.OperationWorker
 	collector *traffic.Collector
@@ -149,7 +152,10 @@ func newTrafficEnv(t *testing.T) *trafficEnv {
 	if err != nil {
 		t.Fatalf("user.NewOperationWorker: %v", err)
 	}
-	return &trafficEnv{db: db, core: coreRuntime, service: service, worker: worker, collector: collector, counters: counters, probe: probe}
+	return &trafficEnv{
+		db: db, core: coreRuntime, coord: coord, userRepo: userRepo, store: store,
+		service: service, worker: worker, collector: collector, counters: counters, probe: probe,
+	}
 }
 
 // TestImmediateTrafficAfterUserCreationIsFullyLedgered covers the plan's

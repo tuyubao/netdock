@@ -1,0 +1,545 @@
+package deployment
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+
+	"netdock/internal/audit"
+	"netdock/internal/config"
+	"netdock/internal/coordination"
+	"netdock/internal/core"
+	"netdock/internal/health"
+	"netdock/internal/traffic"
+	"netdock/internal/user"
+)
+
+// HealthChecker runs the layered health checks.
+type HealthChecker interface {
+	Check(ctx context.Context, dc health.DeploymentContext) health.HealthReport
+}
+
+// Reconciler reconciles the desired users into the runtime.
+type Reconciler interface {
+	ReconcileNode(ctx context.Context, nodeID string) (*user.ReconcileReport, error)
+}
+
+// EpochObserver opens the traffic epoch of the new core process.
+type EpochObserver interface {
+	Observe(ctx context.Context, nodeID string, identity core.CoreProcessIdentity, orderlyPrevious, lastSampleFailed bool) (*traffic.Epoch, error)
+}
+
+// Service publishes configuration releases and recovers interrupted ones.
+type Service struct {
+	db         *sql.DB
+	repo       *Repository
+	store      *config.Store
+	renderer   config.Renderer
+	validator  config.Validator
+	coord      *coordination.Coordinator
+	users      *user.Repository
+	reconciler Reconciler
+	health     HealthChecker
+	controller core.ProcessController
+	identity   traffic.ProcessIdentityProbe
+	epochs     EpochObserver
+	audits     *audit.Repository
+	logger     *slog.Logger
+}
+
+// ServiceConfig configures a Service.
+type ServiceConfig struct {
+	DB          *sql.DB
+	Store       *config.Store
+	Renderer    config.Renderer
+	Validator   config.Validator
+	Coordinator *coordination.Coordinator
+	Users       *user.Repository
+	Reconciler  Reconciler
+	Health      HealthChecker
+	Controller  core.ProcessController
+	Identity    traffic.ProcessIdentityProbe
+	Epochs      EpochObserver
+	Audits      *audit.Repository
+	Logger      *slog.Logger
+}
+
+// NewService returns a deployment service.
+func NewService(cfg ServiceConfig) (*Service, error) {
+	switch {
+	case cfg.DB == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "database is required")
+	case cfg.Store == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "revision store is required")
+	case cfg.Renderer == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "renderer is required")
+	case cfg.Validator == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "validator is required")
+	case cfg.Coordinator == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "coordinator is required")
+	case cfg.Users == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "user repository is required")
+	case cfg.Health == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "health checker is required")
+	case cfg.Controller == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "process controller is required")
+	case cfg.Identity == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "process identity probe is required")
+	case cfg.Epochs == nil:
+		return nil, core.NewError(core.ErrInvalidArgument, "deployment.NewService", "epoch observer is required")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(discardLogHandler{})
+	}
+	return &Service{
+		db: cfg.DB, repo: NewRepository(cfg.DB), store: cfg.Store, renderer: cfg.Renderer,
+		validator: cfg.Validator, coord: cfg.Coordinator, users: cfg.Users,
+		reconciler: cfg.Reconciler, health: cfg.Health, controller: cfg.Controller,
+		identity: cfg.Identity, epochs: cfg.Epochs, audits: cfg.Audits, logger: logger,
+	}, nil
+}
+
+// Publish validates and publishes the current desired state of a node.
+func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error) {
+	const op = "deployment.Service.Publish"
+	if strings.TrimSpace(req.NodeID) == "" {
+		return nil, core.NewError(core.ErrInvalidArgument, op, "node id is required")
+	}
+	lease, err := s.coord.Acquire(ctx, req.NodeID, coordination.OwnerDeployment,
+		"deployment-"+ulid.Make().String(), deploymentLeaseTTL)
+	if err != nil {
+		return nil, err
+	}
+	defer s.releaseLease(lease)
+
+	generation, err := s.users.Generation(ctx, req.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	if existing, err := s.repo.NonTerminal(ctx, req.NodeID); err != nil {
+		return nil, err
+	} else if existing != nil {
+		return nil, ErrDeploymentInProgress
+	}
+	if req.ExpectedActiveHash != "" {
+		hash, exists, err := s.store.ActiveHash(req.NodeID)
+		if err != nil {
+			return nil, err
+		}
+		if !exists || hash != req.ExpectedActiveHash {
+			return nil, ErrActiveHashMismatch
+		}
+	}
+
+	snapshot, err := s.users.SnapshotDesired(ctx, req.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	if snapshot.Generation != generation {
+		return nil, core.NewErrorf(core.ErrInternal, op, "the desired generation moved while snapshotting")
+	}
+	rendered, err := s.renderer.Render(snapshot.Config)
+	if err != nil {
+		return nil, err
+	}
+	renderedDigest := sha256Hex(rendered.Content)
+
+	// Publication is idempotent per desired generation: a replayed publish
+	// reuses the deterministic revision and returns the existing deployment
+	// instead of inserting a conflicting revision row.
+	var prepared *config.PreparedRevision
+	var revision *config.Revision
+	existing, err := s.store.FindReleaseRevision(ctx, req.NodeID, generation)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		if existing.ContentSHA256 != renderedDigest {
+			return nil, config.ErrRevisionConflict
+		}
+		if existingDeployment, err := s.repo.DeploymentForRevision(ctx, existing.ID); err != nil {
+			return nil, err
+		} else if existingDeployment != nil {
+			return existingDeployment, nil
+		}
+		if existing.State != config.StateActive {
+			return nil, core.NewErrorf(config.ErrRevisionConflict, op,
+				"an unfinished release revision already exists for generation %d", generation)
+		}
+		revision = existing
+		prepared = &config.PreparedRevision{
+			NodeID: req.NodeID, Generation: generation, Kind: config.KindRelease,
+			TempPath: existing.ContentPath, FinalPath: existing.ContentPath,
+			SHA256: existing.ContentSHA256,
+		}
+	} else {
+		prepared, err = s.store.Prepare(ctx, config.PrepareRequest{
+			NodeID: req.NodeID, Generation: generation, Kind: config.KindRelease, Content: rendered.Content,
+		})
+		if err != nil {
+			return nil, err
+		}
+		revision, err = s.store.InsertPreparedRevision(ctx, lease, prepared, config.StateValidated)
+		if err != nil {
+			_ = removeTemp(prepared.TempPath)
+			return nil, err
+		}
+	}
+	cleanupTemp := func() {
+		// A reused published revision points at the final file: never
+		// delete it on an error path.
+		if prepared.TempPath != prepared.FinalPath {
+			_ = removeTemp(prepared.TempPath)
+		}
+	}
+	dep := &Deployment{
+		ID: ulid.Make().String(), NodeID: req.NodeID, CandidateRevisionID: revision.ID,
+		ExpectedActiveHash: req.ExpectedActiveHash, State: StateValidating,
+	}
+	if err := s.repo.Create(ctx, lease, dep, generation); err != nil {
+		cleanupTemp()
+		return nil, err
+	}
+
+	// VALIDATING -> READY (or REJECTED).
+	validateCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	report, validateErr := s.validator.Validate(validateCtx, prepared.TempPath, snapshotSecrets(snapshot.Config))
+	cancel()
+	if validateErr != nil || !report.Valid {
+		cleanupTemp()
+		_ = s.store.SetRevisionState(ctx, lease, revision.ID, config.StateRejected)
+		detail := "validation could not run"
+		if validateErr != nil {
+			detail = validateErr.Error()
+		} else if len(report.Errors) > 0 {
+			detail = strings.Join(report.Errors, "; ")
+		}
+		s.transitionOrLog(ctx, lease, dep, StateRejected, generation, "VALIDATION_FAILED", detail)
+		s.audit(ctx, audit.OutcomeFailure, actionPublish, req.RequestID, dep, "VALIDATION_FAILED")
+		return dep, core.NewErrorf(config.ErrValidationFailed, op, "%s", detail)
+	}
+	if err := s.repo.Transition(ctx, lease, dep.ID, StateValidating, StateReady, generation, "", ""); err != nil {
+		cleanupTemp()
+		return nil, err
+	}
+	dep.State = StateReady
+
+	previousPID := s.currentPID(ctx)
+	if err := s.repo.Transition(ctx, lease, dep.ID, StateReady, StateApplying, generation, "", ""); err != nil {
+		cleanupTemp()
+		return nil, err
+	}
+	dep.State = StateApplying
+
+	activated, previous, err := s.store.ActivatePreparedRevision(ctx, lease, revision.ID, prepared)
+	if err != nil {
+		// The active file may or may not have been replaced; do not assume
+		// either way. A verified previous revision is the only safe restore.
+		return s.failAfterApply(ctx, lease, dep, req, generation, previous, "ACTIVATION_FAILED", err)
+	}
+	_ = activated
+	if previous != nil {
+		if err := s.repo.SetPrevious(ctx, lease, dep.ID, previous.ID, generation); err != nil {
+			return nil, err
+		}
+		dep.PreviousRevisionID = previous.ID
+	}
+
+	// The restart outcome is not judged here: the real identity and health
+	// below decide what happened.
+	restartErr := s.controller.Restart(ctx)
+	s.recordRestartCheck(ctx, dep, restartErr)
+
+	if err := s.repo.Transition(ctx, lease, dep.ID, StateApplying, StateVerifying, generation, "", ""); err != nil {
+		return nil, err
+	}
+	dep.State = StateVerifying
+
+	healthContext, err := contextFromRendered(rendered.Content)
+	if err != nil {
+		return s.startRollback(ctx, lease, dep, generation, "HEALTH_CONTEXT_INVALID", err)
+	}
+	healthContext.PreviousPID = previousPID
+	healthReport := s.health.Check(ctx, healthContext)
+	s.recordHealth(ctx, dep, PhaseActive, healthReport)
+	if !healthReport.Healthy {
+		return s.startRollback(ctx, lease, dep, generation, "HEALTH_FAILED",
+			core.NewErrorf(core.ErrUnavailable, op, "the health checks failed: %s", strings.Join(healthReport.FailedLayers(), ",")))
+	}
+	if s.reconciler != nil {
+		if _, err := s.reconciler.ReconcileNode(ctx, req.NodeID); err != nil {
+			return s.startRollback(ctx, lease, dep, generation, "RECONCILE_FAILED", err)
+		}
+	}
+	s.observeEpoch(ctx, dep, healthContext)
+
+	if err := s.repo.Transition(ctx, lease, dep.ID, StateVerifying, StateActive, generation, "", ""); err != nil {
+		return nil, err
+	}
+	dep.State = StateActive
+	s.audit(ctx, audit.OutcomeSuccess, actionPublish, req.RequestID, dep, "")
+	s.logger.Info("configuration release activated",
+		slog.String("node_id", dep.NodeID), slog.String("deployment_id", dep.ID),
+		slog.Int64("generation", generation))
+	return dep, nil
+}
+
+// failAfterApply handles an activation error without assuming the active
+// file state: a verified previous revision is restored when one exists,
+// otherwise the deployment is DEGRADED.
+func (s *Service) failAfterApply(ctx context.Context, lease *coordination.Lease, dep *Deployment, req Request, generation int64, previous *config.Revision, code string, cause error) (*Deployment, error) {
+	if previous != nil {
+		dep.PreviousRevisionID = previous.ID
+		_ = s.repo.SetPrevious(ctx, lease, dep.ID, previous.ID, generation)
+	}
+	return s.startRollback(ctx, lease, dep, generation, code, cause)
+}
+
+// startRollback moves the deployment into ROLLING_BACK and restores the
+// previous verified revision. Any failure ends in DEGRADED.
+func (s *Service) startRollback(ctx context.Context, lease *coordination.Lease, dep *Deployment, generation int64, code string, cause error) (*Deployment, error) {
+	if err := s.repo.Transition(ctx, lease, dep.ID, dep.State, StateRollingBack, generation, code, cause.Error()); err != nil {
+		return nil, err
+	}
+	dep.State = StateRollingBack
+
+	if dep.PreviousRevisionID == "" {
+		return s.degrade(ctx, lease, dep, generation, code, cause)
+	}
+	previous, err := s.store.FindRevision(ctx, dep.PreviousRevisionID)
+	if err != nil {
+		return s.degrade(ctx, lease, dep, generation, code, err)
+	}
+	content, err := s.verifiedRevisionContent(previous)
+	if err != nil {
+		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_REVISION_UNVERIFIED", err)
+	}
+	previousPID := s.currentPID(ctx)
+	if err := s.store.RestoreActive(ctx, lease, previous); err != nil {
+		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_RESTORE_FAILED", err)
+	}
+	_ = s.controller.Restart(ctx)
+	rollbackContext, err := contextFromRendered(content)
+	if err != nil {
+		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_CONTEXT_INVALID", err)
+	}
+	rollbackContext.PreviousPID = previousPID
+	report := s.health.Check(ctx, rollbackContext)
+	s.recordHealth(ctx, dep, PhaseRollback, report)
+	if !report.Healthy {
+		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_HEALTH_FAILED",
+			core.NewErrorf(core.ErrUnavailable, "deployment.rollback", "the rollback health checks failed: %s", strings.Join(report.FailedLayers(), ",")))
+	}
+	s.observeEpoch(ctx, dep, rollbackContext)
+	if err := s.repo.Transition(ctx, lease, dep.ID, StateRollingBack, StateRolledBack, generation, code, cause.Error()); err != nil {
+		return nil, err
+	}
+	dep.State = StateRolledBack
+	s.audit(ctx, audit.OutcomeFailure, actionRollback, "", dep, code)
+	return dep, cause
+}
+
+// degrade ends the deployment without a usable active configuration.
+func (s *Service) degrade(ctx context.Context, lease *coordination.Lease, dep *Deployment, generation int64, code string, cause error) (*Deployment, error) {
+	s.transitionOrLog(ctx, lease, dep, StateDegraded, generation, code, cause.Error())
+	s.audit(ctx, audit.OutcomeFailure, actionDegraded, "", dep, code)
+	return dep, core.NewErrorf(core.ErrUnavailable, "deployment.degrade", "deployment %s is DEGRADED: %s", dep.ID, code)
+}
+
+// transitionOrLog transitions a deployment and only logs a failure: it is
+// used on error paths where the original failure is the primary result.
+func (s *Service) transitionOrLog(ctx context.Context, lease *coordination.Lease, dep *Deployment, to State, generation int64, code, message string) {
+	if err := s.repo.Transition(ctx, lease, dep.ID, dep.State, to, generation, code, message); err != nil {
+		s.logger.Warn("deployment transition failed",
+			slog.String("deployment_id", dep.ID), slog.String("to", string(to)), slog.String("error", err.Error()))
+		return
+	}
+	dep.State = to
+}
+
+// currentPID observes the current core PID for the health PID-change check.
+func (s *Service) currentPID(ctx context.Context) int {
+	status, err := s.controller.Status(ctx)
+	if err != nil {
+		return 0
+	}
+	return status.PID
+}
+
+// recordRestartCheck records the restart outcome as an observation note. A
+// timeout/unknown outcome is never recorded as success or failure.
+func (s *Service) recordRestartCheck(ctx context.Context, dep *Deployment, restartErr error) {
+	check := Check{DeploymentID: dep.ID, Phase: PhaseActive, CheckType: "restart", Status: "PASS", DurationMS: 0}
+	if restartErr != nil {
+		check.Status = "SKIP"
+		check.Detail = "the restart outcome is unknown; it is resolved by the real identity and health observation"
+	}
+	if err := s.repo.AddCheck(ctx, check); err != nil {
+		s.logger.Warn("deployment check recording failed", slog.String("error", err.Error()))
+	}
+}
+
+// recordHealth records every layer result of a health report.
+func (s *Service) recordHealth(ctx context.Context, dep *Deployment, phase CheckPhase, report health.HealthReport) {
+	for _, result := range report.Results {
+		status := "PASS"
+		if !result.Passed {
+			status = "FAIL"
+		}
+		check := Check{
+			DeploymentID: dep.ID, Phase: phase, CheckType: result.Name,
+			Status: status, DurationMS: result.Duration.Milliseconds(), Detail: result.Detail,
+		}
+		if err := s.repo.AddCheck(ctx, check); err != nil {
+			s.logger.Warn("deployment check recording failed", slog.String("error", err.Error()))
+		}
+	}
+}
+
+// observeEpoch opens the traffic epoch of the restarted core. A failure is
+// recorded but does not change the configuration verdict: traffic
+// accounting is a separate, honestly reported dimension, and the caller
+// never assumes continuity across the restart.
+func (s *Service) observeEpoch(ctx context.Context, dep *Deployment, dc health.DeploymentContext) {
+	identity, err := s.identity.Probe(ctx)
+	status := "PASS"
+	detail := ""
+	if err == nil {
+		// Not an orderly final sample: the old epoch closes INCOMPLETE with
+		// a gap, because no pre-stop sample was taken.
+		_, err = s.epochs.Observe(ctx, dep.NodeID, identity, false, false)
+	}
+	if err != nil {
+		status = "FAIL"
+		detail = "the traffic epoch could not be opened; continuity is not assumed"
+	}
+	if addErr := s.repo.AddCheck(ctx, Check{
+		DeploymentID: dep.ID, Phase: PhaseActive, CheckType: "traffic_epoch",
+		Status: status, Detail: detail,
+	}); addErr != nil {
+		s.logger.Warn("deployment check recording failed", slog.String("error", addErr.Error()))
+	}
+}
+
+// verifiedRevisionContent reads a revision file and verifies its digest.
+func (s *Service) verifiedRevisionContent(revision *config.Revision) ([]byte, error) {
+	content, err := readFile(revision.ContentPath)
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, "deployment.verifiedRevisionContent", "read the revision file: %v", err)
+	}
+	digest := sha256Hex(content)
+	if digest != revision.ContentSHA256 {
+		return nil, core.NewError(core.ErrUnavailable, "deployment.verifiedRevisionContent",
+			"the revision file does not match its recorded digest")
+	}
+	return content, nil
+}
+
+// audit appends a deployment audit event without credential material.
+func (s *Service) audit(ctx context.Context, outcome audit.Outcome, action, requestID string, dep *Deployment, code string) {
+	if s.audits == nil {
+		return
+	}
+	event := audit.NewEvent(action, "deployment", outcome)
+	event.ActorType = audit.ActorSystem
+	event.ResourceID = dep.ID
+	event.RequestID = requestID
+	event.Details = map[string]any{
+		"node_id": dep.NodeID, "state": string(dep.State), "error_code": code,
+	}
+	if err := s.audits.Append(ctx, event); err != nil {
+		s.logger.Warn("deployment audit append failed", slog.String("error", err.Error()))
+	}
+}
+
+func (s *Service) releaseLease(lease *coordination.Lease) {
+	if err := lease.Release(context.Background()); err != nil {
+		s.logger.Debug("deployment lease release failed", slog.String("error", err.Error()))
+	}
+}
+
+// contextFromRendered builds the health expectations from the rendered
+// configuration itself: the published bytes are what the runtime must
+// expose, so health never verifies a different desired state.
+func contextFromRendered(content []byte) (health.DeploymentContext, error) {
+	var parsed struct {
+		Inbounds []struct {
+			Tag      string `json:"tag"`
+			Listen   string `json:"listen"`
+			Port     uint32 `json:"port"`
+			Settings struct {
+				Clients []struct {
+					Email string `json:"email"`
+				} `json:"clients"`
+			} `json:"settings"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(content, &parsed); err != nil {
+		return health.DeploymentContext{}, err
+	}
+	dc := health.DeploymentContext{}
+	for _, inbound := range parsed.Inbounds {
+		if inbound.Tag == "api" {
+			continue
+		}
+		expectation := health.InboundExpectation{
+			Tag: inbound.Tag,
+			Listeners: []health.ListenerExpectation{{
+				Address: inbound.Listen, Port: inbound.Port,
+			}},
+		}
+		for _, client := range inbound.Settings.Clients {
+			expectation.RuntimeKeys = append(expectation.RuntimeKeys, client.Email)
+		}
+		dc.Inbounds = append(dc.Inbounds, expectation)
+	}
+	return dc, nil
+}
+
+// snapshotSecrets collects the credentials of the snapshot for validator
+// output redaction. They never leave this function.
+func snapshotSecrets(desired core.DesiredConfig) []string {
+	var secrets []string
+	for _, inbound := range desired.Inbounds {
+		for _, user := range inbound.Users {
+			if user.Credential.Secret != "" {
+				secrets = append(secrets, user.Credential.Secret)
+			}
+		}
+	}
+	return secrets
+}
+
+// readFile is a thin seam over os.ReadFile.
+func readFile(path string) ([]byte, error) { return os.ReadFile(path) }
+
+// removeTemp removes a prepared candidate, ignoring absence.
+func removeTemp(path string) error {
+	if path == "" {
+		return nil
+	}
+	return os.Remove(path)
+}
+
+// sha256Hex returns the hex SHA-256 of content.
+func sha256Hex(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
+}
+
+// discardLogHandler drops every log record.
+type discardLogHandler struct{}
+
+func (discardLogHandler) Enabled(context.Context, slog.Level) bool  { return false }
+func (discardLogHandler) Handle(context.Context, slog.Record) error { return nil }
+func (discardLogHandler) WithAttrs([]slog.Attr) slog.Handler        { return discardLogHandler{} }
+func (discardLogHandler) WithGroup(string) slog.Handler             { return discardLogHandler{} }
