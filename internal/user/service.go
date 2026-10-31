@@ -1,0 +1,452 @@
+package user
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"log/slog"
+	"strings"
+
+	"github.com/oklog/ulid/v2"
+
+	"netdock/internal/audit"
+	"netdock/internal/coordination"
+	"netdock/internal/core"
+	"netdock/internal/database"
+)
+
+// Service is the desired-state write path of the user package.
+//
+// Every method takes a short DESIRED_WRITE lease and, inside one IMMEDIATE
+// transaction, applies the business change, bumps the node's desired
+// generation exactly once and queues the runtime operation. The lease
+// serializes concurrent desired writes of the same node; the operation queue
+// is drained by the OperationWorker.
+type Service struct {
+	db     *sql.DB
+	repo   *Repository
+	coord  *coordination.Coordinator
+	audits *audit.Repository
+	logger *slog.Logger
+}
+
+// ServiceConfig configures a Service. Audits may be nil when audit recording
+// is not wired yet; Logger may be nil and then discards.
+type ServiceConfig struct {
+	// DB is the migrated SQLite database.
+	DB *sql.DB
+	// Repo is the repository.
+	Repo *Repository
+	// Coordinator is the node mutation coordinator.
+	Coordinator *coordination.Coordinator
+	// Audits receives the audit events of the service.
+	Audits *audit.Repository
+	// Logger receives operation events without credential material.
+	Logger *slog.Logger
+}
+
+// NewService returns a Service.
+func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.DB == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "user.NewService", "database is required")
+	}
+	if cfg.Repo == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "user.NewService", "repository is required")
+	}
+	if cfg.Coordinator == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "user.NewService", "coordinator is required")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(discardLogHandler{})
+	}
+	return &Service{db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, audits: cfg.Audits, logger: logger}, nil
+}
+
+// CreateRequest asks the service to create a user with one credential.
+type CreateRequest struct {
+	// NodeID is the node the inbound belongs to.
+	NodeID string
+	// InboundID is the inbound the credential belongs to.
+	InboundID string
+	// DisplayName is the human readable user name.
+	DisplayName string
+	// Protocol is the credential protocol; it must match the inbound.
+	Protocol core.Protocol
+	// Secret is the credential secret. It is encrypted before it is stored
+	// and never logged.
+	Secret string
+	// IdempotencyKey deduplicates the request: a replayed key returns the
+	// original operation without changing anything.
+	IdempotencyKey string
+}
+
+// Create creates a user and queues the ADD operation. The user is ACTIVE in
+// the desired state immediately; the credential's sync state tracks the
+// convergence to the runtime.
+func (s *Service) Create(ctx context.Context, req CreateRequest) (*Operation, error) {
+	const op = "user.Service.Create"
+	if err := validateCreate(req); err != nil {
+		return nil, err
+	}
+
+	lease, err := s.acquire(ctx, req.NodeID, op)
+	if err != nil {
+		return nil, err
+	}
+	defer s.release(lease, op)
+
+	user := &User{ID: ulid.Make().String(), DisplayName: req.DisplayName, Status: userStatusActive}
+	cred := &Credential{
+		ID:             ulid.Make().String(),
+		UserID:         user.ID,
+		InboundID:      req.InboundID,
+		Protocol:       req.Protocol,
+		RuntimeKey:     namespacePrefix + ulid.Make().String(),
+		DesiredPresent: true,
+		SyncState:      SyncPending,
+		Verified:       VerifiedUnknown,
+	}
+	var operation *Operation
+	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
+		generation, err := s.repo.generationTx(ctx, tx, req.NodeID)
+		if err != nil {
+			return err
+		}
+		if err := lease.AssertCurrent(tx, generation); err != nil {
+			return err
+		}
+
+		existing, err := s.repo.findOperationByIdempotencyKeyTx(ctx, tx, req.IdempotencyKey)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			operation = existing
+			return nil
+		}
+
+		inbound, err := s.repo.findInboundTx(ctx, tx, req.InboundID)
+		if err != nil {
+			return err
+		}
+		if inbound.NodeID != req.NodeID {
+			return core.NewErrorf(core.ErrNotFound, op, "inbound %q does not belong to node %q", req.InboundID, req.NodeID)
+		}
+		if inbound.Protocol != req.Protocol {
+			return core.NewErrorf(core.ErrInvalidArgument, op,
+				"inbound %q serves %s, the credential is %s", inbound.Tag, inbound.Protocol, req.Protocol)
+		}
+
+		newGeneration, err := s.repo.bumpGenerationTx(ctx, tx, req.NodeID)
+		if err != nil {
+			return err
+		}
+		if err := s.repo.insertUserTx(ctx, tx, user); err != nil {
+			return err
+		}
+		if err := s.repo.insertCredentialTx(ctx, tx, cred, []byte(req.Secret), newGeneration); err != nil {
+			return err
+		}
+		operation = &Operation{
+			ID:               ulid.Make().String(),
+			NodeID:           req.NodeID,
+			CredentialID:     cred.ID,
+			RuntimeKey:       cred.RuntimeKey,
+			Kind:             OperationKindAdd,
+			TargetGeneration: newGeneration,
+			IdempotencyKey:   req.IdempotencyKey,
+		}
+		return s.repo.insertOperationTx(ctx, tx, operation)
+	})
+	if err != nil {
+		s.logger.Warn("user create failed",
+			slog.String("node_id", req.NodeID),
+			slog.String("error_class", errorClassName(err)))
+		return nil, err
+	}
+	s.audit(ctx, audit.OutcomeSuccess, "user.create", user.ID, map[string]any{
+		"node_id": req.NodeID, "inbound_id": req.InboundID, "operation_id": operation.ID,
+	})
+	s.logger.Info("user created",
+		slog.String("node_id", req.NodeID),
+		slog.String("user_id", user.ID),
+		slog.String("operation_id", operation.ID),
+		slog.Int64("generation", operation.TargetGeneration))
+	return operation, nil
+}
+
+// Suspend removes the user's credentials from the desired runtime
+// (REJECT_NEW semantics) and queues one REMOVE operation per credential.
+func (s *Service) Suspend(ctx context.Context, userID string) ([]*Operation, error) {
+	return s.changeDesiredPresence(ctx, userID, false, userStatusSuspended, OperationKindRemove, "")
+}
+
+// Resume puts the user's credentials back into the desired runtime and
+// queues one ADD operation per credential.
+func (s *Service) Resume(ctx context.Context, userID string) ([]*Operation, error) {
+	return s.changeDesiredPresence(ctx, userID, true, userStatusActive, OperationKindAdd, "")
+}
+
+// Revoke removes the user's credentials with the chosen removal policy and
+// queues one REMOVE operation per credential. RESTART_CORE_DROP_ALL is
+// rejected before any state changes: it needs a controlled global restart,
+// which is not implemented in this task.
+func (s *Service) Revoke(ctx context.Context, userID string, mode RevokeMode) ([]*Operation, error) {
+	const op = "user.Service.Revoke"
+	if mode == RevokeDropAll {
+		return nil, core.NewErrorf(core.ErrUnsupported, op,
+			"%s needs a controlled core restart and is not implemented in this task", RevokeDropAll)
+	}
+	if mode != RevokeRejectNew {
+		return nil, core.NewErrorf(core.ErrInvalidArgument, op, "unknown revoke mode %q", mode)
+	}
+	return s.changeDesiredPresence(ctx, userID, false, userStatusRevoking, OperationKindRemove, RevokeRejectNew)
+}
+
+// Rotate replaces the secret of every credential of the user and queues one
+// REPLACE operation per credential. The checkpoint carries the new material
+// before the runtime is touched.
+func (s *Service) Rotate(ctx context.Context, userID, secret string) ([]*Operation, error) {
+	const op = "user.Service.Rotate"
+	if strings.TrimSpace(secret) == "" {
+		return nil, core.NewError(core.ErrInvalidArgument, op, "secret is required")
+	}
+
+	nodeID, err := s.nodeForUser(ctx, userID, op)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := s.acquire(ctx, nodeID, op)
+	if err != nil {
+		return nil, err
+	}
+	defer s.release(lease, op)
+
+	var operations []*Operation
+	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
+		generation, err := s.repo.generationTx(ctx, tx, nodeID)
+		if err != nil {
+			return err
+		}
+		if err := lease.AssertCurrent(tx, generation); err != nil {
+			return err
+		}
+		credentials, err := s.repo.findCredentialsByUserTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		if len(credentials) == 0 {
+			return core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
+		}
+		newGeneration, err := s.repo.bumpGenerationTx(ctx, tx, nodeID)
+		if err != nil {
+			return err
+		}
+		for _, cred := range credentials {
+			if err := s.repo.updateCredentialSecretTx(ctx, tx, cred.ID, []byte(secret), newGeneration); err != nil {
+				return err
+			}
+			operation := &Operation{
+				ID:               ulid.Make().String(),
+				NodeID:           nodeID,
+				CredentialID:     cred.ID,
+				RuntimeKey:       cred.RuntimeKey,
+				Kind:             OperationKindReplace,
+				TargetGeneration: newGeneration,
+				IdempotencyKey:   ulid.Make().String(),
+			}
+			if err := s.repo.insertOperationTx(ctx, tx, operation); err != nil {
+				return err
+			}
+			operations = append(operations, operation)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.logger.Info("user credentials rotated",
+		slog.String("user_id", userID),
+		slog.Int64("generation", operations[0].TargetGeneration),
+		slog.Int("operations", len(operations)))
+	return operations, nil
+}
+
+// changeDesiredPresence flips desired_present of every credential of a user,
+// moves the business state and queues the matching operations.
+func (s *Service) changeDesiredPresence(ctx context.Context, userID string, present bool, newStatus string, kind OperationKind, revokeMode RevokeMode) ([]*Operation, error) {
+	const op = "user.Service.changeDesiredPresence"
+	if kind == "" {
+		return nil, core.NewError(core.ErrInternal, op, "the operation kind is missing")
+	}
+
+	nodeID, err := s.nodeForUser(ctx, userID, op)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := s.acquire(ctx, nodeID, op)
+	if err != nil {
+		return nil, err
+	}
+	defer s.release(lease, op)
+
+	var operations []*Operation
+	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
+		generation, err := s.repo.generationTx(ctx, tx, nodeID)
+		if err != nil {
+			return err
+		}
+		if err := lease.AssertCurrent(tx, generation); err != nil {
+			return err
+		}
+		user, err := s.repo.findUserTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		if user.Status == newStatus {
+			return core.NewErrorf(ErrStateTransition, op,
+				"user %q already has status %s", userID, newStatus)
+		}
+		credentials, err := s.repo.findCredentialsByUserTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		if len(credentials) == 0 {
+			return core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
+		}
+		newGeneration, err := s.repo.bumpGenerationTx(ctx, tx, nodeID)
+		if err != nil {
+			return err
+		}
+		if err := s.repo.updateUserStatusTx(ctx, tx, userID, newStatus); err != nil {
+			return err
+		}
+		for _, cred := range credentials {
+			if err := s.repo.setCredentialDesiredTx(ctx, tx, cred.ID, present, newGeneration); err != nil {
+				return err
+			}
+			operation := &Operation{
+				ID:               ulid.Make().String(),
+				NodeID:           nodeID,
+				CredentialID:     cred.ID,
+				RuntimeKey:       cred.RuntimeKey,
+				Kind:             kind,
+				RevokeMode:       revokeMode,
+				TargetGeneration: newGeneration,
+				IdempotencyKey:   ulid.Make().String(),
+			}
+			if err := s.repo.insertOperationTx(ctx, tx, operation); err != nil {
+				return err
+			}
+			operations = append(operations, operation)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return operations, nil
+}
+
+// nodeForUser resolves the node of a user through its credentials. A user
+// without credentials has no node and cannot be mutated.
+func (s *Service) nodeForUser(ctx context.Context, userID, op string) (string, error) {
+	var nodeID string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT DISTINCT ib.node_id
+		FROM user_credentials c JOIN inbounds ib ON ib.id = c.inbound_id
+		WHERE c.user_id = ?`, userID).Scan(&nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
+	}
+	if err != nil {
+		return "", core.NewErrorf(core.ErrUnavailable, op, "resolve user node: %v", err)
+	}
+	return nodeID, nil
+}
+
+// acquire takes the short DESIRED_WRITE lease for a node. An unknown node is
+// normalized to the core vocabulary.
+func (s *Service) acquire(ctx context.Context, nodeID, op string) (*coordination.Lease, error) {
+	lease, err := s.coord.Acquire(ctx, nodeID, coordination.OwnerDesiredWrite, "svc-"+ulid.Make().String(), desiredWriteLeaseTTL)
+	if err != nil {
+		if errors.Is(err, coordination.ErrNodeNotFound) {
+			return nil, core.NewErrorf(core.ErrNotFound, op, "node %q does not exist", nodeID)
+		}
+		return nil, err
+	}
+	return lease, nil
+}
+
+// release releases a lease and logs the loss at debug level.
+func (s *Service) release(lease *coordination.Lease, op string) {
+	if err := lease.Release(context.Background()); err != nil {
+		s.logger.Debug("desired write lease release failed", slog.String("op", op), slog.String("class", errorClassName(err)))
+	}
+}
+
+// audit appends an audit event when the audit repository is wired.
+func (s *Service) audit(ctx context.Context, outcome audit.Outcome, action, resourceID string, details map[string]any) {
+	if s.audits == nil {
+		return
+	}
+	event := audit.NewEvent(action, "user", outcome)
+	event.ActorType = audit.ActorSystem
+	event.ResourceID = resourceID
+	event.Details = details
+	if err := s.audits.Append(ctx, event); err != nil {
+		s.logger.Warn("audit append failed", slog.String("action", action), slog.String("class", errorClassName(err)))
+	}
+}
+
+// validateCreate checks the request before any lease is taken.
+func validateCreate(req CreateRequest) error {
+	const op = "user.Service.Create"
+	if strings.TrimSpace(req.NodeID) == "" {
+		return core.NewError(core.ErrInvalidArgument, op, "node id is required")
+	}
+	if strings.TrimSpace(req.InboundID) == "" {
+		return core.NewError(core.ErrInvalidArgument, op, "inbound id is required")
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		return core.NewError(core.ErrInvalidArgument, op, "display name is required")
+	}
+	if strings.TrimSpace(req.Secret) == "" {
+		return core.NewError(core.ErrInvalidArgument, op, "secret is required")
+	}
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
+		return core.NewError(core.ErrInvalidArgument, op, "idempotency key is required")
+	}
+	if req.Protocol != core.ProtocolTrojan && req.Protocol != core.ProtocolVLESS {
+		return core.NewErrorf(core.ErrInvalidArgument, op, "unsupported protocol %q", req.Protocol)
+	}
+	return nil
+}
+
+// errorClassName renders the class of an error for logging; it never
+// carries the detail, which may quote sensitive material.
+func errorClassName(err error) string {
+	switch {
+	case errors.Is(err, coordination.ErrLeaseLost):
+		return "LEASE_LOST"
+	case errors.Is(err, coordination.ErrLeaseExpired):
+		return "LEASE_EXPIRED"
+	case errors.Is(err, coordination.ErrGenerationChanged):
+		return "GENERATION_CHANGED"
+	case errors.Is(err, coordination.ErrBusy):
+		return "DATABASE_BUSY"
+	case errors.Is(err, core.ErrNotFound):
+		return "NOT_FOUND"
+	case errors.Is(err, core.ErrAlreadyExists):
+		return "ALREADY_EXISTS"
+	case errors.Is(err, core.ErrInvalidArgument):
+		return "INVALID_ARGUMENT"
+	case errors.Is(err, ErrStateTransition):
+		return "STATE_TRANSITION"
+	}
+	if class := core.ClassOf(err); class != nil {
+		return class.Error()
+	}
+	return "UNKNOWN"
+}

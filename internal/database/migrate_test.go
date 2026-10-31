@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"netdock/migrations"
 )
 
 // expectedTables lists the 18 reviewed tables of the Phase 1 logical DDL
@@ -224,8 +226,8 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("schema_migrations rows = %d, want 1", count)
+	if count != len(migrationFiles(t)) {
+		t.Fatalf("schema_migrations rows = %d, want %d", count, len(migrationFiles(t)))
 	}
 }
 
@@ -620,8 +622,8 @@ func TestMigrate_DoesNotDowngrade(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("schema_migrations rows = %d, want 1 (no downgrade, no duplicate)", count)
+	if count != len(migrationFiles(t)) {
+		t.Fatalf("schema_migrations rows = %d, want %d (no downgrade, no duplicate)", count, len(migrationFiles(t)))
 	}
 }
 
@@ -643,8 +645,8 @@ func TestMigrate_ConcurrentStartIsSafe(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("schema_migrations rows = %d, want 1", count)
+	if count != len(migrationFiles(t)) {
+		t.Fatalf("schema_migrations rows = %d, want %d", count, len(migrationFiles(t)))
 	}
 }
 
@@ -667,4 +669,128 @@ func migrationFiles(t *testing.T) []string {
 		out = append(out, e.Name())
 	}
 	return out
+}
+
+// TestMigrate_0002AddsCredentialVerificationColumns covers the Task 7 schema
+// amendment: user_credentials gains the credential fingerprint and the
+// explicit verification state. The default must be UNKNOWN, so a freshly
+// written credential never claims to be verified, and the CHECK constraint
+// must keep the vocabulary closed.
+func TestMigrate_0002AddsCredentialVerificationColumns(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	columns, err := tableColumns(t, db, "user_credentials")
+	if err != nil {
+		t.Fatalf("tableColumns: %v", err)
+	}
+	if !columns["credential_fingerprint"] {
+		t.Fatalf("user_credentials lacks credential_fingerprint, columns = %v", columns)
+	}
+	if !columns["credential_verified"] {
+		t.Fatalf("user_credentials lacks credential_verified, columns = %v", columns)
+	}
+
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(`INSERT INTO inbounds
+		(id, node_id, tag, protocol, enabled, listen_address, listen_port,
+		 transport_json, tls_json, created_at_ms, updated_at_ms)
+		VALUES ('ib-1','n1','trojan-tls','trojan',1,'0.0.0.0',8443,'{}','{}',1,1)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO users
+		(id, display_name, status, created_at_ms, updated_at_ms)
+		VALUES ('u-1','test','ACTIVE',1,1)`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	// The insert omits both new columns: credential_verified must fall back
+	// to UNKNOWN and credential_fingerprint must stay NULL.
+	if _, err := db.Exec(`INSERT INTO user_credentials
+		(id, user_id, inbound_id, protocol, runtime_key, secret_ciphertext,
+		 secret_nonce, key_version, desired_present, sync_state, generation,
+		 created_at_ms, updated_at_ms)
+		VALUES ('cred-1','u-1','ib-1','trojan','nd:test-1',
+		        X'00', X'000000000000000000000000000000', 0, 1, 'PENDING', 3, 1, 1)`); err != nil {
+		t.Fatalf("insert credential: %v", err)
+	}
+	var verified string
+	var fingerprint any
+	if err := db.QueryRow(`SELECT credential_verified, credential_fingerprint
+		FROM user_credentials WHERE id = 'cred-1'`).Scan(&verified, &fingerprint); err != nil {
+		t.Fatalf("read credential: %v", err)
+	}
+	if verified != "UNKNOWN" {
+		t.Fatalf("credential_verified default = %q, want UNKNOWN", verified)
+	}
+	if fingerprint != nil {
+		t.Fatalf("credential_fingerprint default = %v, want NULL", fingerprint)
+	}
+
+	if _, err := db.Exec(`UPDATE user_credentials SET credential_verified = 'VERIFIED-ISH'
+		WHERE id = 'cred-1'`); err == nil {
+		t.Fatal("the credential_verified CHECK constraint accepted an unknown value")
+	}
+}
+
+// TestMigrate_0002PreservesPreMigrationData proves the amendment is
+// forward-only and compatible with a database created by migration 0001
+// alone: existing rows survive, and the new columns land on their defaults.
+func TestMigrate_0002PreservesPreMigrationData(t *testing.T) {
+	content, err := fs.ReadFile(migrations.FS, "0001_phase1.sql")
+	if err != nil {
+		t.Fatalf("read embedded 0001: %v", err)
+	}
+	db := openTestDB(t, testConfig(t))
+	if err := migrateFromFS(context.Background(), db, fstest.MapFS{
+		"0001_phase1.sql": &fstest.MapFile{Data: content},
+	}); err != nil {
+		t.Fatalf("apply 0001: %v", err)
+	}
+
+	mustInsertNode(t, db, "n1")
+	if _, err := db.Exec(`INSERT INTO inbounds
+		(id, node_id, tag, protocol, enabled, listen_address, listen_port,
+		 transport_json, tls_json, created_at_ms, updated_at_ms)
+		VALUES ('ib-1','n1','trojan-tls','trojan',1,'0.0.0.0',8443,'{}','{}',1,1)`); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO users
+		(id, display_name, status, created_at_ms, updated_at_ms)
+		VALUES ('u-1','legacy','ACTIVE',1,1)`); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO user_credentials
+		(id, user_id, inbound_id, protocol, runtime_key, secret_ciphertext,
+		 secret_nonce, key_version, desired_present, sync_state, generation,
+		 created_at_ms, updated_at_ms)
+		VALUES ('cred-legacy','u-1','ib-1','trojan','nd:legacy-1',
+		        X'AB', X'000000000000000000000000000000', 1, 1, 'IN_SYNC', 2, 1, 1)`); err != nil {
+		t.Fatalf("insert pre-0002 credential: %v", err)
+	}
+
+	// Now apply the full migration set: 0002 must upgrade in place.
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	var (
+		verified    string
+		fingerprint any
+		syncState   string
+	)
+	if err := db.QueryRow(`SELECT sync_state, credential_verified, credential_fingerprint
+		FROM user_credentials WHERE id = 'cred-legacy'`).Scan(&syncState, &verified, &fingerprint); err != nil {
+		t.Fatalf("read upgraded credential: %v", err)
+	}
+	if syncState != "IN_SYNC" {
+		t.Fatalf("pre-migration sync_state = %q, want IN_SYNC untouched", syncState)
+	}
+	if verified != "UNKNOWN" {
+		t.Fatalf("upgraded credential_verified = %q, want UNKNOWN", verified)
+	}
+	if fingerprint != nil {
+		t.Fatalf("upgraded credential_fingerprint = %v, want NULL", fingerprint)
+	}
 }

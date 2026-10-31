@@ -332,43 +332,51 @@ Run: `git add internal/core/xray internal/config && git commit -m "feat: render 
 - Produces: `Service.Create/Suspend/Resume/Revoke/Rotate`, `OperationWorker.RunOnce`, `Reconciler.ReconcileNode`.
 - Consumes: Task 4 RuntimeUserManager, Task 5 Coordinator, Task 6 Checkpointer, Task 3 audit/cipher.
 
-- [ ] **Step 1: Write failing desired-state and idempotency tests**
+- [x] **Step 1: Write failing desired-state and idempotency tests**
 
 Assert desired commit increments generation exactly once, duplicate idempotency keys return the original operation, runtime keys are never reused, and protobuf credentials never reach repository types.
 
-- [ ] **Step 2: Write failing checkpoint-before-runtime state-machine tests**
+- [x] **Step 2: Write failing checkpoint-before-runtime state-machine tests**
 
 For ADD, REMOVE, and REPLACE assert the call order: acquire lease → snapshot generation → checkpoint → HandlerService mutation → fresh observation → fenced terminal CAS.
 
-- [ ] **Step 3: Verify failure**
+- [x] **Step 3: Verify failure**
 
 Run: `go test ./internal/user ./tests/integration -run 'User|Operation|Reconcile' -count=1`
 
 Expected: FAIL.
 
-- [ ] **Step 4: Implement repositories and state transitions**
+Observed: `no non-test Go files in /root/netdock/internal/user` and `undefined: Repository / Service / OperationWorker / CreateRequest / Reconciler` in both packages.
+
+- [x] **Step 4: Implement repositories and state transitions**
 
 Implement `PENDING`, `CHECKPOINTING`, `APPLYING_RUNTIME`, `VERIFYING`, `IN_SYNC`, `DRIFTED`, and `ERROR`; business user status remains separate.
 
-- [ ] **Step 5: Implement idempotent HandlerService operations and observed verification**
+- [x] **Step 5: Implement idempotent HandlerService operations and observed verification**
 
 `already exists`/`not found` requires a fresh authoritative read. API timeout, Unavailable, or incomplete list leaves the operation retryable/DRIFTED and can never write `IN_SYNC`.
 
-- [ ] **Step 6: Add fault-matrix recovery tests**
+- [x] **Step 6: Add fault-matrix recovery tests**
 
 Inject crashes after desired commit, checkpoint rename, checkpoint DB commit, gRPC success, and observation. Include checkpoint failure followed by Xray restart; after retry, desired, recovery generation, and observed users must converge.
 
-- [ ] **Step 7: Add unmanaged-user safety tests**
+- [x] **Step 7: Add unmanaged-user safety tests**
 
 Non-`nd:` users produce drift warnings only. Orphaned `nd:` users follow the explicit managed policy and are never removed from a partial API response.
 
-- [ ] **Step 8: Verify and commit**
+- [x] **Step 8: Verify and commit**
 
 Run: `go test -race ./internal/user ./tests/integration -run 'User|Operation|Reconcile' -count=1`
 
 Expected: PASS.
 
 Run: `git add internal/user tests/integration/user_recovery_test.go && git commit -m "feat: reconcile desired and xray users"`
+
+**Schema amendment (2026-10-31, approved before implementation):** The architecture conflict reported at Task 7 start was resolved with migration `0002_user_credential_fingerprint.sql`, which adds `credential_fingerprint` (HMAC-SHA-256, key purpose-isolated from the encryption key through HKDF with info `netdock/user/credential-fingerprint/v1`) and `credential_verified` (`VERIFIED/UNKNOWN/UNVERIFIABLE`, default `UNKNOWN`) to `user_credentials` — the existing `sync_state` state machine and its CHECK constraint are untouched, and the migration is forward-only and compatible with pre-existing data (covered by migration and regression tests in `internal/database/migrate_test.go`). Reviewers' supplementary rules recorded: `UNVERIFIABLE` is written after a fresh runtime observation because the current Xray API redacts credentials; `VERIFIED` requires trustworthy actual comparison evidence and is never written by this task; fingerprints and keys never appear in logs, audit records, or error messages.
+
+**Implementation note (2026-10-31):** Every desired write takes a short `DESIRED_WRITE` lease and, in one IMMEDIATE transaction, bumps `desired_generation` exactly once and queues the operation (`runtime_key = nd:<ulid>`, never reused; revoked rows persist with `desired_present=0`). `OperationWorker.RunOnce` holds a `USER_OPERATION` lease and runs lease → supersede stale (target generation older than the current one, no side effect) → checkpoint (rendered from the full desired snapshot at the operation's generation) → mutation → fresh authoritative read → fenced terminal CAS; every phase is idempotent, so operations claimed by a crashed worker (CHECKPOINTING/APPLYING_RUNTIME/VERIFYING) are re-picked by the next worker, and a terminal CAS rejected by the fence requeues the operation instead of losing it. `already exists`/`not found` are candidate successes decided by the fresh read; timeouts, Unavailable and incomplete lists leave the operation RETRYABLE and the credential DRIFTED — `IN_SYNC` means desired generation + recovery revision generation + observed presence agree, and says nothing about credential content (`credential_verified=UNVERIFIABLE`). `Reconciler.ReconcileNode` checkpoints first, then diffs desired vs observed per inbound: missing desired users get ADD, managed orphans with a `desired_present=0` row get REMOVE, observable protocol mismatches get REPLACE, foreign keys and row-less `nd:` orphans produce drift warnings only; a partial runtime view produces no operations at all. `Revoke(RESTART_CORE_DROP_ALL)` fails fast with `ErrUnsupported` (global restart is out of Task 7 scope). `AssertCurrent` keeps its `context.Background()` internals (Task 5 decision): in Task 7 usage it is a single-row read inside an IMMEDIATE transaction bounded by the 5000 ms busy timeout, so the blocking risk stays bounded and no interface change is needed; context support is re-evaluated at integration. Task 8's zero-cursor seeding (`SeedKnownZeroUser` before AddUser, architecture §6.4 step 4) is deliberately left as the Task 8 integration point. The `tls_json`/`transport_json` column shapes are defined in `internal/user/recovery.go` (no earlier task wrote inbound rows); per-user policy level is rendered as 0 and VLESS flow/encryption are omitted until schema columns exist.
+
+**Acceptance note (pending):** Task 7 awaits review; no acceptance decision has been recorded yet.
 
 ### Task 8: Epoch-Aware Traffic Ledger and Gap Recovery
 
