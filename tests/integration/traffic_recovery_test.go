@@ -13,6 +13,7 @@ import (
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/database"
+	"netdock/internal/deployment"
 	"netdock/internal/secret"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
@@ -140,14 +141,15 @@ func newTrafficEnv(t *testing.T) *trafficEnv {
 	}
 
 	service, err := user.NewService(user.ServiceConfig{
-		DB: db, Repo: userRepo, Coordinator: coord, Logger: logger,
+		DB: db, Repo: userRepo, Coordinator: coord, Gate: deployment.NewRepository(db),
+		Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("user.NewService: %v", err)
 	}
 	worker, err := user.NewOperationWorker(user.WorkerConfig{
-		DB: db, Repo: userRepo, Coordinator: coord, Checkpointer: checkpointer,
-		Adapter: coreRuntime, ZeroSeeder: trafficRepo, Logger: logger,
+		DB: db, Repo: userRepo, Coordinator: coord, Gate: deployment.NewRepository(db),
+		Checkpointer: checkpointer, Adapter: coreRuntime, ZeroSeeder: trafficRepo, Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("user.NewOperationWorker: %v", err)

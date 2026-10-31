@@ -177,7 +177,7 @@ func newEnv(t *testing.T) *env {
 	users := user.NewRepository(db, cipher, user.HMACFingerprinter{MasterKey: key})
 	userService, err := user.NewService(user.ServiceConfig{
 		DB: db, Repo: users, Coordinator: coordination.NewCoordinator(db),
-		Logger: slog.New(discardLogHandler{}),
+		Gate: NewRepository(db), Logger: slog.New(discardLogHandler{}),
 	})
 	if err != nil {
 		t.Fatalf("user.NewService: %v", err)
@@ -771,15 +771,15 @@ func TestRollbackMarksDesiredDriftAndReconciliationConverges(t *testing.T) {
 		t.Fatalf("NewCheckpointer: %v", err)
 	}
 	reconciler, err := user.NewReconciler(user.ReconcilerConfig{
-		DB: e.db, Repo: e.users, Coordinator: e.coord, Checkpointer: checkpointer,
-		Adapter: adapter, Logger: slog.New(discardLogHandler{}),
+		DB: e.db, Repo: e.users, Coordinator: e.coord, Gate: e.repo,
+		Checkpointer: checkpointer, Adapter: adapter, Logger: slog.New(discardLogHandler{}),
 	})
 	if err != nil {
 		t.Fatalf("NewReconciler: %v", err)
 	}
 	worker, err := user.NewOperationWorker(user.WorkerConfig{
-		DB: e.db, Repo: e.users, Coordinator: e.coord, Checkpointer: checkpointer,
-		Adapter: adapter, Logger: slog.New(discardLogHandler{}),
+		DB: e.db, Repo: e.users, Coordinator: e.coord, Gate: e.repo,
+		Checkpointer: checkpointer, Adapter: adapter, Logger: slog.New(discardLogHandler{}),
 	})
 	if err != nil {
 		t.Fatalf("NewOperationWorker: %v", err)
@@ -801,5 +801,215 @@ func TestRollbackMarksDesiredDriftAndReconciliationConverges(t *testing.T) {
 	}
 	if syncState != "IN_SYNC" {
 		t.Fatalf("bob sync state = %s after reconciliation, want IN_SYNC", syncState)
+	}
+}
+
+// TestAssertNodeMutableBlocksOnlyTheLatestDegradedDeployment verifies the
+// gate is based on the newest deployment, not on any historical DEGRADED row.
+func TestAssertNodeMutableBlocksOnlyTheLatestDegradedDeployment(t *testing.T) {
+	e := newEnv(t)
+	if err := e.repo.AssertNodeMutable(context.Background(), "node-1"); err != nil {
+		t.Fatalf("AssertNodeMutable without deployments: %v", err)
+	}
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := e.repo.AssertNodeMutable(context.Background(), "node-1"); err != nil {
+		t.Fatalf("AssertNodeMutable after ACTIVE: %v", err)
+	}
+	if _, err := e.db.Exec(`UPDATE deployments SET state = 'DEGRADED',
+		error_code = 'ROLLBACK_HEALTH_FAILED' WHERE id = ?`, dep.ID); err != nil {
+		t.Fatalf("mark degraded: %v", err)
+	}
+	err = e.repo.AssertNodeMutable(context.Background(), "node-1")
+	if !errors.Is(err, core.ErrDegraded) {
+		t.Fatalf("AssertNodeMutable error = %v, want core.ErrDegraded", err)
+	}
+	// A newer deployment makes the old DEGRADED row historical: it no longer
+	// blocks new mutations.
+	if _, err := e.db.Exec(`INSERT INTO deployments
+		(id, node_id, candidate_revision_id, fencing_token, state, started_at_ms)
+		VALUES ('dep-newer','node-1',?, 0, 'ACTIVE', ?)`,
+		dep.CandidateRevisionID, dep.StartedAtMs+1000); err != nil {
+		t.Fatalf("insert newer deployment: %v", err)
+	}
+	if err := e.repo.AssertNodeMutable(context.Background(), "node-1"); err != nil {
+		t.Fatalf("AssertNodeMutable with newer ACTIVE: %v", err)
+	}
+}
+
+// TestPublishIsBlockedByALatestDegradedDeployment covers the API-visible
+// protection: no new deployment, revision, restart, or file change.
+func TestPublishIsBlockedByALatestDegradedDeployment(t *testing.T) {
+	e := newEnv(t)
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if _, err := e.db.Exec(`UPDATE deployments SET state = 'DEGRADED',
+		error_code = 'ROLLBACK_HEALTH_FAILED' WHERE id = ?`, dep.ID); err != nil {
+		t.Fatalf("mark degraded: %v", err)
+	}
+	var deploymentsBefore, revisionsBefore int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM deployments`).Scan(&deploymentsBefore); err != nil {
+		t.Fatalf("count deployments: %v", err)
+	}
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM config_revisions`).Scan(&revisionsBefore); err != nil {
+		t.Fatalf("count revisions: %v", err)
+	}
+	activeBefore := e.activeContent(t)
+	restartsBefore := e.ctl.restartCount()
+	blocked, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if !errors.Is(err, core.ErrDegraded) {
+		t.Fatalf("Publish error = %v, want core.ErrDegraded", err)
+	}
+	if blocked != nil {
+		t.Fatalf("blocked publish returned a deployment: %+v", blocked)
+	}
+	var deploymentsAfter, revisionsAfter int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM deployments`).Scan(&deploymentsAfter)
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM config_revisions`).Scan(&revisionsAfter)
+	if deploymentsAfter != deploymentsBefore || revisionsAfter != revisionsBefore {
+		t.Fatalf("a blocked publish wrote state: deployments %d->%d revisions %d->%d",
+			deploymentsBefore, deploymentsAfter, revisionsBefore, revisionsAfter)
+	}
+	if e.ctl.restartCount() != restartsBefore {
+		t.Fatal("a blocked publish restarted the core")
+	}
+	if e.activeContent(t) != activeBefore {
+		t.Fatal("a blocked publish changed the active file")
+	}
+}
+
+// TestPublishReconcilesUnderTheDeploymentLease is the regression for the
+// real-composition defect: the deployment holds the node mutation lease for
+// its whole lifetime, so calling the lease-acquiring ReconcileNode always
+// failed with ErrLeaseHeld and every real publish rolled back.
+func TestPublishReconcilesUnderTheDeploymentLease(t *testing.T) {
+	e := newEnv(t)
+	adapter := &fakeRuntimeAdapter{users: map[string][]core.RuntimeUser{}}
+	checkpointer, err := config.NewCheckpointer(config.CheckpointerConfig{
+		Store: e.store, Renderer: e.renderer, Validator: e.validator,
+		Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewCheckpointer: %v", err)
+	}
+	reconciler, err := user.NewReconciler(user.ReconcilerConfig{
+		DB: e.db, Repo: e.users, Coordinator: e.coord, Gate: e.repo,
+		Checkpointer: checkpointer, Adapter: adapter, Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewReconciler: %v", err)
+	}
+	service, err := NewService(ServiceConfig{
+		DB: e.db, Store: e.store, Renderer: e.renderer, Validator: e.validator,
+		Coordinator: e.coord, Users: e.users, Reconciler: reconciler,
+		Health: e.health, Controller: e.ctl,
+		Identity: &fakeIdentity{identity: core.CoreProcessIdentity{PID: 4242, BootID: "boot", StartTicks: 1, StartedAt: time.Unix(1, 0)}},
+		Epochs:   &fakeEpochs{}, Logger: slog.New(discardLogHandler{}),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	dep, err := service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("Publish with a real reconciler: %v", err)
+	}
+	if dep.State != StateActive {
+		t.Fatalf("state = %s, want ACTIVE (error_code=%s)", dep.State, dep.ErrorCode)
+	}
+}
+
+func transientAPIUnhealthy() health.HealthReport {
+	return health.HealthReport{
+		Results: []health.CheckResult{
+			{Name: "process", Passed: true},
+			{Name: "version", Passed: true},
+			{Name: "api", Passed: false, Detail: "broken pipe while the new process starts"},
+			{Name: "stats", Passed: false, Detail: "broken pipe while the new process starts"},
+		},
+		Healthy: false,
+	}
+}
+
+// TestPublishRetriesTransientAPIFailure covers the restart race: the first
+// health pass can observe the reconnecting gRPC channel before the new core
+// serves it. That is not a configuration failure and must not roll back.
+func TestPublishRetriesTransientAPIFailure(t *testing.T) {
+	e := newEnv(t)
+	e.service.healthRetryInterval = time.Millisecond
+	e.service.healthRetryTimeout = 200 * time.Millisecond
+	e.health.push(transientAPIUnhealthy(), healthy())
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if dep.State != StateActive {
+		t.Fatalf("state = %s, want ACTIVE after a transient API retry", dep.State)
+	}
+	if e.ctl.restartCount() != 1 {
+		t.Fatalf("restarts = %d, want exactly one controlled restart", e.ctl.restartCount())
+	}
+}
+
+// TestPublishDoesNotRetryARealFailure proves the retry is narrow: a process
+// failure rolls back without waiting for the retry window.
+func TestPublishDoesNotRetryARealFailure(t *testing.T) {
+	e := newEnv(t)
+	e.service.healthRetryInterval = time.Hour
+	e.service.healthRetryTimeout = time.Hour
+	e.health.push(unhealthy(), healthy())
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err == nil {
+		t.Fatal("Publish succeeded despite a genuine process failure")
+	}
+	if dep.State != StateDegraded {
+		t.Fatalf("state = %s, want DEGRADED without a retry (no previous revision exists)", dep.State)
+	}
+}
+
+func canaryOnlyUnhealthy(detail string) health.HealthReport {
+	return health.HealthReport{
+		Results: []health.CheckResult{
+			{Name: "process", Passed: true},
+			{Name: "version", Passed: true},
+			{Name: "api", Passed: true},
+			{Name: "canary", Passed: false, Detail: detail},
+		},
+		Healthy: false,
+	}
+}
+
+// TestPublishRetriesACanaryConnectionRace covers a startup race where the
+// new process has not finished its TLS listener handshake.
+func TestPublishRetriesACanaryConnectionRace(t *testing.T) {
+	e := newEnv(t)
+	e.service.healthRetryInterval = time.Millisecond
+	e.service.healthRetryTimeout = 200 * time.Millisecond
+	e.health.push(canaryOnlyUnhealthy("listener 127.0.0.1:8443: dial tcp: connect: connection refused"), healthy())
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if dep.State != StateActive {
+		t.Fatalf("state = %s, want ACTIVE after a transient canary race", dep.State)
+	}
+}
+
+// TestPublishDoesNotRetryACanaryCertificateFailure proves an untrusted
+// certificate is a genuine failure, never a transient handshake race.
+func TestPublishDoesNotRetryACanaryCertificateFailure(t *testing.T) {
+	e := newEnv(t)
+	e.service.healthRetryInterval = time.Millisecond
+	e.service.healthRetryTimeout = 50 * time.Millisecond
+	e.health.push(canaryOnlyUnhealthy("x509: certificate signed by unknown authority"), healthy())
+	dep, err := e.service.Publish(context.Background(), Request{NodeID: "node-1"})
+	if err == nil {
+		t.Fatal("Publish accepted an untrusted certificate")
+	}
+	if dep.State != StateDegraded {
+		t.Fatalf("state = %s, want DEGRADED without a retry (the retry would have consumed the healthy report)", dep.State)
 	}
 }

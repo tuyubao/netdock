@@ -27,9 +27,11 @@ type HealthChecker interface {
 	Check(ctx context.Context, dc health.DeploymentContext) health.HealthReport
 }
 
-// Reconciler reconciles the desired users into the runtime.
+// Reconciler reconciles the desired users into the runtime. The deployment
+// already holds the node mutation lease for its whole lifetime, so it calls
+// the under-lease form instead of acquiring a second, conflicting lease.
 type Reconciler interface {
-	ReconcileNode(ctx context.Context, nodeID string) (*user.ReconcileReport, error)
+	ReconcileNodeUnderLease(ctx context.Context, nodeID string, lease *coordination.Lease) (*user.ReconcileReport, error)
 }
 
 // EpochObserver opens the traffic epoch of the new core process.
@@ -54,11 +56,26 @@ type Service struct {
 	audits     *audit.Repository
 	logger     *slog.Logger
 
+	// healthRetryInterval and healthRetryTimeout bound the retry of health
+	// layers that are transiently unavailable right after a controlled
+	// restart (the gRPC channel reconnects to the new process). They are
+	// fields so tests can shorten them; production uses the defaults.
+	healthRetryInterval time.Duration
+	healthRetryTimeout  time.Duration
+
 	// Test seams at the fencing boundaries; nil in production.
 	beforeRestartHook func() error
 	afterRestartHook  func() error
 	beforeHealthHook  func() error
 }
+
+const (
+	// defaultHealthRetryInterval is the pause between transient health
+	// retries.
+	defaultHealthRetryInterval = 200 * time.Millisecond
+	// defaultHealthRetryTimeout bounds the transient health retry window.
+	defaultHealthRetryTimeout = 15 * time.Second
+)
 
 // ServiceConfig configures a Service.
 type ServiceConfig struct {
@@ -110,6 +127,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		validator: cfg.Validator, coord: cfg.Coordinator, users: cfg.Users,
 		reconciler: cfg.Reconciler, health: cfg.Health, controller: cfg.Controller,
 		identity: cfg.Identity, epochs: cfg.Epochs, audits: cfg.Audits, logger: logger,
+		healthRetryInterval: defaultHealthRetryInterval,
+		healthRetryTimeout:  defaultHealthRetryTimeout,
 	}, nil
 }
 
@@ -125,6 +144,13 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 		return nil, err
 	}
 	defer s.releaseLease(lease)
+
+	// A node whose latest deployment ended DEGRADED has unknown active
+	// content. Publishing over it would erase the evidence and could make an
+	// unverified configuration appear authoritative.
+	if err := s.repo.AssertNodeMutable(ctx, req.NodeID); err != nil {
+		return nil, err
+	}
 
 	generation, err := s.users.Generation(ctx, req.NodeID)
 	if err != nil {
@@ -305,14 +331,14 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 		return s.startRollback(ctx, lease, dep, generation, snapshot, "HEALTH_CONTEXT_INVALID", err)
 	}
 	healthContext.PreviousPID = previousPID
-	healthReport := s.health.Check(ctx, healthContext)
+	healthReport := s.checkHealth(ctx, healthContext)
 	s.recordHealth(ctx, dep, PhaseActive, healthReport)
 	if !healthReport.Healthy {
 		return s.startRollback(ctx, lease, dep, generation, snapshot, "HEALTH_FAILED",
 			core.NewErrorf(core.ErrUnavailable, op, "the health checks failed: %s", strings.Join(healthReport.FailedLayers(), ",")))
 	}
 	if s.reconciler != nil {
-		if _, err := s.reconciler.ReconcileNode(ctx, req.NodeID); err != nil {
+		if _, err := s.reconciler.ReconcileNodeUnderLease(ctx, req.NodeID, lease); err != nil {
 			return s.startRollback(ctx, lease, dep, generation, snapshot, "RECONCILE_FAILED", err)
 		}
 	}
@@ -370,7 +396,7 @@ func (s *Service) startRollback(ctx context.Context, lease *coordination.Lease, 
 		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_CONTEXT_INVALID", err)
 	}
 	rollbackContext.PreviousPID = previousPID
-	report := s.health.Check(ctx, rollbackContext)
+	report := s.checkHealth(ctx, rollbackContext)
 	s.recordHealth(ctx, dep, PhaseRollback, report)
 	if !report.Healthy {
 		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_HEALTH_FAILED",
@@ -427,6 +453,81 @@ func (s *Service) recordRestartCheck(ctx context.Context, dep *Deployment, resta
 	if err := s.repo.AddCheck(ctx, check); err != nil {
 		s.logger.Warn("deployment check recording failed", slog.String("error", err.Error()))
 	}
+}
+
+// checkHealth runs the layered checks and retries only a report whose
+// failures are limited to transiently unavailable runtime layers. A
+// controlled restart replaces the core process, so the persistent gRPC
+// channel can observe a broken pipe or a refused connection and the new
+// process may still be binding its listeners for a short moment; treating
+// that as a configuration failure would roll back a healthy release.
+// Genuine failures (process, version, protocol canary) roll back immediately.
+func (s *Service) checkHealth(ctx context.Context, dc health.DeploymentContext) health.HealthReport {
+	report := s.health.Check(ctx, dc)
+	if report.Healthy || !transientHealthFailure(report) {
+		return report
+	}
+	interval := s.healthRetryInterval
+	if interval <= 0 {
+		interval = defaultHealthRetryInterval
+	}
+	timeout := s.healthRetryTimeout
+	if timeout <= 0 {
+		timeout = defaultHealthRetryTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return report
+		}
+		wait := interval
+		if remaining < wait {
+			wait = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return report
+		case <-time.After(wait):
+		}
+		report = s.health.Check(ctx, dc)
+		if report.Healthy || !transientHealthFailure(report) {
+			return report
+		}
+	}
+}
+
+// transientHealthFailure reports whether every failed layer is one that can
+// be temporarily unavailable while the restarted core binds listeners and
+// its gRPC API settles. A layer that stays failed through the retry window
+// still causes a rollback.
+func transientHealthFailure(report health.HealthReport) bool {
+	if len(report.Results) == 0 {
+		return true
+	}
+	for _, result := range report.Results {
+		if result.Passed {
+			continue
+		}
+		switch result.Name {
+		case "api", "stats", "runtime", "listeners":
+			// Transient until the new process has bound its listeners and
+			// serves gRPC. A listener that stays missing through the retry
+			// window still rolls back.
+		case "canary":
+			// A connection-level handshake failure is possible while the new
+			// process is still starting. A certificate trust or signature
+			// failure is a genuine configuration failure and is never
+			// retried.
+			detail := strings.ToLower(result.Detail)
+			if strings.Contains(detail, "certificate") || strings.Contains(detail, "x509") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // recordHealth records every layer result of a health report.

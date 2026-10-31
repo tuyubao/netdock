@@ -28,6 +28,7 @@ type OperationWorker struct {
 	db           *sql.DB
 	repo         *Repository
 	coord        *coordination.Coordinator
+	gate         MutationGate
 	checkpointer *config.Checkpointer
 	adapter      core.RuntimeUserManager
 	controller   core.ProcessController
@@ -59,6 +60,9 @@ type WorkerConfig struct {
 	Repo *Repository
 	// Coordinator is the node mutation coordinator.
 	Coordinator *coordination.Coordinator
+	// Gate refuses runtime side effects while the latest deployment is
+	// DEGRADED. It is required.
+	Gate MutationGate
 	// Checkpointer publishes the recovery checkpoint.
 	Checkpointer *config.Checkpointer
 	// Adapter applies and observes the runtime mutations.
@@ -106,6 +110,9 @@ func NewOperationWorker(cfg WorkerConfig) (*OperationWorker, error) {
 	if cfg.Coordinator == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, "user.NewOperationWorker", "coordinator is required")
 	}
+	if cfg.Gate == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "user.NewOperationWorker", "deployment mutation gate is required")
+	}
 	if cfg.Checkpointer == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, "user.NewOperationWorker", "checkpointer is required")
 	}
@@ -121,8 +128,9 @@ func NewOperationWorker(cfg WorkerConfig) (*OperationWorker, error) {
 		logger = slog.New(discardLogHandler{})
 	}
 	return &OperationWorker{
-		db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, checkpointer: cfg.Checkpointer,
-		adapter: cfg.Adapter, controller: cfg.Controller, zeroSeeder: cfg.ZeroSeeder,
+		db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, gate: cfg.Gate,
+		checkpointer: cfg.Checkpointer,
+		adapter:      cfg.Adapter, controller: cfg.Controller, zeroSeeder: cfg.ZeroSeeder,
 		logger: logger, maxAttempts: maxAttempts,
 	}, nil
 }
@@ -157,6 +165,14 @@ func (w *OperationWorker) process(ctx context.Context, op *Operation) (*Operatio
 		return nil, err
 	}
 	defer w.releaseLease(lease)
+
+	// DEGRADED means the active configuration is unknown or the rollback
+	// failed. Applying a queued runtime mutation then would make the unknown
+	// state even harder to reason about, so the operation stays queued and
+	// untouched until an operator resolves the node.
+	if err := w.gate.AssertNodeMutable(ctx, op.NodeID); err != nil {
+		return nil, err
+	}
 
 	// Stale operations of an older desired generation carry no side effect
 	// authority anymore: their intent is part of the newer desired state.

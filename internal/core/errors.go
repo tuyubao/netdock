@@ -29,6 +29,12 @@ var (
 	// ErrIncompleteRuntimeView marks a runtime view that is not
 	// authoritative. Such a view must never be treated as an empty set.
 	ErrIncompleteRuntimeView = errors.New("core: incomplete runtime view")
+	// ErrDegraded marks a node whose latest deployment ended DEGRADED: the
+	// configuration the core will load is unknown or the rollback failed.
+	// New publishes and desired-state mutations are refused until an
+	// operator resolves the node manually; read-only diagnostics remain
+	// available.
+	ErrDegraded = errors.New("core: node is degraded")
 	// ErrAbnormalResponse marks a response that does not follow the
 	// protocol. It is raised instead of silently dropping data.
 	ErrAbnormalResponse = errors.New("core: abnormal response")

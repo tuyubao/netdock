@@ -109,6 +109,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	userRepo := user.NewRepository(db, cipher, user.HMACFingerprinter{MasterKey: key})
 	userService, err := user.NewService(user.ServiceConfig{
 		DB: db, Repo: userRepo, Coordinator: coordination.NewCoordinator(db),
+		Gate: deployment.NewRepository(db),
 	})
 	if err != nil {
 		t.Fatalf("user.NewService: %v", err)

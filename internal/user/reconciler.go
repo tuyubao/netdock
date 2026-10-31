@@ -37,6 +37,7 @@ type Reconciler struct {
 	db           *sql.DB
 	repo         *Repository
 	coord        *coordination.Coordinator
+	gate         MutationGate
 	checkpointer *config.Checkpointer
 	adapter      core.RuntimeUserManager
 	logger       *slog.Logger
@@ -50,6 +51,9 @@ type ReconcilerConfig struct {
 	Repo *Repository
 	// Coordinator is the node mutation coordinator.
 	Coordinator *coordination.Coordinator
+	// Gate refuses reconciliation side effects while the latest deployment
+	// is DEGRADED. It is required.
+	Gate MutationGate
 	// Checkpointer publishes the recovery checkpoint.
 	Checkpointer *config.Checkpointer
 	// Adapter observes the runtime.
@@ -72,6 +76,9 @@ func NewReconciler(cfg ReconcilerConfig) (*Reconciler, error) {
 	if cfg.Coordinator == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, "user.NewReconciler", "coordinator is required")
 	}
+	if cfg.Gate == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "user.NewReconciler", "deployment mutation gate is required")
+	}
 	if cfg.Checkpointer == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, "user.NewReconciler", "checkpointer is required")
 	}
@@ -83,12 +90,13 @@ func NewReconciler(cfg ReconcilerConfig) (*Reconciler, error) {
 		logger = slog.New(discardLogHandler{})
 	}
 	return &Reconciler{
-		db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, checkpointer: cfg.Checkpointer,
-		adapter: cfg.Adapter, logger: logger,
+		db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, gate: cfg.Gate,
+		checkpointer: cfg.Checkpointer, adapter: cfg.Adapter, logger: logger,
 	}, nil
 }
 
-// ReconcileNode runs one reconciliation pass for a node.
+// ReconcileNode runs one reconciliation pass for a node. It acquires and
+// releases the node mutation lease itself.
 func (r *Reconciler) ReconcileNode(ctx context.Context, nodeID string) (*ReconcileReport, error) {
 	const op = "user.Reconciler.ReconcileNode"
 	if strings.TrimSpace(nodeID) == "" {
@@ -104,6 +112,28 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, nodeID string) (*Reconci
 			r.logger.Debug("reconcile lease release failed", slog.String("class", errorClassName(err)))
 		}
 	}()
+	return r.reconcileWithLease(ctx, nodeID, lease)
+}
+
+// ReconcileNodeUnderLease runs one reconciliation pass with a lease the
+// caller already holds. The deployment service uses it: it owns the node
+// mutation lease for its whole lifetime, so the reconciliation must not try
+// to acquire a second, conflicting lease.
+func (r *Reconciler) ReconcileNodeUnderLease(ctx context.Context, nodeID string, lease *coordination.Lease) (*ReconcileReport, error) {
+	const op = "user.Reconciler.ReconcileNodeUnderLease"
+	if strings.TrimSpace(nodeID) == "" {
+		return nil, core.NewError(core.ErrInvalidArgument, op, "node id is required")
+	}
+	if lease == nil || lease.NodeID != nodeID {
+		return nil, core.NewError(core.ErrInvalidArgument, op, "a matching node mutation lease is required")
+	}
+	return r.reconcileWithLease(ctx, nodeID, lease)
+}
+
+func (r *Reconciler) reconcileWithLease(ctx context.Context, nodeID string, lease *coordination.Lease) (*ReconcileReport, error) {
+	if err := r.gate.AssertNodeMutable(ctx, nodeID); err != nil {
+		return nil, err
+	}
 
 	// The checkpoint precedes the diffing: the recovery configuration must
 	// carry the desired state before any corrective operation exists.

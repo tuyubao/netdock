@@ -124,14 +124,15 @@ func newEnv(t *testing.T) *env {
 	audits := audit.NewRepository(db, secret.NewRedactor())
 
 	service, err := NewService(ServiceConfig{
-		DB: db, Repo: repo, Coordinator: coord, Audits: audits, Logger: slog.New(discardLogHandler{}),
+		DB: db, Repo: repo, Coordinator: coord, Gate: permissiveGate{},
+		Audits: audits, Logger: slog.New(discardLogHandler{}),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
 	worker, err := NewOperationWorker(WorkerConfig{
-		DB: db, Repo: repo, Coordinator: coord, Checkpointer: checkpointer,
-		Adapter: adapter, Logger: slog.New(discardLogHandler{}),
+		DB: db, Repo: repo, Coordinator: coord, Gate: permissiveGate{},
+		Checkpointer: checkpointer, Adapter: adapter, Logger: slog.New(discardLogHandler{}),
 	})
 	if err != nil {
 		t.Fatalf("NewOperationWorker: %v", err)

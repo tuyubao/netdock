@@ -56,6 +56,7 @@ type App struct {
 	userSvc     *user.Service
 	sessions    *auth.SessionManager
 	coord       *coordination.Coordinator
+	deployRepo  *deployment.Repository
 	controller  core.ProcessController
 	identity    traffic.ProcessIdentityProbe
 	epochs      *traffic.EpochManager
@@ -186,13 +187,15 @@ func (a *App) composeStep(ctx context.Context) error {
 	}
 	audits := audit.NewRepository(a.db, secret.NewRedactor())
 	a.coord = coordination.NewCoordinator(a.db)
+	a.deployRepo = deployment.NewRepository(a.db)
 	a.users = user.NewRepository(a.db, cipher, user.HMACFingerprinter{MasterKey: masterKey})
 	a.store, err = config.NewStore(config.StoreConfig{DB: a.db, Dir: filepath.Join(a.cfg.DataDir, "config")})
 	if err != nil {
 		return err
 	}
 	a.userSvc, err = user.NewService(user.ServiceConfig{
-		DB: a.db, Repo: a.users, Coordinator: a.coord, Audits: audits, Logger: a.logger,
+		DB: a.db, Repo: a.users, Coordinator: a.coord, Gate: a.deployRepo,
+		Audits: audits, Logger: a.logger,
 	})
 	if err != nil {
 		return err
@@ -253,15 +256,16 @@ func (a *App) composeStep(ctx context.Context) error {
 	}
 	if a.adapter != nil && a.checkpoint != nil {
 		a.worker, err = user.NewOperationWorker(user.WorkerConfig{
-			DB: a.db, Repo: a.users, Coordinator: a.coord, Checkpointer: a.checkpoint,
-			Adapter: a.adapter, Controller: a.controller, ZeroSeeder: a.trafficDB, Logger: a.logger,
+			DB: a.db, Repo: a.users, Coordinator: a.coord, Gate: a.deployRepo,
+			Checkpointer: a.checkpoint,
+			Adapter:      a.adapter, Controller: a.controller, ZeroSeeder: a.trafficDB, Logger: a.logger,
 		})
 		if err != nil {
 			return err
 		}
 		a.reconciler, err = user.NewReconciler(user.ReconcilerConfig{
-			DB: a.db, Repo: a.users, Coordinator: a.coord, Checkpointer: a.checkpoint,
-			Adapter: a.adapter, Logger: a.logger,
+			DB: a.db, Repo: a.users, Coordinator: a.coord, Gate: a.deployRepo,
+			Checkpointer: a.checkpoint, Adapter: a.adapter, Logger: a.logger,
 		})
 		if err != nil {
 			return err
@@ -316,7 +320,7 @@ func (a *App) composeStep(ctx context.Context) error {
 	}
 	engine, err := api.NewRouter(api.RouterConfig{
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
-		Deployer: deployer, DeploymentQuery: deployment.NewRepository(a.db),
+		Deployer: deployer, DeploymentQuery: a.deployRepo,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, Audits: audits, Logger: a.logger,
 	})
@@ -480,6 +484,13 @@ func (a *App) checkpointStep(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = lease.Release(context.Background()) }()
+	// A DEGRADED node has unknown active content. The startup checkpoint must
+	// not overwrite the runtime file (or its evidence) before a human has
+	// resolved the node; recovery readiness stays false and the read-only
+	// management surface remains available.
+	if err := a.deployRepo.AssertNodeMutable(ctx, a.nodeID); err != nil {
+		return err
+	}
 	_, err = a.checkpoint.Checkpoint(ctx, lease, config.DesiredSnapshot{
 		NodeID: a.nodeID, Generation: snapshot.Generation, Config: snapshot.Config,
 	})

@@ -13,8 +13,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/oklog/ulid/v2"
 
+	"netdock/internal/config"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
+	"netdock/internal/deployment"
 )
 
 // maxBodyBytes bounds every request body.
@@ -48,6 +50,21 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "the requested resource does not exist"
 	case errors.Is(err, core.ErrAlreadyExists):
 		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the resource already exists"
+	case errors.Is(err, core.ErrDegraded):
+		status, code, message = http.StatusConflict, "DEGRADED", "the node is degraded; new mutations are blocked until it is resolved"
+	case errors.Is(err, deployment.ErrDeploymentInProgress):
+		status, code, message = http.StatusConflict, "DEPLOYMENT_IN_PROGRESS", "another deployment is in progress"
+	case errors.Is(err, deployment.ErrActiveHashMismatch):
+		status, code, message = http.StatusConflict, "ACTIVE_HASH_MISMATCH", "the active configuration changed"
+	case errors.Is(err, deployment.ErrNoRollbackRevision),
+		errors.Is(err, deployment.ErrUnknownActiveContent),
+		errors.Is(err, deployment.ErrInvalidTransition),
+		errors.Is(err, deployment.ErrOwnershipLost):
+		status, code, message = http.StatusConflict, "DEPLOYMENT_CONFLICT", "the deployment state does not allow this request"
+	case errors.Is(err, config.ErrValidationFailed):
+		status, code, message = http.StatusBadRequest, "VALIDATION_FAILED", "the configuration is invalid"
+	case errors.Is(err, config.ErrRevisionConflict), errors.Is(err, config.ErrNothingToAdopt):
+		status, code, message = http.StatusConflict, "REVISION_CONFLICT", "the configuration revision conflicts with the current state"
 	case errors.Is(err, coordination.ErrLeaseHeld):
 		status, code, message = http.StatusConflict, "BUSY", "another mutation is in progress"
 	case errors.Is(err, coordination.ErrLeaseLost), errors.Is(err, coordination.ErrGenerationChanged):

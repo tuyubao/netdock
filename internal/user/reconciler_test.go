@@ -11,8 +11,8 @@ import (
 func newReconciler(t *testing.T, e *env) *Reconciler {
 	t.Helper()
 	reconciler, err := NewReconciler(ReconcilerConfig{
-		DB: e.db, Repo: e.repo, Coordinator: e.coord, Checkpointer: e.checkpoint,
-		Adapter: e.adapter, Logger: slog.New(discardLogHandler{}),
+		DB: e.db, Repo: e.repo, Coordinator: e.coord, Gate: permissiveGate{},
+		Checkpointer: e.checkpoint, Adapter: e.adapter, Logger: slog.New(discardLogHandler{}),
 	})
 	if err != nil {
 		t.Fatalf("NewReconciler: %v", err)

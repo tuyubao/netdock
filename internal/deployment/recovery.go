@@ -123,7 +123,7 @@ func (s *Service) finishRecoveredCandidate(ctx context.Context, lease *coordinat
 	if err != nil {
 		return s.recoverDegrade(ctx, lease, dep, generation, "HEALTH_CONTEXT_INVALID", err)
 	}
-	report := s.health.Check(ctx, dc)
+	report := s.checkHealth(ctx, dc)
 	s.recordHealth(ctx, dep, PhaseActive, report)
 	desired, _ := s.users.SnapshotDesired(ctx, dep.NodeID)
 	if !report.Healthy {
@@ -131,7 +131,7 @@ func (s *Service) finishRecoveredCandidate(ctx context.Context, lease *coordinat
 			core.NewErrorf(core.ErrUnavailable, "deployment.Recover", "the recovered health checks failed: %s", strings.Join(report.FailedLayers(), ",")))
 	}
 	if s.reconciler != nil {
-		if _, err := s.reconciler.ReconcileNode(ctx, dep.NodeID); err != nil {
+		if _, err := s.reconciler.ReconcileNodeUnderLease(ctx, dep.NodeID, lease); err != nil {
 			return s.startRollback(ctx, lease, dep, generation, desired, "RECOVERY_RECONCILE_FAILED", err)
 		}
 	}
@@ -181,7 +181,7 @@ func (s *Service) restoreAndVerifyRollback(ctx context.Context, lease *coordinat
 	if err != nil {
 		return s.recoverDegrade(ctx, lease, dep, generation, "ROLLBACK_CONTEXT_INVALID", err)
 	}
-	report := s.health.Check(ctx, dc)
+	report := s.checkHealth(ctx, dc)
 	s.recordHealth(ctx, dep, PhaseRollback, report)
 	if !report.Healthy {
 		return s.recoverDegrade(ctx, lease, dep, generation, "ROLLBACK_HEALTH_FAILED",

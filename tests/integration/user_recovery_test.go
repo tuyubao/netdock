@@ -18,6 +18,7 @@ import (
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/database"
+	"netdock/internal/deployment"
 	"netdock/internal/secret"
 	"netdock/internal/user"
 )
@@ -102,21 +103,22 @@ func (e *env) newPipeline(t *testing.T, checkpointer *config.Checkpointer) {
 	logger := slog.New(discardHandler{})
 	var err error
 	e.service, err = user.NewService(user.ServiceConfig{
-		DB: e.db, Repo: e.repo, Coordinator: e.coord, Logger: logger,
+		DB: e.db, Repo: e.repo, Coordinator: e.coord, Gate: deployment.NewRepository(e.db),
+		Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("user.NewService: %v", err)
 	}
 	e.worker, err = user.NewOperationWorker(user.WorkerConfig{
-		DB: e.db, Repo: e.repo, Coordinator: e.coord, Checkpointer: checkpointer,
-		Adapter: e.core, Logger: logger,
+		DB: e.db, Repo: e.repo, Coordinator: e.coord, Gate: deployment.NewRepository(e.db),
+		Checkpointer: checkpointer, Adapter: e.core, Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("user.NewOperationWorker: %v", err)
 	}
 	e.reconciler, err = user.NewReconciler(user.ReconcilerConfig{
-		DB: e.db, Repo: e.repo, Coordinator: e.coord, Checkpointer: checkpointer,
-		Adapter: e.core, Logger: logger,
+		DB: e.db, Repo: e.repo, Coordinator: e.coord, Gate: deployment.NewRepository(e.db),
+		Checkpointer: checkpointer, Adapter: e.core, Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("user.NewReconciler: %v", err)

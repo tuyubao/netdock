@@ -16,6 +16,16 @@ import (
 	"netdock/internal/database"
 )
 
+// MutationGate refuses desired-state and runtime user mutations on a node
+// whose latest deployment is DEGRADED. It is implemented by the deployment
+// repository; the user package only depends on this small interface.
+//
+// Callers invoke it while holding the node mutation lease, so the observation
+// cannot race a deployment transition.
+type MutationGate interface {
+	AssertNodeMutable(ctx context.Context, nodeID string) error
+}
+
 // Service is the desired-state write path of the user package.
 //
 // Every method takes a short DESIRED_WRITE lease and, inside one IMMEDIATE
@@ -27,6 +37,7 @@ type Service struct {
 	db     *sql.DB
 	repo   *Repository
 	coord  *coordination.Coordinator
+	gate   MutationGate
 	audits *audit.Repository
 	logger *slog.Logger
 }
@@ -40,6 +51,9 @@ type ServiceConfig struct {
 	Repo *Repository
 	// Coordinator is the node mutation coordinator.
 	Coordinator *coordination.Coordinator
+	// Gate refuses mutations while the latest deployment is DEGRADED. It is
+	// required: a nil gate would silently disable that protection.
+	Gate MutationGate
 	// Audits receives the audit events of the service.
 	Audits *audit.Repository
 	// Logger receives operation events without credential material.
@@ -57,11 +71,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.Coordinator == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, "user.NewService", "coordinator is required")
 	}
+	if cfg.Gate == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "user.NewService", "deployment mutation gate is required")
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(discardLogHandler{})
 	}
-	return &Service{db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, audits: cfg.Audits, logger: logger}, nil
+	return &Service{db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, gate: cfg.Gate, audits: cfg.Audits, logger: logger}, nil
 }
 
 // CreateRequest asks the service to create a user with one credential.
@@ -96,6 +113,9 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*Operation, er
 		return nil, err
 	}
 	defer s.release(lease, op)
+	if err := s.gate.AssertNodeMutable(ctx, req.NodeID); err != nil {
+		return nil, err
+	}
 
 	user := &User{ID: ulid.Make().String(), DisplayName: req.DisplayName, Status: userStatusActive}
 	cred := &Credential{
@@ -230,6 +250,9 @@ func (s *Service) Rotate(ctx context.Context, userID, secret string) ([]*Operati
 		return nil, err
 	}
 	defer s.release(lease, op)
+	if err := s.gate.AssertNodeMutable(ctx, nodeID); err != nil {
+		return nil, err
+	}
 
 	var operations []*Operation
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
@@ -298,6 +321,9 @@ func (s *Service) changeDesiredPresence(ctx context.Context, userID string, pres
 		return nil, err
 	}
 	defer s.release(lease, op)
+	if err := s.gate.AssertNodeMutable(ctx, nodeID); err != nil {
+		return nil, err
+	}
 
 	var operations []*Operation
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {

@@ -67,6 +67,14 @@ func (s *server) deployConfig(c *gin.Context) {
 		RequestID: requestID(c),
 	})
 	if err != nil {
+		if dep != nil {
+			// The in-memory deployment carries the terminal state but not
+			// the persisted error code. Reload it so the 409 and the audit
+			// explain the failure (REJECTED, ROLLED_BACK, DEGRADED).
+			if persisted, findErr := s.cfg.DeploymentQuery.Find(c.Request.Context(), dep.ID); findErr == nil {
+				dep = persisted
+			}
+		}
 		s.audit(c, nil, audit.OutcomeFailure, "config.deploy", "deployment", deploymentID(dep), map[string]any{
 			"node_id": req.NodeID, "error_code": deploymentCode(dep), "result": deploymentState(dep),
 		})

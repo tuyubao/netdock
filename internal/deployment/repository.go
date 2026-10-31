@@ -287,6 +287,45 @@ func (r *Repository) DeploymentForRevision(ctx context.Context, revisionID strin
 	return deployment, nil
 }
 
+// Latest returns the newest deployment of a node, or nil when the node has
+// never been deployed. The database insertion order breaks a timestamp tie,
+// so "latest" is stable even when two deployments start in the same
+// millisecond.
+func (r *Repository) Latest(ctx context.Context, nodeID string) (*Deployment, error) {
+	const op = "deployment.Repository.Latest"
+	row := r.db.QueryRowContext(ctx, deploymentColumns+`
+		WHERE node_id = ? ORDER BY started_at_ms DESC, rowid DESC LIMIT 1`, nodeID)
+	deployment, err := scanDeployment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read the latest deployment: %v", err)
+	}
+	return deployment, nil
+}
+
+// AssertNodeMutable refuses a new mutation when the newest deployment of the
+// node is DEGRADED. DEGRADED means the active content is unknown or the
+// rollback failed; publishing over it or applying desired user writes would
+// overwrite unverified runtime content, so a human must resolve it first.
+//
+// Callers invoke it after acquiring the node mutation lease, which makes the
+// observation stable against a concurrent deployment transition.
+func (r *Repository) AssertNodeMutable(ctx context.Context, nodeID string) error {
+	const op = "deployment.Repository.AssertNodeMutable"
+	latest, err := r.Latest(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	if latest == nil || latest.State != StateDegraded {
+		return nil
+	}
+	return core.NewErrorf(core.ErrDegraded, op,
+		"the latest deployment %s of node %q is DEGRADED (%s); new mutations are blocked until it is resolved",
+		latest.ID, nodeID, latest.ErrorCode)
+}
+
 // ListDeployments returns the newest deployments of a node.
 func (r *Repository) ListDeployments(ctx context.Context, nodeID string, limit int) ([]Deployment, error) {
 	const op = "deployment.Repository.ListDeployments"
