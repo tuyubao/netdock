@@ -3,10 +3,17 @@ package xray_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,26 +158,118 @@ func TestRenderMatchesTheGoldenFile(t *testing.T) {
 	}
 }
 
+// writeTestCertificate generates a throwaway self-signed certificate. The
+// real pinned binary opens and parses the certificate files during
+// `run -test`, so the placeholder paths of the fixtures must be replaced
+// with real material when the binary is present.
+func writeTestCertificate(t *testing.T) (certPath, keyPath string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"example.com"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	keyBytes, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "cert.pem")
+	keyPath = filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write certificate: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return certPath, keyPath
+}
+
 // TestGoldenConfigurationPassesThePinnedXrayValidation runs the real pinned
 // binary against the golden file when NETDOCK_XRAY_BINARY points at it. The
-// development VM has no Xray binary, so it skips there; the fixed argv and
-// the report handling are covered by the injected-runner tests.
+// golden bytes stay canonical: only the placeholder certificate paths are
+// replaced with throwaway certificates, because `run -test` parses them.
+// The development VM has no Xray binary, so it skips there; the fixed argv
+// and the report handling are covered by the injected-runner tests.
 func TestGoldenConfigurationPassesThePinnedXrayValidation(t *testing.T) {
 	binary := os.Getenv("NETDOCK_XRAY_BINARY")
 	if binary == "" {
 		t.Skip("NETDOCK_XRAY_BINARY is not set")
 	}
 
+	golden, err := os.ReadFile(filepath.Join("testdata", "trojan_vless_tls.golden.json"))
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	certPath, keyPath := writeTestCertificate(t)
+	content := bytes.ReplaceAll(golden, []byte("/etc/netdock/tls/cert.pem"), []byte(certPath))
+	content = bytes.ReplaceAll(content, []byte("/etc/netdock/tls/key.pem"), []byte(keyPath))
+	candidate := filepath.Join(t.TempDir(), "golden.json")
+	if err := os.WriteFile(candidate, content, 0o600); err != nil {
+		t.Fatalf("write candidate: %v", err)
+	}
+
 	validator, err := xray.NewCommandValidator(xray.ValidatorConfig{BinaryPath: binary})
 	if err != nil {
 		t.Fatalf("NewCommandValidator: %v", err)
 	}
-	report, err := validator.Validate(context.Background(), filepath.Join("testdata", "trojan_vless_tls.golden.json"), nil)
+	report, err := validator.Validate(context.Background(), candidate, nil)
 	if err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	if !report.Valid {
 		t.Fatalf("xray rejected the golden configuration: %v", report.Errors)
+	}
+}
+
+// TestRenderedConfigurationPassesThePinnedXrayValidation runs the pinned
+// binary against the live output of the renderer: the two-inbound Trojan+TLS
+// and VLESS+TLS configuration with a disabled user removed. It closes the
+// loop render -> validate on the actual bytes, not just the golden copy.
+func TestRenderedConfigurationPassesThePinnedXrayValidation(t *testing.T) {
+	binary := os.Getenv("NETDOCK_XRAY_BINARY")
+	if binary == "" {
+		t.Skip("NETDOCK_XRAY_BINARY is not set")
+	}
+
+	certPath, keyPath := writeTestCertificate(t)
+	desired := testDesired()
+	desired.Inbounds[1].Users[0].Enabled = false // nd:trojan-b drops out
+	for i := range desired.Inbounds {
+		desired.Inbounds[i].TLS.CertificatePath = certPath
+		desired.Inbounds[i].TLS.KeyPath = keyPath
+	}
+	rendered, err := xray.NewRenderer().Render(desired)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	candidate := filepath.Join(t.TempDir(), "rendered.json")
+	if err := os.WriteFile(candidate, rendered.Content, 0o600); err != nil {
+		t.Fatalf("write candidate: %v", err)
+	}
+
+	validator, err := xray.NewCommandValidator(xray.ValidatorConfig{BinaryPath: binary})
+	if err != nil {
+		t.Fatalf("NewCommandValidator: %v", err)
+	}
+	report, err := validator.Validate(context.Background(), candidate, nil)
+	if err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if !report.Valid {
+		t.Fatalf("xray rejected the rendered configuration: %v", report.Errors)
 	}
 }
 
@@ -683,6 +782,65 @@ func TestNewCommandValidatorRejectsAMissingBinary(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("NewCommandValidator accepted a missing binary")
+	}
+}
+
+// TestCommandValidatorRedactsSecretsFromTheRealXrayOutput makes the real
+// pinned binary fail in a way that echoes a marker string (an unopenable
+// certificate path), then asserts the validator replaces it. The marker is a
+// test fixture, not a credential.
+func TestCommandValidatorRedactsSecretsFromTheRealXrayOutput(t *testing.T) {
+	binary := os.Getenv("NETDOCK_XRAY_BINARY")
+	if binary == "" {
+		t.Skip("NETDOCK_XRAY_BINARY is not set")
+	}
+
+	const marker = "leakmarker-not-a-real-secret"
+	missingDir := filepath.Join(t.TempDir(), marker)
+	content := `{
+  "inbounds": [
+    {
+      "tag": "trojan-tls",
+      "listen": "0.0.0.0",
+      "port": 8443,
+      "protocol": "trojan",
+      "settings": {"clients": [{"email": "nd:u", "level": 0, "password": "x"}]},
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {"certificateFile": "` + filepath.Join(missingDir, "cert.pem") + `",
+             "keyFile": "` + filepath.Join(missingDir, "key.pem") + `"}
+          ]
+        }
+      }
+    }
+  ]
+}
+`
+	candidate := filepath.Join(t.TempDir(), "broken.json")
+	if err := os.WriteFile(candidate, []byte(content), 0o600); err != nil {
+		t.Fatalf("write candidate: %v", err)
+	}
+
+	validator, err := xray.NewCommandValidator(xray.ValidatorConfig{BinaryPath: binary})
+	if err != nil {
+		t.Fatalf("NewCommandValidator: %v", err)
+	}
+	report, err := validator.Validate(context.Background(), candidate, []string{marker})
+	if err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if report.Valid {
+		t.Fatal("xray accepted the deliberately broken configuration")
+	}
+	joined := strings.Join(report.Errors, "\n")
+	if strings.Contains(joined, marker) {
+		t.Fatalf("the report leaks the marker: %q", joined)
+	}
+	if !strings.Contains(joined, "[REDACTED]") {
+		t.Fatalf("the report does not mark the redaction: %q", joined)
 	}
 }
 
