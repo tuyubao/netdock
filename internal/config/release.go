@@ -28,9 +28,66 @@ import (
 // activeDirName is the directory of the active configuration files.
 const activeDirName = "active"
 
-// ActivePath is the fixed path of the active configuration file of a node.
+// ActivePath is the fixed path of the active release configuration of a
+// node. It remains an immutable audit/rollback artifact.
 func (s *Store) ActivePath(nodeID string) string {
 	return filepath.Join(s.dir, activeDirName, nodeID+".json")
+}
+
+// runtimeDirName holds the configuration Xray actually loads.
+const runtimeDirName = "runtime"
+
+// RuntimePath is the stable per-node file Xray loads. Phase 1 is single-node;
+// CurrentRuntimePath is the node-independent path the Xray unit references.
+func (s *Store) RuntimePath(nodeID string) string {
+	return filepath.Join(s.dir, runtimeDirName, nodeID+".json")
+}
+
+// CurrentRuntimePath is the stable path configured as Xray's -c argument.
+func (s *Store) CurrentRuntimePath() string {
+	return filepath.Join(s.dir, runtimeDirName, "current.json")
+}
+
+// writeRuntimeFile atomically mirrors the published content into the runtime
+// file Xray loads (per-node and the stable current alias). Recovery
+// checkpoints and release deployments both use it, so a restart always loads
+// the latest checkpointed desired state, including revoked users removed.
+func (s *Store) writeRuntimeFile(nodeID, sourcePath string) error {
+	const op = "config.Store.writeRuntimeFile"
+	content, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return core.NewErrorf(core.ErrUnavailable, op, "read the published revision: %v", err)
+	}
+	runtimeDir := filepath.Join(s.dir, runtimeDirName)
+	if err := os.MkdirAll(runtimeDir, nodeDirMode); err != nil {
+		return core.NewErrorf(core.ErrUnavailable, op, "create the runtime directory: %v", err)
+	}
+	for _, target := range []string{s.RuntimePath(nodeID), s.CurrentRuntimePath()} {
+		tempPath := filepath.Join(runtimeDir, tmpPrefix+ulid.Make().String())
+		file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, revisionFileMode)
+		if err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "create the runtime candidate: %v", err)
+		}
+		if _, err := file.Write(content); err != nil {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+			return core.NewErrorf(core.ErrUnavailable, op, "write the runtime candidate: %v", err)
+		}
+		if err := file.Sync(); err != nil {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+			return core.NewErrorf(core.ErrUnavailable, op, "fsync the runtime candidate: %v", err)
+		}
+		if err := file.Close(); err != nil {
+			_ = os.Remove(tempPath)
+			return core.NewErrorf(core.ErrUnavailable, op, "close the runtime candidate: %v", err)
+		}
+		if err := os.Rename(tempPath, target); err != nil {
+			_ = os.Remove(tempPath)
+			return core.NewErrorf(core.ErrUnavailable, op, "publish the runtime file: %v", err)
+		}
+	}
+	return fsyncDir(runtimeDir)
 }
 
 // ActiveHash returns the digest of the active file. exists is false when
@@ -174,6 +231,9 @@ func (s *Store) ActivatePreparedRevision(ctx context.Context, lease *coordinatio
 		if err := s.writeActiveFile(prepared.NodeID, prepared.FinalPath); err != nil {
 			return err
 		}
+		if err := s.writeRuntimeFile(prepared.NodeID, prepared.FinalPath); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE config_revisions SET state = 'SUPERSEDED'
 			WHERE node_id = ? AND kind = 'RELEASE' AND state = 'ACTIVE' AND id <> ?`,
@@ -236,6 +296,9 @@ func (s *Store) RestoreActive(ctx context.Context, lease *coordination.Lease, re
 			return core.NewError(core.ErrUnavailable, op, "the rollback revision does not match its recorded digest")
 		}
 		if err := s.writeActiveFile(revision.NodeID, revision.ContentPath); err != nil {
+			return err
+		}
+		if err := s.writeRuntimeFile(revision.NodeID, revision.ContentPath); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `

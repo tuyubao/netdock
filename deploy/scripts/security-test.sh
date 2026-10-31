@@ -65,6 +65,8 @@ static_checks() {
   grep -q '^After=nftables.service$' "$XRAY_DROPIN" || fail "Xray must start after nftables.service"
   grep -q '^ExecStartPre=+/usr/local/lib/netdock/xray-preflight.sh$' "$XRAY_DROPIN" \
     || fail "the Xray preflight guard is missing"
+  grep -q 'runtime/current.json' "$XRAY_DROPIN" \
+    || fail "the Xray runtime configuration path is not documented"
   note "units carry the reviewed identity and hardening"
 
   grep -q 'table inet netdock_acl' "$NFT_FILE" || fail "nftables table is missing"

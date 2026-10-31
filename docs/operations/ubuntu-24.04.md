@@ -13,6 +13,13 @@ does not authorize changes to an existing production host by itself.
   reverse proxy in front of it; never expose the API directly.
 - Xray API: fixed `127.0.0.1:10085`; the loopback tuple is compiled in and
   cannot be changed by configuration or HTTP input.
+- Xray runtime configuration: the upstream `xray.service` ExecStart must load
+  `-c /var/lib/netdock/config/runtime/current.json`. Recovery checkpoints and
+  release deployments atomically update that stable file (0600, temp+fsync+
+  rename) and mirror it to `runtime/<node>.json`; revision files under
+  `active/` and the generation manifests remain immutable audit artifacts.
+  A restart therefore always loads the latest checkpointed desired state,
+  including the removal of revoked users.
 
 ## Bootstrap
 

@@ -204,9 +204,10 @@ func (s *Store) Activate(ctx context.Context, lease *coordination.Lease, prepare
 				return core.NewErrorf(ErrRevisionConflict, op,
 					"generation %d already has revision %s with a different digest", prepared.Generation, existing.ID)
 			}
-			// Idempotent replay: the revision is already published.
+			// Idempotent replay: the revision is already published; make
+			// sure the stable runtime file still mirrors it.
 			revision = existing
-			return nil
+			return s.writeRuntimeFile(prepared.NodeID, prepared.FinalPath)
 		}
 
 		if err := publishFile(prepared); err != nil {
@@ -214,6 +215,11 @@ func (s *Store) Activate(ctx context.Context, lease *coordination.Lease, prepare
 		}
 		if err := fsyncDir(filepath.Dir(prepared.FinalPath)); err != nil {
 			return core.NewErrorf(core.ErrUnavailable, op, "fsync directory: %v", err)
+		}
+		// Xray loads the stable runtime file; recovery checkpoints update it
+		// so a restart never revives a revoked credential.
+		if err := s.writeRuntimeFile(prepared.NodeID, prepared.FinalPath); err != nil {
+			return err
 		}
 
 		if s.testHookBeforeCommit != nil {

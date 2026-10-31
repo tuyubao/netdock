@@ -678,3 +678,36 @@ func TestInspectNeverReturnsCredentialsFromTheRevisionFile(t *testing.T) {
 		t.Fatal("the revision path leaks the content")
 	}
 }
+
+// TestActivateMirrorsTheRuntimeConfiguration pins the approved runtime model:
+// recovery checkpoints update the stable runtime file (and the current alias)
+// Xray loads, so a restart never revives a revoked credential.
+func TestActivateMirrorsTheRuntimeConfiguration(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	store := newStore(t, db)
+	lease := newLease(t, db, "node-1")
+	setGeneration(t, db, "node-1", 1)
+	prepared := prepare(t, store, 1)
+
+	if _, err := store.Activate(context.Background(), lease, prepared); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	want := recoverContent(t)
+	for _, path := range []string{store.RuntimePath("node-1"), store.CurrentRuntimePath()} {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read runtime file %s: %v", path, err)
+		}
+		if string(content) != string(want) {
+			t.Fatalf("runtime file %s does not hold the checkpointed content", path)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat runtime file: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("runtime mode = %o, want 600", info.Mode().Perm())
+		}
+	}
+}
