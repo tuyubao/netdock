@@ -1,28 +1,30 @@
 openapi: 3.0.3
 info:
-  title: NetDock Phase 1 API
-  version: 1.0.0
+  title: NetDock Management API
+  version: 1.1.0
   description: >
-    Authenticated server-side management API. Responses never contain
-    credentials, session tokens, fingerprints, private keys, or internal
-    filesystem paths. IN_SYNC is only reported when a fresh authoritative
-    runtime observation exists; credential content is reported as
-    UNKNOWN/UNVERIFIABLE and never inferred.
+    Authenticated server-side management API for Phase 1.1. Responses never
+    contain credentials, session tokens, fingerprints, private keys, raw
+    configuration bodies in logs/audit, or internal filesystem paths. IN_SYNC
+    is only reported when a fresh authoritative runtime observation exists;
+    credential content is UNKNOWN/UNVERIFIABLE and never inferred.
 
-    Health semantics: /health/live reports process liveness only and must be
-    the endpoint a reverse proxy or orchestrator uses to decide whether the
-    management listener stays reachable. /health/ready is an informational
-    readiness signal that requires startup completion, healthy workers, a
-    writable database, a known core process/identity, the allowed observed
-    version, and a responding StatsService; a false readiness value never
-    mutates database state and must not gate the management listener, so a
-    core outage cannot cut off administration.
-    Session cookies are HttpOnly, SameSite=Strict, Path=/, and Secure is
-    mandatory outside local development (the API refuses to start with a
-    non-Secure session cookie unless explicitly allowed for tests). TLS may
-    terminate at a reverse proxy; the proxy must not rewrite or strip the
-    Set-Cookie attributes. X-Forwarded-For is not trusted for client
-    identification.
+    Roles: OWNER manages administrators and every operation; ADMIN performs
+    normal management operations but cannot manage administrators; VIEWER is
+    read-only (raw config drafts are restricted to OWNER/ADMIN because the
+    document may embed credentials). Login and /auth/me return the role.
+    Role changes apply to an existing session immediately.
+
+    All list/report endpoints are bounded by count, page size and, where
+    applicable, a maximum time span. Traffic reports state epoch integrity and
+    traffic gaps explicitly; unknown traffic is never estimated or filled.
+    CSV exports neutralize spreadsheet formula injection.
+
+    Health: /health/live reports process liveness only. /health/ready is an
+    informational readiness signal and must not gate the management listener,
+    so a core outage cannot cut off administration. Session cookies are
+    HttpOnly, SameSite=Strict, Path=/, Secure outside local development;
+    X-Forwarded-For is not trusted for client identification.
 servers:
   - url: http://127.0.0.1:8080
 paths:
@@ -41,7 +43,7 @@ paths:
             application/json:
               schema: { type: object, properties: { ready: { type: boolean } } }
         "503":
-          description: Not ready; the reason names the failing layer. This is informational and must not gate the management listener.
+          description: Not ready; the reason names the failing layer. Informational only.
           content:
             application/json:
               schema:
@@ -65,16 +67,14 @@ paths:
                 password: { type: string, format: password }
       responses:
         "200":
-          description: Session cookie set; CSRF token returned
-          headers:
-            Set-Cookie:
-              schema: { type: string }
+          description: Session cookie set; CSRF token and role returned
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  admin: { type: object }
+                  admin: { $ref: "#/components/schemas/AdminIdentity" }
+                  role: { $ref: "#/components/schemas/Role" }
                   csrf_token: { type: string }
                   expires_at_ms: { type: integer, format: int64 }
         "401": { description: Invalid credentials }
@@ -87,10 +87,22 @@ paths:
         "204": { description: Session revoked }
   /api/v1/auth/me:
     get:
-      summary: Current administrator session
+      summary: Current administrator session, identity and role
       security: [{ sessionCookie: [] }]
       responses:
-        "200": { description: Session identity and expiry }
+        "200":
+          description: Session identity, expiry and role
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  admin_id: { type: string }
+                  session_id: { type: string }
+                  expires_at_ms: { type: integer, format: int64 }
+                  admin: { $ref: "#/components/schemas/AdminIdentity" }
+                  role: { $ref: "#/components/schemas/Role" }
+        "401": { description: Session missing, expired, revoked or administrator deleted }
   /api/v1/users:
     get:
       summary: List users with redacted credential state
@@ -137,13 +149,21 @@ paths:
                 protocol: { type: string, enum: [TROJAN, VLESS] }
                 secret: { type: string, format: password }
       responses:
-        "201": { description: Operation queued }
+        "201": { description: ADD operation queued }
         "400": { description: Invalid request or unknown field }
-        "409": { description: Busy or conflicting state }
+        "409": { description: Busy, degraded or conflicting state }
   /api/v1/users/{id}/suspend:
-    post: { summary: Suspend a user (REJECT_NEW), security: [{ sessionCookie: [], csrfToken: [] }], responses: { "202": { description: Operation queued } } }
+    post:
+      summary: Suspend a user (REJECT_NEW)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses: { "202": { description: REMOVE operations queued } }
   /api/v1/users/{id}/resume:
-    post: { summary: Resume a user, security: [{ sessionCookie: [], csrfToken: [] }], responses: { "202": { description: Operation queued } } }
+    post:
+      summary: Resume a user
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses: { "202": { description: ADD operations queued } }
   /api/v1/users/{id}/revoke:
     post:
       summary: Revoke a user (REJECT_NEW or RESTART_CORE_DROP_ALL)
@@ -152,9 +172,9 @@ paths:
         continue and new connections with the credential are rejected.
         RESTART_CORE_DROP_ALL first excludes the credential from the recovery
         configuration and restarts the whole Xray process, disconnecting every
-        connection on that node, not only the target user. Callers must treat
-        the second mode as a node-wide disruptive operation.
+        connection on that node, not only the target user.
       security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
       requestBody:
         required: false
         content:
@@ -168,19 +188,176 @@ paths:
                   enum: [REJECT_NEW, RESTART_CORE_DROP_ALL]
                   default: REJECT_NEW
       responses:
-        "202": { description: Operation queued }
+        "202": { description: REMOVE operations queued }
         "400": { description: Unsupported revoke mode }
   /api/v1/users/{id}/rotate:
     post:
-      summary: Rotate the credential
+      summary: Rotate user credentials
       security: [{ sessionCookie: [], csrfToken: [] }]
-      responses:
-        "202": { description: REPLACE operation queued }
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses: { "202": { description: REPLACE operations queued } }
   /api/v1/inbounds:
     get:
       summary: List inbounds
       security: [{ sessionCookie: [] }]
-      responses: { "200": { description: Inbound list without TLS material or paths } }
+      parameters:
+        - { name: node_id, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: >
+            Inbound list with controlled TLS reference names; never TLS
+            material or filesystem paths. desired_generation is included when
+            node_id is supplied.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  desired_generation: { type: integer, format: int64 }
+                  inbounds:
+                    type: array
+                    items: { $ref: "#/components/schemas/Inbound" }
+    post:
+      summary: Create a Trojan/VLESS TLS inbound
+      description: >
+        Runs under the node mutation lease and bumps the desired generation
+        exactly once. TLS is a controlled reference inside the configured
+        tls_dir; absolute paths, separators, dot segments and symlinks that
+        escape the directory are rejected. The request cannot name a file
+        path, command, systemd unit or gRPC endpoint.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InboundCreate" }
+      responses:
+        "201": { description: Created inbound, content: { application/json: { schema: { $ref: "#/components/schemas/Inbound" } } } }
+        "400": { description: Invalid input or TLS reference }
+        "409": { description: Duplicate tag/listener, busy or degraded }
+  /api/v1/inbounds/{id}:
+    get:
+      summary: Get one inbound
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Inbound without TLS material, content: { application/json: { schema: { $ref: "#/components/schemas/Inbound" } } } }
+        "404": { description: Not found }
+    patch:
+      summary: Update a Trojan/VLESS inbound
+      description: >
+        Protocol is immutable because credentials are bound to it. The
+        expected revision provides optimistic concurrency; a stale revision is
+        a conflict. Success bumps the desired generation exactly once.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InboundUpdate" }
+      responses:
+        "200": { description: Updated inbound, content: { application/json: { schema: { $ref: "#/components/schemas/Inbound" } } } }
+        "400": { description: Invalid input, missing expected_revision or TLS reference }
+        "404": { description: Not found }
+        "409": { description: REVISION_CONFLICT, duplicate tag/listener, busy or degraded }
+    delete:
+      summary: Delete an inbound
+      description: >
+        Refused with INBOUND_IN_USE while any user credential references the
+        inbound. Success bumps the desired generation exactly once.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - name: expected_revision
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        "204": { description: Deleted }
+        "400": { description: Missing or invalid expected_revision }
+        "404": { description: Not found }
+        "409": { description: REVISION_CONFLICT, INBOUND_IN_USE, busy or degraded }
+  /api/v1/config/draft:
+    get:
+      summary: Read the raw Xray JSON draft
+      description: Restricted to OWNER and ADMIN because the draft may embed credentials.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Exact saved draft bytes and digest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  node_id: { type: string }
+                  content: {}
+                  content_sha256: { type: string }
+                  updated_at_ms: { type: integer, format: int64 }
+        "403": { description: VIEWER is not permitted to read drafts }
+        "404": { description: No saved draft }
+    put:
+      summary: Save a raw Xray JSON draft
+      description: >
+        The draft must be one JSON object with unique keys, valid UTF-8 and
+        at most 262144 bytes. Semantic and pinned Xray validation run in
+        /config/validate; a saved draft is not a deployable revision.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [node_id, content]
+              properties:
+                node_id: { type: string }
+                content: {}
+      responses:
+        "200":
+          description: Stored digest and timestamp
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  node_id: { type: string }
+                  content_sha256: { type: string }
+                  updated_at_ms: { type: integer, format: int64 }
+        "400": { description: Invalid, duplicate-key or oversized JSON }
+        "403": { description: VIEWER is read-only }
+        "404": { description: Unknown node }
+  /api/v1/config/validate:
+    post:
+      summary: Validate the saved draft (NetDock semantics + pinned Xray)
+      description: >
+        A semantically invalid draft never reaches the pinned binary. An
+        unavailable validator is an error (503), never a fake verdict.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [node_id]
+              properties:
+                node_id: { type: string }
+      responses:
+        "200":
+          description: Truthful validation report (valid may be false)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DraftValidation" }
+        "400": { description: Invalid request }
+        "403": { description: VIEWER is read-only }
+        "404": { description: No saved draft }
+        "503": { description: The pinned validator is not configured }
   /api/v1/config/revisions:
     get:
       summary: List configuration revisions
@@ -188,7 +365,24 @@ paths:
       parameters:
         - { name: node_id, in: query, required: true, schema: { type: string } }
         - { name: kind, in: query, schema: { type: string, enum: [DRAFT, RECOVERY, RELEASE] } }
-      responses: { "200": { description: Revision metadata without content paths } }
+      responses:
+        "200": { description: Revision metadata without content paths }
+  /api/v1/config/revisions/{id}:
+    get:
+      summary: Revision detail with a credential-free content summary
+      description: Never returns content_path or raw content.
+      security: [{ sessionCookie: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: >
+            Metadata plus a summary of inbound tags/protocols/ports and user
+            counts. content_verified is false and summary_error is set when
+            the file is missing or does not match its digest.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RevisionDetail" }
+        "404": { description: Not found }
   /api/v1/config/deploy:
     post:
       summary: Publish the current desired state as a release
@@ -213,12 +407,43 @@ paths:
         "409":
           description: >
             Deployment in progress or a terminal failure (REJECTED,
-            ROLLED_BACK, DEGRADED). The body carries the truthful deployment
-            state and error_code; clients must inspect them rather than treat
-            the HTTP status alone as success.
+            ROLLED_BACK, DEGRADED). Inspect state and error_code.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Deployment" }
+  /api/v1/config/rollback:
+    post:
+      summary: Deploy a selected historical RELEASE revision
+      description: >
+        Creates a new controlled deployment. The selected revision must belong
+        to the node, be a RELEASE, verify against its digest and pass the
+        pinned validator again. Fencing, controlled restart, layered health
+        checks, automatic failure rollback and audit apply. A verified rollback
+        is the retained operator recovery entry for a DEGRADED node. If the
+        current desired state differs from the restored content the deployment
+        ends ACTIVE with error_code ACTIVE_WITH_DESIRED_DRIFT.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [node_id, revision_id]
+              properties:
+                node_id: { type: string }
+                revision_id: { type: string }
+                expected_active_hash: { type: string }
+      responses:
+        "200":
+          description: Rollback deployment terminal state (usually ACTIVE)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Deployment" }
+        "400": { description: Invalid request or validation failure }
+        "409": { description: INVALID_ROLLBACK_REVISION, ROLLBACK_TO_ACTIVE, deployment conflict or persisted failure }
+        "503": { description: Rollback service unavailable }
   /api/v1/deployments:
     get:
       summary: List deployment history
@@ -236,9 +461,285 @@ paths:
         "200":
           description: >
             runtime_available reflects readiness; epochs carry integrity and
-            anomaly, gaps carry their interval. No traffic continuity is
-            implied.
+            anomaly, gaps carry their interval. No continuity is implied.
+  /api/v1/runtime/restart:
+    post:
+      summary: Restart the fixed Xray process
+      description: >
+        Uses the injected fixed process controller under the node mutation
+        lease. DEGRADED nodes and open deployments are rejected. Only
+        outcome=COMPLETED means a running process was observed; UNKNOWN and
+        FAILED are returned with HTTP 503 and the observed result, never as
+        success.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                node_id: { type: string }
+      responses:
+        "200":
+          description: Restart completed and the core is running
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestartResult" }
+        "403": { description: VIEWER is read-only }
+        "409": { description: DEGRADED, BUSY or DEPLOYMENT_IN_PROGRESS }
+        "503":
+          description: UNKNOWN or FAILED restart outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  restart: { $ref: "#/components/schemas/RestartResult" }
+                  error: { $ref: "#/components/schemas/Error" }
+  /api/v1/runtime/reconcile:
+    post:
+      summary: Run a full desired-to-runtime reconciliation
+      description: >
+        Rejects DEGRADED nodes and open deployments. Returns the authoritative
+        report; an incomplete or failed pass is an error, never success.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                node_id: { type: string }
+      responses:
+        "200":
+          description: Reconciliation report
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReconcileReport" }
+        "403": { description: VIEWER is read-only }
+        "409": { description: DEGRADED, BUSY or DEPLOYMENT_IN_PROGRESS }
+        "503": { description: Core or reconciliation unavailable }
+  /api/v1/operations/{id}/retry:
+    post:
+      summary: Requeue a RETRYABLE or FAILED user operation
+      description: >
+        The operation must still target the current desired generation; a
+        stale or non-retryable operation is refused. The desired generation
+        does not change.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "202":
+          description: Operation requeued as PENDING
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Operation" }
+        "403": { description: VIEWER is read-only }
+        "404": { description: Operation not found }
+        "409": { description: OPERATION_STALE, OPERATION_NOT_RETRYABLE, busy or degraded }
+  /api/v1/system/status:
+    get:
+      summary: Truthful multi-layer system status
+      description: >
+        Readiness, SQLite availability/schema, observed core
+        process/identity/version/StatsService, newest deployment, newest
+        traffic epoch with open gaps, and detailed worker state. Unobservable
+        layers stay false with a generic reason; the version gate is fail-closed.
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: System status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemStatus" }
+  /api/v1/workers:
+    get:
+      summary: Supervised worker detail
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Worker status; healthy means a stable loop, not business success.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workers:
+                    type: array
+                    items: { $ref: "#/components/schemas/Worker" }
+  /api/v1/audit-logs:
+    get:
+      summary: Filtered, paginated audit records
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: actor_id, in: query, schema: { type: string, maxLength: 128 } }
+        - { name: action, in: query, schema: { type: string, maxLength: 128 } }
+        - { name: resource_type, in: query, schema: { type: string, maxLength: 128 } }
+        - { name: resource_id, in: query, schema: { type: string, maxLength: 128 } }
+        - { name: outcome, in: query, schema: { type: string, enum: [SUCCESS, FAILURE] } }
+        - { name: since_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 100000, default: 0 } }
+      responses:
+        "200":
+          description: Page of audit records plus the matching total
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  logs:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditLog" }
+                  total: { type: integer, format: int64 }
+                  limit: { type: integer }
+                  offset: { type: integer }
+        "400": { description: INVALID_QUERY or invalid parameter }
+  /api/v1/traffic/series:
+    get:
+      summary: Bounded ledgered traffic time series
+      description: >
+        Aggregates only append-only ledger deltas. Every bucket with data is
+        returned; unknown periods are represented by the explicit epochs/gaps,
+        never by estimated or zero-filled points.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, required: true, schema: { type: string } }
+        - { name: since_ms, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: bucket_ms, in: query, schema: { type: integer, format: int64, minimum: 60000, maximum: 86400000 } }
+        - { name: user_id, in: query, schema: { type: string, maxLength: 128 } }
+      responses:
+        "200":
+          description: Series with epoch integrity and gaps (bounded, truncation flags)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficSeries" }
+        "400": { description: INVALID_QUERY: missing range, >366 days or >2000 buckets }
+  /api/v1/traffic/ranking:
+    get:
+      summary: Bounded per-user traffic ranking
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, required: true, schema: { type: string } }
+        - { name: since_ms, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: Ranking with epoch integrity and gaps
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficRanking" }
+        "400": { description: INVALID_QUERY }
+  /api/v1/traffic/export.csv:
+    get:
+      summary: CSV export of the bounded traffic ranking
+      description: >
+        Columns include epoch integrity and gap_count. Text cells starting with
+        =, +, -, @, tab or CR are prefixed with an apostrophe to prevent
+        spreadsheet formula injection.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, required: true, schema: { type: string } }
+        - { name: since_ms, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: CSV attachment
+          content:
+            text/csv:
+              schema: { type: string }
+        "400": { description: INVALID_QUERY }
+  /api/v1/admins:
+    get:
+      summary: List administrators (OWNER only)
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Administrators without password hashes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  admins:
+                    type: array
+                    items: { $ref: "#/components/schemas/Admin" }
+        "403": { description: ADMIN/VIEWER cannot manage administrators }
+    post:
+      summary: Create an administrator (OWNER only)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password, role]
+              properties:
+                username: { type: string, maxLength: 128 }
+                password: { type: string, format: password, minLength: 12, maxLength: 1024 }
+                role: { $ref: "#/components/schemas/Role" }
+      responses:
+        "201":
+          description: Created administrator (no password/hash)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Admin" }
+        "400": { description: Invalid input or role }
+        "403": { description: Not OWNER }
+        "409": { description: ALREADY_EXISTS }
+  /api/v1/admins/{id}:
+    patch:
+      summary: Change an administrator role (OWNER only)
+      description: Refuses to demote the last active OWNER.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role]
+              properties:
+                role: { $ref: "#/components/schemas/Role" }
+      responses:
+        "200":
+          description: Updated administrator
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Admin" }
+        "400": { description: Invalid role }
+        "403": { description: Not OWNER }
+        "404": { description: Not found }
+        "409": { description: LAST_OWNER }
+    delete:
+      summary: Delete an administrator (OWNER only)
+      description: Refuses to delete the last active OWNER. Sessions cascade.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+        "403": { description: Not OWNER }
+        "404": { description: Not found }
+        "409": { description: LAST_OWNER }
 components:
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
   securitySchemes:
     sessionCookie:
       type: apiKey
@@ -249,20 +750,91 @@ components:
       in: header
       name: X-CSRF-Token
   schemas:
-    Deployment:
+    Error:
+      type: object
+      properties:
+        code: { type: string }
+        message: { type: string }
+        request_id: { type: string }
+    ErrorEnvelope:
+      type: object
+      properties:
+        error: { $ref: "#/components/schemas/Error" }
+    Role:
+      type: string
+      enum: [OWNER, ADMIN, VIEWER]
+    AdminIdentity:
+      type: object
+      properties:
+        id: { type: string }
+        username: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+    Admin:
+      type: object
+      properties:
+        id: { type: string }
+        username: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        disabled: { type: boolean }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+    InboundTLSInput:
+      type: object
+      additionalProperties: false
+      required: [certificate_ref, key_ref]
+      properties:
+        server_name: { type: string, maxLength: 253 }
+        certificate_ref: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+        key_ref: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+        alpn:
+          type: array
+          maxItems: 8
+          items: { type: string, pattern: "^[A-Za-z0-9./-]{1,32}$" }
+    InboundTLSView:
+      type: object
+      properties:
+        server_name: { type: string }
+        certificate_ref: { type: string }
+        key_ref: { type: string }
+        alpn: { type: array, items: { type: string } }
+    Inbound:
       type: object
       properties:
         id: { type: string }
         node_id: { type: string }
-        candidate_revision_id: { type: string }
-        previous_revision_id: { type: string }
-        state:
-          type: string
-          enum: [VALIDATING, READY, APPLYING, VERIFYING, ACTIVE, ROLLING_BACK, ROLLED_BACK, REJECTED, DEGRADED]
-        fencing_token: { type: integer, format: int64 }
-        started_at_ms: { type: integer, format: int64 }
-        finished_at_ms: { type: integer, format: int64, nullable: true }
-        error_code: { type: string }
+        tag: { type: string }
+        protocol: { type: string, enum: [TROJAN, VLESS] }
+        enabled: { type: boolean }
+        listen_address: { type: string }
+        listen_port: { type: integer, minimum: 1, maximum: 65535 }
+        revision: { type: integer, format: int64 }
+        desired_generation: { type: integer, format: int64 }
+        tls: { $ref: "#/components/schemas/InboundTLSView" }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+    InboundCreate:
+      type: object
+      additionalProperties: false
+      required: [node_id, tag, protocol, listen_address, listen_port, tls]
+      properties:
+        node_id: { type: string }
+        tag: { type: string, maxLength: 64 }
+        protocol: { type: string, enum: [TROJAN, VLESS] }
+        listen_address: { type: string }
+        listen_port: { type: integer, minimum: 1, maximum: 65535 }
+        enabled: { type: boolean }
+        tls: { $ref: "#/components/schemas/InboundTLSInput" }
+    InboundUpdate:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 1 }
+        tag: { type: string, maxLength: 64 }
+        listen_address: { type: string }
+        listen_port: { type: integer, minimum: 1, maximum: 65535 }
+        enabled: { type: boolean }
+        tls: { $ref: "#/components/schemas/InboundTLSInput" }
     User:
       type: object
       properties:
@@ -286,3 +858,232 @@ components:
               credential_verified: { type: string, enum: [UNKNOWN, UNVERIFIABLE, VERIFIED] }
               observed_present: { type: boolean, nullable: true }
               generation: { type: integer, format: int64 }
+    Operation:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [ADD, REMOVE, REPLACE] }
+        state: { type: string }
+        target_generation: { type: integer, format: int64 }
+        attempts: { type: integer }
+        error_code: { type: string }
+    DraftValidation:
+      type: object
+      properties:
+        valid: { type: boolean }
+        semantic_valid: { type: boolean }
+        pinned_checked: { type: boolean }
+        errors: { type: array, items: { type: string } }
+        validator: { type: string }
+        binary_sha256: { type: string }
+        content_sha256: { type: string }
+    RevisionDetail:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        generation: { type: integer, format: int64 }
+        kind: { type: string, enum: [DRAFT, RECOVERY, RELEASE] }
+        state: { type: string }
+        content_sha256: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        content_verified: { type: boolean }
+        summary:
+          type: object
+          properties:
+            inbounds:
+              type: array
+              items:
+                type: object
+                properties:
+                  tag: { type: string }
+                  protocol: { type: string }
+                  listen_address: { type: string }
+                  port: { type: integer }
+                  users: { type: integer }
+            total_users: { type: integer }
+        summary_error: { type: string }
+    Deployment:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        candidate_revision_id: { type: string }
+        previous_revision_id: { type: string }
+        state:
+          type: string
+          enum: [VALIDATING, READY, APPLYING, VERIFYING, ACTIVE, ROLLING_BACK, ROLLED_BACK, REJECTED, DEGRADED]
+        fencing_token: { type: integer, format: int64 }
+        started_at_ms: { type: integer, format: int64 }
+        finished_at_ms: { type: integer, format: int64, nullable: true }
+        error_code: { type: string }
+    RestartResult:
+      type: object
+      properties:
+        node_id: { type: string }
+        previous_pid: { type: integer }
+        observed_pid: { type: integer }
+        running: { type: boolean }
+        outcome: { type: string, enum: [COMPLETED, UNKNOWN, FAILED] }
+        fencing_token: { type: integer, format: int64 }
+    ReconcileReport:
+      type: object
+      properties:
+        node_id: { type: string }
+        generation: { type: integer, format: int64 }
+        complete: { type: boolean }
+        created:
+          type: array
+          items: { $ref: "#/components/schemas/Operation" }
+        drift_warnings:
+          type: array
+          items: { type: string }
+        credential_verification: { type: string, enum: [UNKNOWN, UNVERIFIABLE, VERIFIED] }
+    Worker:
+      type: object
+      properties:
+        name: { type: string }
+        running: { type: boolean }
+        healthy: { type: boolean }
+        restarts: { type: integer }
+        last_exit: { type: string }
+        last_error: { type: string }
+    SystemStatus:
+      type: object
+      properties:
+        node_id: { type: string }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        readiness:
+          type: object
+          properties:
+            ready: { type: boolean }
+            reason: { type: string }
+        database:
+          type: object
+          properties:
+            available: { type: boolean }
+            schema_version: { type: integer, format: int64 }
+        core:
+          type: object
+          properties:
+            running: { type: boolean }
+            pid: { type: integer }
+            version: { type: string }
+            version_verified: { type: boolean }
+            version_reason: { type: string }
+            stats_available: { type: boolean }
+            stats_reason: { type: string }
+            identity:
+              type: object
+              properties:
+                pid: { type: integer }
+                boot_id: { type: string }
+                start_ticks: { type: integer, format: int64 }
+        deployment: { $ref: "#/components/schemas/Deployment" }
+        traffic:
+          type: object
+          properties:
+            collector_running: { type: boolean }
+            collector_healthy: { type: boolean }
+            open_gaps: { type: integer }
+            latest_epoch:
+              type: object
+              properties:
+                id: { type: string }
+                integrity: { type: string, enum: [OPEN, COMPLETE, INCOMPLETE] }
+                anomaly_reason: { type: string }
+                opened_at_ms: { type: integer, format: int64 }
+                last_sampled_at_ms: { type: integer, format: int64, nullable: true }
+                closed_at_ms: { type: integer, format: int64, nullable: true }
+        workers:
+          type: array
+          items: { $ref: "#/components/schemas/Worker" }
+    AuditLog:
+      type: object
+      properties:
+        id: { type: string }
+        actor_type: { type: string, enum: [ADMIN, SYSTEM] }
+        actor_id: { type: string }
+        action: { type: string }
+        resource_type: { type: string }
+        resource_id: { type: string }
+        request_id: { type: string }
+        outcome: { type: string, enum: [SUCCESS, FAILURE] }
+        details: { type: object, additionalProperties: true }
+        created_at_ms: { type: integer, format: int64 }
+    ReportGap:
+      type: object
+      properties:
+        id: { type: string }
+        epoch_id: { type: string }
+        runtime_key: { type: string }
+        reason: { type: string }
+        started_at_ms: { type: integer, format: int64 }
+        ended_at_ms: { type: integer, format: int64, nullable: true }
+        last_known_counter: { type: integer, format: int64, nullable: true }
+    TrafficSeries:
+      type: object
+      properties:
+        node_id: { type: string }
+        since_ms: { type: integer, format: int64 }
+        until_ms: { type: integer, format: int64 }
+        bucket_ms: { type: integer, format: int64 }
+        points:
+          type: array
+          items:
+            type: object
+            properties:
+              bucket_start_ms: { type: integer, format: int64 }
+              uplink_bytes: { type: integer, format: int64 }
+              downlink_bytes: { type: integer, format: int64 }
+        epochs:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              integrity: { type: string }
+              anomaly_reason: { type: string }
+              opened_at_ms: { type: integer, format: int64 }
+              last_sampled_at_ms: { type: integer, format: int64, nullable: true }
+              closed_at_ms: { type: integer, format: int64, nullable: true }
+        gaps:
+          type: array
+          items: { $ref: "#/components/schemas/ReportGap" }
+        integrity: { type: string, enum: [UNKNOWN, INCOMPLETE, PARTIAL, OPEN, COMPLETE] }
+        epochs_truncated: { type: boolean }
+        gaps_truncated: { type: boolean }
+    TrafficRanking:
+      type: object
+      properties:
+        node_id: { type: string }
+        since_ms: { type: integer, format: int64 }
+        until_ms: { type: integer, format: int64 }
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              user_id: { type: string }
+              display_name: { type: string }
+              uplink_bytes: { type: integer, format: int64 }
+              downlink_bytes: { type: integer, format: int64 }
+              total_bytes: { type: integer, format: int64 }
+        epochs:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              integrity: { type: string }
+              anomaly_reason: { type: string }
+              opened_at_ms: { type: integer, format: int64 }
+              last_sampled_at_ms: { type: integer, format: int64, nullable: true }
+              closed_at_ms: { type: integer, format: int64, nullable: true }
+        gaps:
+          type: array
+          items: { $ref: "#/components/schemas/ReportGap" }
+        integrity: { type: string, enum: [UNKNOWN, INCOMPLETE, PARTIAL, OPEN, COMPLETE] }
+        epochs_truncated: { type: boolean }
+        gaps_truncated: { type: boolean }

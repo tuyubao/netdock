@@ -957,7 +957,17 @@ NetDock 异常退出不得停止 Xray；两个 systemd unit 不设置相互 `Par
 - 逻辑 reset 仅实现内部 `traffic.CycleService`，无 HTTP/CLI 公共入口；不作为
   Phase 1 公开接口，详见 Release Checklist。
 - E2E-3 A–D PASS；E2E-4 部署/回滚/DEGRADED 矩阵与 seeded 崩溃恢复 PASS。
-  真实 SIGKILL 后立即恢复受持久化 deployment lease 阻塞；任意垃圾 PEM 内容不会被
-  `xray run -test` 拒绝。两项为 release blocker，不得伪报 ACTIVE/PASS。
-- Task 14B（宿主 systemd/nftables/polkit 权限验收）在当前开发 VM 上 BLOCKED；
-  未执行任何宿主权限修改。
+- **两项原 release blocker 已在 Phase 1.1 修复（2026-10-31，提交 `bc4b489`）并重新
+  取得证据：**（1）deployment lease 现在携带拥有者进程身份（boot id、PID、start
+  ticks），可证明原进程已死亡时新拥有者可立即接管并递增 fencing token；遗留/无法
+  验证的 owner 仍受 TTL 保护。Stage 4 `TestStage4TrueCrashLeaseRecovery` PASS。
+  （2）Xray 预检在调用 pinned 二进制前读取候选 TLS 证书/私钥并要求
+  `tls.X509KeyPair` 成功，垃圾 PEM、空内容与证书/私钥不匹配均被拒绝；单元测试与
+  真实 pinned 二进制测试 PASS。
+- Task 14B（宿主 systemd/nftables/polkit 权限验收）为 **VPS 上线前主机权限验收**，
+  在当前开发 VM 上不可执行；未执行任何宿主权限修改，且不阻塞 Phase 1.1 开发。
+- Phase 1.1 后端管理 API 已完成：入站 fenced CRUD、受控 TLS 引用、草稿/语义与
+  pinned Xray 校验、Revision 详情（不含 content_path）、指定 RELEASE 回滚（新受控
+  deployment）、手工重启/reconcile/operation retry、系统与 worker 状态、有界审计
+  与流量报表（显式 epoch integrity/gap、CSV 防注入）、OWNER/ADMIN/VIEWER RBAC
+  （迁移 0005/0006，前向兼容）。E2E Stage5 使用真实 pinned Xray 通过。

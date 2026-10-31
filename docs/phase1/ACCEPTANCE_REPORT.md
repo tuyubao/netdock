@@ -199,7 +199,7 @@ nftables, polkit or firewall change was made.
 | E2E-2 user lifecycle/Trojan (REJECT_NEW, RESTART_CORE_DROP_ALL, runtime exclusion) | **PASS — Task 14A E2E-2 功能与 E2E harness 进程安全均已通过 Codex 只读复核** |
 | E2E-2 64 MiB traffic accuracy | **PASS** (E2E-3 A) |
 | E2E-3 traffic/epoch restart | **PASS** (A–D; commit `99db971`) |
-| E2E-4 deployment/rollback/DEGRADED | **PARTIAL — deployment matrix and seeded crash recovery PASS; true SIGKILL immediate recovery and arbitrary garbage PEM validation are BLOCKED** |
+| E2E-4 deployment/rollback/DEGRADED | **PASS (Phase 1.1)** — deployment matrix and seeded crash recovery PASS; true SIGKILL immediate lease recovery PASS (`TestStage4TrueCrashLeaseRecovery`, 29.58s, 2026-10-31); malformed/mismatched PEM is rejected by the TLS preflight (see Phase 1.1 section) |
 | DEGRADED blocks later mutations | **PASS** (E2E-4) |
 | Logical reset / usage cycle public entry | **LIMITATION — internal CycleService only, no HTTP/CLI entry; unit-tested, not counted as E2E** |
 | Task 14B host permissions | **BLOCKED — host is not a proven disposable VM and has no snapshot/console evidence** |
@@ -244,18 +244,124 @@ no double ACTIVE. Seeded persisted-state recovery covers VALIDATING, READY,
 APPLYING-before-activation, activation-interior, VERIFYING and ROLLING_BACK,
 with audit/revision immutability checks.
 
-BLOCKED, not counted as PASS:
+Previously reported blockers, resolved in Phase 1.1 (2026-10-31):
 
-1. True SIGKILL after a real controlled restart leaves the five-minute
-   deployment lease owned by the dead process; an immediate restart cannot
-   acquire it and stays APPLYING/non-ready. It does not misreport ACTIVE.
-   `TestStage4TrueCrashLeaseRecoveryBlocker` records this. Unblock requires a
-   reviewed stale-lease takeover/liveness policy with fencing and audit.
-2. Xray v26 `run -test` accepts empty/plain/invalid PEM content and
-   mismatched certificate/key pairs as Configuration OK. E2E covers the
-   unreadable-path rejection; arbitrary garbage PEM content rejection requires
-   extending the product validator and is not claimed.
+1. True SIGKILL after a real controlled restart: deployment leases now carry
+   the owning process identity (boot id, pid, start ticks). A successor may
+   replace a live-TTL lease only after proving that exact process is gone;
+   legacy/unverifiable owners remain protected until TTL expiry.
+   `TestStage4TrueCrashLeaseRecovery` PASS (29.58s): the dead owner is fenced,
+   the new owner takes over and the deployment converges immediately; it does
+   not misreport ACTIVE. Commit `bc4b489`.
+2. Malformed PEM: the command validator now reads the candidate's TLS
+   certificate/key files and requires `tls.X509KeyPair` to succeed before the
+   pinned binary runs. Invalid PEM and mismatched pairs are rejected with a
+   generic report (no contents/paths). Unit tests
+   `TestCommandValidatorRejectsInvalidAndMismatchedTLSMaterialBeforeXray`
+   and the real-binary `TestCommandValidatorDoesNotLeakTLSPaths` PASS; Stage 4
+   still covers the unreadable-path rejection. Commit `bc4b489`.
 
-The true-crash immediate recovery and the arbitrary-PEM validation are
-release blockers; seeded-state recovery is not misrepresented as true crash
-convergence.
+Seeded-state recovery remains reported separately and is not misrepresented
+as true crash convergence.
+
+
+## Phase 1.1 management API acceptance (2026-10-31, isolated development VM)
+
+Scope: the six Phase 1.1 tasks in
+`docs/superpowers/plans/2026-10-31-phase1.1-management-api.md`. Xray remains
+pinned to `v26.10.21` (SHA-256
+`a27e3f95ab6ce270956d0cecd32eda4686a811afc71c64a6a734a3dede14883e`).
+
+### Delivered
+
+1. **Inbound management** (`internal/inbound`, `/api/v1/inbounds`):
+   create/update/delete with the node DESIRED_WRITE lease, fencing token and
+   exact desired-generation increments; optimistic `revision`; tag/listener
+   uniqueness; reference protection (an inbound with user credentials returns
+   `INBOUND_IN_USE`); TLS is a controlled reference resolved inside `tls_dir`
+   with path traversal, symlink escape and certificate/key pairing rejection.
+   No request can supply a file path, command, unit or gRPC endpoint.
+2. **Draft, validation, revision detail, rollback**
+   (`/api/v1/config/draft`, `/validate`, `/revisions/{id}`, `/rollback`):
+   262144-byte, UTF-8, unique-key, single-object, depth-bounded draft; NetDock
+   semantic checks plus pinned `xray run -test`; revision detail has no
+   `content_path`; a selected historical RELEASE revision is re-verified and
+   re-validated and deployed as a new controlled deployment through the normal
+   restart/health/fencing/rollback/audit path. Missing desired users/inbounds
+   yield `ACTIVE_WITH_DESIRED_DRIFT` rather than a false in-sync claim.
+3. **Operator recovery and system state**
+   (`/api/v1/runtime/restart`, `/runtime/reconcile`,
+   `/operations/{id}/retry`, `/system/status`, `/workers`): fixed injected
+   controller only; DEGRADED/open-deployment conflicts; UNKNOWN restart
+   outcomes return HTTP 503 with the observed result; retry only for
+   RETRYABLE/FAILED operations at the current generation; status separates
+   readiness, SQLite, core process/identity/version/StatsService, deployment,
+   traffic epoch/gaps and workers; version verification is fail-closed.
+4. **Audit and traffic reporting** (`/audit-logs`, `/traffic/series`,
+   `/traffic/ranking`, `/traffic/export.csv`): bounded filters/pagination/time
+   range; ledger-only sums (no estimation or zero-filling); explicit epoch
+   integrity/anomaly and gaps with truncation flags; CSV formula-injection
+   neutralization and integrity/gap columns.
+5. **RBAC** (`admins` plus login/me roles): OWNER/ADMIN/VIEWER via migration
+   `0006_admin_roles.sql` (default OWNER, forward-compatible migration prefix
+   test); role resolution from SQLite per request; VIEWER read-only; ADMIN
+   cannot manage administrators; only OWNER can; the last active OWNER cannot
+   be deleted or demoted (transactional, concurrent test); admin mutations are
+   audited without passwords/hashes.
+6. **Contract**: `openapi/phase1.yaml` documents all 38 registered routes and
+   a route/OpenAPI consistency test fails on either a missing or a phantom
+   route.
+
+### Evidence
+
+| Gate | Command | Result |
+|---|---|---|
+| Unit/integration | `go test ./... -count=1` | PASS |
+| Race (internal) | `go test -race ./internal/... -count=2` | PASS |
+| Race (integration) | `go test -race ./tests/integration -count=2` | PASS |
+| Vet | `go vet ./...` and `go vet -tags e2e ./tests/e2e/...` | PASS |
+| Formatting | `gofmt -l .` | PASS (empty) |
+| Modules | `go mod verify` | PASS |
+| Diff hygiene | `git diff --check` | PASS |
+| Deployment static | `bash deploy/scripts/security-test.sh --static` | PASS (ShellCheck unavailable) |
+| OpenAPI routes | `TestOpenAPIDocumentsEveryRouteAndNoPhantomRoute` | PASS (38 routes) |
+| Pinned Xray validation | `NETDOCK_XRAY_BINARY=... go test ./internal/core/xray -run 'PinnedXray|DoesNotLeakTLSPaths|InvalidAndMismatched'` | PASS |
+| E2E Stage 1 | real NetDock/Xray lifecycle, login/readiness/SIGTERM | PASS 17.71s |
+| E2E Stage 2 | Trojan user lifecycle, REJECT_NEW, DROP_ALL | PASS 22.66s |
+| E2E Stage 3 | 64 MiB ledger, restart, takeover/gaps | PASS 68.91s |
+| E2E Stage 4 matrix | deployment/rollback/DEGRADED + seeded crash recovery | PASS 33.42s / 29.63s |
+| E2E Stage 4 true SIGKILL | immediate dead-lease takeover | PASS 29.58s (final rerun) |
+| E2E Stage 5 management API | inbound CRUD, draft pinned validation, deploy, rollback, restart, reconcile, retry, RBAC, audit/traffic | PASS 23.54s (final rerun) |
+
+Stage 5 command:
+
+```sh
+NETDOCK_E2E=1 NETDOCK_XRAY_BINARY=/tmp/netdock-task6-xray.YqIof1/extracted/xray \
+  go test -tags e2e ./tests/e2e/cases -run '^TestStage5ManagementAPI$' -count=1 -v -timeout 15m
+```
+
+Stage 5 evidence highlights: system status reported core `26.10.21`,
+version-verified, StatsService available and six supervised workers; inbound
+creation returned references only; deployment made the new listener live
+(`xray pid` changed); revision detail had no path; rollback to rev1 closed the
+new listener and returned `ACTIVE_WITH_DESIRED_DRIFT`; the referenced seed
+inbound delete returned `INBOUND_IN_USE`; the retried operation converged to
+`SUCCEEDED` at generation 4; the raw draft was accepted by pinned
+`xray run -test`; viewer mutation returned 403.
+
+### Remaining limitations / VPS release gates
+
+- **Task 14B remains BLOCKED** and is now explicitly a VPS release gate:
+  host systemd/nftables/polkit UID allow-list, non-root restart-only
+  authorization, namespace/remote rejection, empty-set fail-closed, hardening
+  and cleanup evidence on a dedicated authorized acceptance host. It does not
+  block Phase 1.1 application development.
+- Live VLESS E2E is still missing; REALITY is not implemented.
+- ShellCheck is unavailable on the development VM.
+- Logical traffic reset remains internal (`traffic.CycleService`), not a
+  public API.
+- The E2E harness identity registration now retries the /proc read briefly
+  after process start; the verified-identity/pidfd safety checks are unchanged.
+- No production VPS was contacted; no host systemd/nftables/polkit/firewall/
+  Docker/nginx change was made; tests used temporary directories, ephemeral
+  ports and the pinned Xray binary only.

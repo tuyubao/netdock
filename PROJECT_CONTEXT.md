@@ -1,7 +1,7 @@
 # NetDock — 项目需求与技术架构
 
 版本：v0.5（开发环境迁移至自有 VM）  
-状态：Phase 1 实施计划已确认；Task 1（Go 进程骨架与可复现工具链）、Task 2（SQLite migrations 与事务边界）、Task 3（密钥、脱敏与审计基础）已完成并通过验收；Task 4（核心契约与 Xray gRPC 适配器）已验收通过，六项验收决议记录于 `docs/phase1/ARCHITECTURE_DESIGN.md` §5.4（版本门 fail-closed 待 P1.3、凭据漂移指纹待 P1.4）；Task 5（节点 mutation lease 与 fencing）已验收通过（提交 `ec9b0f0`）；Task 6（确定性 Xray Renderer 与 recovery revision store）已最终验收通过（提交 `b84195a`/`5c790ea`/`6d125ee`，真实 Xray v26.10.21 二进制验收已通过）；Task 7（期望用户、运行时操作与对账）已条件验收通过（提交 `8ac1f5a`/`7ca57cb`）；Task 8（epoch 感知流量账本与 gap 恢复）已条件验收通过（提交 `9aeb0d5`，三项核查修复见 `509305f`）；Task 9（进程控制与分层健康检查）已验收通过（提交 `2ae8221`），身份核查修复见 `2dc9ecf`（PID+boot_id+原始 ticks）；Task 10（完整配置发布与自动回滚）已验收通过（含专项核查修复 `da0a059`）；Task 11（认证、REST API、就绪探针与审计）已验收通过（含专项修复 `7e9e478`）；Task 12（启动恢复与后台 worker 监督）已验收通过（含专项修复 `736aeb9`）；Epoch 生命周期核查修复见 `15bc84e`；Task 13（Ubuntu 24.04 最小权限部署产物）已通过静态验收并完成只读专项核查（`b527def`：IPv6 闭环、preflight 严格匹配、ACL 边界文档、Epoch gap 可追溯），功能级 nft/polkit 测试按授权延后；Task 14 已拆分 14A/14B：14A 前置产品改动（可注入进程运行时、受控 RESTART_CORE_DROP_ALL、稳定 runtime 配置文件）已完成并通过单测，E2E-1（真实 NetDock/Xray 进程、Bootstrap、登录/注销、readiness、优雅关停）已 PASS，Runtime 一致性测试已通过；E2E-2（真实 Trojan/TLS 用户生命周期、REJECT_NEW、RESTART_CORE_DROP_ALL、运行时配置排除撤销凭据）功能 PASS；修复 drop-all 重启后 API 就绪竞态与候选文件 `.json` 扩展名问题，并按只读复核要求完成 E2E harness 进程安全整改（Registry 与注入 supervisor 统一使用完整 ProcessIdentity/pidfd，信号前复核 PID/exe/boot_id/start ticks/工作目录 argv 边界，身份不完整或变化时 fail-closed；Start/Adopt/Restart 均建立完整身份），最终阻塞项已修复；Task 14A E2E-2 功能与 E2E harness 进程安全均已通过 Codex 只读复核；E2E-3 A–D 已 PASS（提交 `99db971`）；E2E-4 部署/回滚/DEGRADED 矩阵与 seeded 崩溃恢复 PASS，真实 SIGKILL 即时恢复与任意垃圾 PEM 校验 BLOCKED；Task 15 运维文档与 Release Checklist 已完成；14B 主机权限验收 BLOCKED（开发 VM 非专用可破坏环境、无快照/控制台证据且承载多项服务）；未连接生产 VPS，未修改 systemd、nftables、polkit 或防火墙；开发环境已迁移至自有 VM（见第 17 节）
+状态：Phase 1 实施计划已确认；Task 1（Go 进程骨架与可复现工具链）、Task 2（SQLite migrations 与事务边界）、Task 3（密钥、脱敏与审计基础）已完成并通过验收；Task 4（核心契约与 Xray gRPC 适配器）已验收通过，六项验收决议记录于 `docs/phase1/ARCHITECTURE_DESIGN.md` §5.4（版本门 fail-closed 待 P1.3、凭据漂移指纹待 P1.4）；Task 5（节点 mutation lease 与 fencing）已验收通过（提交 `ec9b0f0`）；Task 6（确定性 Xray Renderer 与 recovery revision store）已最终验收通过（提交 `b84195a`/`5c790ea`/`6d125ee`，真实 Xray v26.10.21 二进制验收已通过）；Task 7（期望用户、运行时操作与对账）已条件验收通过（提交 `8ac1f5a`/`7ca57cb`）；Task 8（epoch 感知流量账本与 gap 恢复）已条件验收通过（提交 `9aeb0d5`，三项核查修复见 `509305f`）；Task 9（进程控制与分层健康检查）已验收通过（提交 `2ae8221`），身份核查修复见 `2dc9ecf`（PID+boot_id+原始 ticks）；Task 10（完整配置发布与自动回滚）已验收通过（含专项核查修复 `da0a059`）；Task 11（认证、REST API、就绪探针与审计）已验收通过（含专项修复 `7e9e478`）；Task 12（启动恢复与后台 worker 监督）已验收通过（含专项修复 `736aeb9`）；Epoch 生命周期核查修复见 `15bc84e`；Task 13（Ubuntu 24.04 最小权限部署产物）已通过静态验收并完成只读专项核查（`b527def`：IPv6 闭环、preflight 严格匹配、ACL 边界文档、Epoch gap 可追溯），功能级 nft/polkit 测试按授权延后；Task 14 已拆分 14A/14B：14A 前置产品改动（可注入进程运行时、受控 RESTART_CORE_DROP_ALL、稳定 runtime 配置文件）已完成并通过单测，E2E-1（真实 NetDock/Xray 进程、Bootstrap、登录/注销、readiness、优雅关停）已 PASS，Runtime 一致性测试已通过；E2E-2（真实 Trojan/TLS 用户生命周期、REJECT_NEW、RESTART_CORE_DROP_ALL、运行时配置排除撤销凭据）功能 PASS；修复 drop-all 重启后 API 就绪竞态与候选文件 `.json` 扩展名问题，并按只读复核要求完成 E2E harness 进程安全整改（Registry 与注入 supervisor 统一使用完整 ProcessIdentity/pidfd，信号前复核 PID/exe/boot_id/start ticks/工作目录 argv 边界，身份不完整或变化时 fail-closed；Start/Adopt/Restart 均建立完整身份），最终阻塞项已修复；Task 14A E2E-2 功能与 E2E harness 进程安全均已通过 Codex 只读复核；E2E-3 A–D 已 PASS（提交 `99db971`）；E2E-4 部署/回滚/DEGRADED 矩阵与 seeded 崩溃恢复 PASS，真实 SIGKILL 即时恢复与任意垃圾 PEM 校验 BLOCKED；Task 15 运维文档与 Release Checklist 已完成；14B 主机权限验收 BLOCKED（开发 VM 非专用可破坏环境、无快照/控制台证据且承载多项服务）；未连接生产 VPS，未修改 systemd、nftables、polkit 或防火墙；开发环境已迁移至自有 VM（见第 17 节）;Phase 1.1 后端管理 API（入站管理、草稿/校验/Revision/回滚、运维恢复与系统状态、审计/流量报表、多管理员 RBAC、OpenAPI）已完成六个任务并通过单元/集成/真实 Xray E2E（提交 `da78328`/`5b708db`/`61873f1`/`ff16c6f`/`dce6f7c` 及文档提交；E2E Stage5 PASS）；真实 SIGKILL 后 deployment lease 即时接管与 TLS PEM/证书私钥配对预检已修复（提交 `bc4b489`，Stage4 真崩溃恢复 PASS）；Task 14B 仍为 VPS 上线前主机权限验收项，不阻塞 Phase 1.1 开发
 项目类型：自托管代理服务端管理平台
 
 ---
@@ -730,3 +730,22 @@ Phase 1 只开发 Go/Gin/SQLite 单机后端、CoreAdapter、XrayAdapter、用�
 4. 代码与配置不得依赖任何特定 VPS 的固定 IP、目录或证书；环境差异通过配置文件或环境变量管理，构建必须可在 Ubuntu 24.04 上复现。
 5. 本决策不改变技术选型、Phase 0/0.5 实测结论与 Phase 1 架构方案，也不修改历史实测报告。
 6. 原 VPS 上遗留的 `/root/netdock` 目录不再是项目事实来源；以当前 VM 上的项目目录为准。
+
+---
+
+## 18. Phase 1.1 后端管理 API 状态（2026-10-31）
+
+Phase 1.1 的目标是为 Phase 2 Web Console 提供完整、稳定、安全的管理 API，已完成：
+
+1. **入站管理**：Trojan/VLESS+TLS 入站的创建、编辑、删除；使用节点 mutation lease/fencing 与 desired generation 单次递增；`revision` 乐观并发；tag/监听唯一性；被用户凭证引用的入站禁止删除；TLS 仅接受受控引用（服务端 `tls_dir` 内的文件名），拒绝绝对路径、路径分隔符、点段与逃逸符号链接，并在写入前用 `tls.X509KeyPair` 校验证书/私钥配对。
+2. **配置与 Revision**：原始 Xray JSON 草稿的读取/保存（256 KiB 上限、UTF-8、单对象、唯一键、深度上限）；NetDock 语义校验（固定 `127.0.0.1:10085` 管理 API、HandlerService/StatsService、Trojan/VLESS+TLS、TLS 文件位于受控目录、tag/runtime key 唯一）与 pinned Xray `run -test` 校验；Revision 详情只返回元数据和脱敏摘要，绝不返回 `content_path`；指定历史 RELEASE Revision 的回滚创建新的受控 deployment，重新校验 digest 与 pinned Xray，保留 fencing、受控重启、分层健康检查、失败自动回滚与审计；回滚后 desired 用户或入站缺失时明确返回 `ACTIVE_WITH_DESIRED_DRIFT`。
+3. **恢复与操作接口**：手工重启固定 Xray 进程（固定注入的 ProcessController，不接受命令/unit/路径/endpoint；DEGRADED 与未完成 deployment 返回冲突；结果只有 `COMPLETED` 才表示观察到了运行中的进程，`UNKNOWN`/`FAILED` 返回 503）；手工全量 reconcile 返回权威报告；RETRYABLE/FAILED 用户操作可在目标 generation 未过期时重新入队，且不改变 desired generation；`/system/status` 分别报告 readiness、SQLite、核心进程/身份/版本/StatsService、deployment、流量 epoch/gap 与 worker 明细，无法观测的层保持 false 并给出通用原因，版本门按允许列表 fail-closed。
+4. **查询与报表**：审计日志支持 actor/action/resource/outcome/时间范围筛选与有界分页；流量时间序列与用户排行只聚合 append-only ledger，未知流量不估算、不补零；每个报表显式返回重叠 epoch 的 integrity/anomaly 与 traffic gaps（有截断标志）；CSV 导出包含 integrity/gap 列并对公式注入做前缀转义；所有查询都有数量、时间范围或分页上限。
+5. **多管理员与 RBAC**：迁移 `0006_admin_roles.sql` 增加 OWNER/ADMIN/VIEWER，默认 OWNER 使既有 bootstrap 管理员前向兼容；每次受保护请求从数据库解析管理员，角色变更立即生效；VIEWER 只读；ADMIN 可执行普通管理但不能访问 `/admins`；仅 OWNER 可创建、改角色、删除管理员；最后一个活跃 OWNER 不能删除或降级（单事务保护并有并发测试）；登录与 `/auth/me` 返回角色；管理员创建/改角色/删除均审计，响应和审计不含密码或哈希。
+6. **合同与验收**：`openapi/phase1.yaml` 覆盖全部实际路由并有路由一致性测试；新增 E2E Stage5（真实 pinned Xray）覆盖入站 CRUD、草稿 pinned 校验、发布、回滚、重启、reconcile、operation retry、RBAC、审计与流量报表。
+
+数据库迁移：`0005_config_drafts.sql`（每节点当前草稿）、`0006_admin_roles.sql`（管理员角色，默认 OWNER）。两者均为前向兼容，`0006` 通过“先应用 0001–0005、插入旧管理员、再应用 0006”的迁移前缀测试验证。
+
+安全边界：所有 mutation 仍要求 session、CSRF、RBAC、mutation lease/fencing 与审计；API/审计/错误/日志不返回密码、UUID 凭证、TLS 私钥、原始 JSON 或 session/CSRF token；HTTP 不能覆盖 `runtime/current.json` 或 active 文件；TLS 私钥只以受控路径引用；原始草稿仅 OWNER/ADMIN 可读。
+
+已知剩余项：Task 14B（宿主 systemd/nftables/polkit 权限）仍为 VPS 上线前验收；VLESS 现场 E2E、REALITY、订阅、多节点与 Phase 2 前端未实现；ShellCheck 在开发 VM 不可用；逻辑 reset 仍只有内部 `CycleService`。
