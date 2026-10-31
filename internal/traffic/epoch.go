@@ -52,7 +52,10 @@ func NewEpochManager(repo *Repository, logger *slog.Logger) (*EpochManager, erro
 // last sample attempt could not reach the core API.
 func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core.CoreProcessIdentity, orderlyPrevious, lastSampleFailed bool) (*Epoch, error) {
 	const op = "traffic.EpochManager.Observe"
-	known := identity.PID != 0 || !identity.StartedAt.IsZero() || identity.UptimeSeconds > 0
+	// A trustworthy identity needs both the PID and the process start time.
+	// Anything less cannot prove continuity or a restart, so it must never
+	// authorize a zero baseline.
+	known := identity.PID > 0 && !identity.StartedAt.IsZero()
 
 	var epoch *Epoch
 	err := database.WithImmediateTx(ctx, m.repo.db, func(tx *sql.Tx) error {
@@ -80,7 +83,24 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 			return nil
 
 		case open.PID == nil:
-			// First identity observation of a placeholder epoch.
+			// A counter-reset epoch has no provable process origin; it stays
+			// identity-less, and continuity is carried by its cursors.
+			if open.Reason == epochReasonCounterReset {
+				epoch = open
+				return nil
+			}
+			// First identity observation of a placeholder epoch. When the
+			// identity already owns a closed epoch, it cannot be recorded
+			// again (node/pid/start-time is unique); the cursors remain the
+			// continuity source.
+			exists, err := m.repo.epochIdentityExistsTx(ctx, tx, nodeID, identity.PID, identity.StartedAt.UnixMilli())
+			if err != nil {
+				return err
+			}
+			if exists {
+				epoch = open
+				return nil
+			}
 			if err := m.repo.fillEpochIdentityTx(ctx, tx, open, identity.PID, identity.StartedAt.UnixMilli(), identity.UptimeSeconds); err != nil {
 				return err
 			}

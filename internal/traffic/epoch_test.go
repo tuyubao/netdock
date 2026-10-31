@@ -236,10 +236,12 @@ func TestTakeoverBaselineIsNotCounted(t *testing.T) {
 	}
 }
 
-// TestCounterResetClosesTheEpochAndRestartsFromZero covers the counter
-// rollback rule: the old epoch closes INCOMPLETE/COUNTER_RESET with a gap,
-// a new epoch opens, and the current value counts from zero in it.
-func TestCounterResetClosesTheEpochAndRestartsFromZero(t *testing.T) {
+// TestCounterResetClosesTheEpochAndBaselinesConservatively covers the
+// counter rollback rule: the old epoch closes INCOMPLETE/COUNTER_RESET with
+// a gap, a replacement epoch opens, and the unprovable first value is
+// baselined with a zero delta instead of being claimed as recovered
+// traffic; the following sample counts normally from that baseline.
+func TestCounterResetClosesTheEpochAndBaselinesConservatively(t *testing.T) {
 	db := testDB(t)
 	insertNode(t, db, "node-1")
 	insertUser(t, db, "user-a")
@@ -251,22 +253,25 @@ func TestCounterResetClosesTheEpochAndRestartsFromZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Observe: %v", err)
 	}
+	if err := repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
 	if _, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
 		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 500},
 	}); err != nil {
 		t.Fatalf("ApplySample: %v", err)
 	}
 
-	// The counter went backwards: the process restarted and the counters
-	// reset without an observed identity change.
+	// The counter went backwards: the counter restarted, but neither the
+	// reset moment nor the new origin is proven.
 	result, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
 		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 30},
 	})
 	if err != nil {
 		t.Fatalf("ApplySample after reset: %v", err)
 	}
-	if len(result.LedgerEntries) != 1 || result.LedgerEntries[0].DeltaBytes != 30 {
-		t.Fatalf("ledger = %+v, want the 30 counted from zero in the new epoch", result.LedgerEntries)
+	if len(result.LedgerEntries) != 0 {
+		t.Fatalf("ledger = %+v, want no entry for the unprovable first value", result.LedgerEntries)
 	}
 	if result.NewEpoch == nil || result.NewEpoch.Reason != "COUNTER_RESET" {
 		t.Fatalf("NewEpoch = %+v, want a COUNTER_RESET epoch", result.NewEpoch)
@@ -281,6 +286,21 @@ func TestCounterResetClosesTheEpochAndRestartsFromZero(t *testing.T) {
 	}
 	if integrity != "INCOMPLETE" || anomaly != "COUNTER_RESET" {
 		t.Fatalf("old epoch = %s/%s, want INCOMPLETE/COUNTER_RESET", integrity, anomaly)
+	}
+
+	// The next sample counts from the conservative baseline.
+	next, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe after reset: %v", err)
+	}
+	result, err = repo.ApplySample(context.Background(), "node-1", next, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 80},
+	})
+	if err != nil {
+		t.Fatalf("post-reset ApplySample: %v", err)
+	}
+	if len(result.LedgerEntries) != 1 || result.LedgerEntries[0].DeltaBytes != 50 {
+		t.Fatalf("ledger = %+v, want the 50 delta after the baseline", result.LedgerEntries)
 	}
 }
 
@@ -446,3 +466,182 @@ func (discardHandler) Enabled(context.Context, slog.Level) bool  { return false 
 func (discardHandler) Handle(context.Context, slog.Record) error { return nil }
 func (discardHandler) WithAttrs([]slog.Attr) slog.Handler        { return discardHandler{} }
 func (discardHandler) WithGroup(string) slog.Handler             { return discardHandler{} }
+
+// TestLedgerIdempotencyKeyIncludesTheRuntimeKey pins the fix for the
+// cross-user de-duplication defect: two users with the same counter window
+// in the same epoch and direction must both be ledgered.
+func TestLedgerIdempotencyKeyIncludesTheRuntimeKey(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertUser(t, db, "user-b")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	insertCredential(t, db, "cred-b", "user-b", "nd:b")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	if _, err := manager.Observe(context.Background(), "node-1", identity(41), false, false); err != nil {
+		t.Fatalf("first Observe: %v", err)
+	}
+	epoch, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	result, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 500},
+		{RuntimeKey: "nd:b", Direction: core.DirectionUplink, Bytes: 500},
+	})
+	if err != nil {
+		t.Fatalf("ApplySample: %v", err)
+	}
+	if len(result.LedgerEntries) != 2 {
+		t.Fatalf("ledger entries = %d, want 2 (one per user with the same window)", len(result.LedgerEntries))
+	}
+	var rows, sum int
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&rows, &sum); err != nil {
+		t.Fatalf("count ledger: %v", err)
+	}
+	if rows != 2 || sum != 1000 {
+		t.Fatalf("ledger = %d rows / %d bytes, want 2 rows / 1000 bytes", rows, sum)
+	}
+}
+
+// TestPartialIdentityIsAmbiguousNotARestart pins the identity trust rule: a
+// probe that returns a PID without a start time cannot prove a process
+// restart, so no zero baseline may be assumed.
+func TestPartialIdentityIsAmbiguousNotARestart(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	epoch, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if err := repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 500},
+	}); err != nil {
+		t.Fatalf("ApplySample: %v", err)
+	}
+
+	// The probe lost the start time: the identity is not trustworthy.
+	partial := core.CoreProcessIdentity{PID: 42, UptimeSeconds: 2}
+	next, err := manager.Observe(context.Background(), "node-1", partial, false, false)
+	if err != nil {
+		t.Fatalf("partial Observe: %v", err)
+	}
+	if next.ID == epoch.ID {
+		t.Fatal("the partial identity kept the epoch open; continuity cannot be proven")
+	}
+	var anomaly string
+	if err := db.QueryRow(`SELECT COALESCE(anomaly_reason,'') FROM core_epochs WHERE id = ?`, epoch.ID).Scan(&anomaly); err != nil {
+		t.Fatalf("read old epoch: %v", err)
+	}
+	if anomaly != "IDENTITY_AMBIGUOUS" {
+		t.Fatalf("anomaly = %s, want IDENTITY_AMBIGUOUS", anomaly)
+	}
+
+	// The counter of the ambiguous epoch must not be counted from zero.
+	result, err := repo.ApplySample(context.Background(), "node-1", next, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 800},
+	})
+	if err != nil {
+		t.Fatalf("ApplySample under the ambiguous epoch: %v", err)
+	}
+	if len(result.LedgerEntries) != 0 {
+		t.Fatalf("ledger = %+v, want no zero-baseline entry without identity evidence", result.LedgerEntries)
+	}
+	if len(result.Gaps) != 1 {
+		t.Fatalf("gaps = %+v, want the unknown-baseline gap", result.Gaps)
+	}
+}
+
+// TestCounterResetDoesNotCountTheUnprovableFirstValue pins the reset rule:
+// the first value after a rollback has no provable window, so it must be a
+// gap-backed baseline, not a ledger delta, and other keys must not be
+// recounted from zero.
+func TestCounterResetDoesNotCountTheUnprovableFirstValue(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertUser(t, db, "user-b")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	insertCredential(t, db, "cred-b", "user-b", "nd:b")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	if _, err := manager.Observe(context.Background(), "node-1", identity(41), false, false); err != nil {
+		t.Fatalf("first Observe: %v", err)
+	}
+	epoch, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 500},
+		{RuntimeKey: "nd:b", Direction: core.DirectionUplink, Bytes: 500},
+	}); err != nil {
+		t.Fatalf("first ApplySample: %v", err)
+	}
+
+	// nd:a rolled back; nd:b kept growing. The rollback proves nd:a reset,
+	// but the first value of nd:a has no provable window, and nd:b must
+	// only pay its incremental delta.
+	result, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 30},
+		{RuntimeKey: "nd:b", Direction: core.DirectionUplink, Bytes: 600},
+	})
+	if err != nil {
+		t.Fatalf("ApplySample after reset: %v", err)
+	}
+	if result.NewEpoch == nil || result.NewEpoch.Reason != "COUNTER_RESET" {
+		t.Fatalf("NewEpoch = %+v, want COUNTER_RESET", result.NewEpoch)
+	}
+	if len(result.Gaps) != 1 || result.Gaps[0].RuntimeKey == nil || *result.Gaps[0].RuntimeKey != "nd:a" {
+		t.Fatalf("gaps = %+v, want one gap for nd:a", result.Gaps)
+	}
+	for _, entry := range result.LedgerEntries {
+		if entry.DeltaBytes == 30 {
+			t.Fatalf("ledger = %+v, the unprovable first value was counted", result.LedgerEntries)
+		}
+		if entry.DeltaBytes == 600 {
+			t.Fatalf("ledger = %+v, nd:b was recounted from zero", result.LedgerEntries)
+		}
+	}
+	var deltaA, deltaB int
+	if err := db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN runtime_key='nd:a' THEN delta_bytes END),0),
+		COALESCE(SUM(CASE WHEN runtime_key='nd:b' THEN delta_bytes END),0)
+		FROM usage_ledger l JOIN user_credentials c ON c.id = l.credential_id`).Scan(&deltaA, &deltaB); err != nil {
+		t.Fatalf("sum ledger: %v", err)
+	}
+	// nd:a keeps its provable pre-reset 500 and never counts the 30.
+	if deltaA != 500 {
+		t.Fatalf("nd:a ledgered %d bytes, want only the provable pre-reset 500", deltaA)
+	}
+	// nd:b keeps its 500 and adds only the incremental 100.
+	if deltaB != 600 {
+		t.Fatalf("nd:b ledgered %d bytes, want 500 + 100 (never recounted)", deltaB)
+	}
+
+	// The next sample counts the post-baseline delta of nd:a.
+	next, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe after reset: %v", err)
+	}
+	result, err = repo.ApplySample(context.Background(), "node-1", next, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 80},
+	})
+	if err != nil {
+		t.Fatalf("post-reset ApplySample: %v", err)
+	}
+	if len(result.LedgerEntries) != 1 || result.LedgerEntries[0].DeltaBytes != 50 {
+		t.Fatalf("ledger = %+v, want the 50 delta after the baseline", result.LedgerEntries)
+	}
+}

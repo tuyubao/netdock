@@ -138,6 +138,19 @@ func (r *Repository) insertEpochTx(ctx context.Context, tx *sql.Tx, nodeID, reas
 	return epoch, nil
 }
 
+// epochIdentityExistsTx reports whether an epoch already records this
+// process identity (the node/pid/start-time triple is unique).
+func (r *Repository) epochIdentityExistsTx(ctx context.Context, tx *sql.Tx, nodeID string, pid int, processStartedMs int64) (bool, error) {
+	var count int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM core_epochs
+		WHERE node_id = ? AND pid = ? AND process_started_ms = ?`,
+		nodeID, pid, processStartedMs).Scan(&count); err != nil {
+		return false, core.NewErrorf(core.ErrUnavailable, "traffic.Repository.epochIdentityExists", "read epoch identity: %v", err)
+	}
+	return count > 0, nil
+}
+
 // fillEpochIdentityTx records the first observed identity of an epoch.
 func (r *Repository) fillEpochIdentityTx(ctx context.Context, tx *sql.Tx, epoch *Epoch, pid int, processStartedMs int64, uptime uint32) error {
 	if _, err := tx.ExecContext(ctx, `
@@ -276,11 +289,12 @@ func (r *Repository) upsertCursorTx(ctx context.Context, tx *sql.Tx, nodeID, epo
 	return nil
 }
 
-// insertLedgerTx inserts one immutable ledger entry. The idempotency key is
-// the hash of the whole window: a replayed window conflicts and is
-// silently skipped.
-func (r *Repository) insertLedgerTx(ctx context.Context, tx *sql.Tx, nodeID, userID, credentialID, epochID string, direction core.Direction, delta, before, after int64) (bool, error) {
-	key := ledgerIdempotencyKey(nodeID, epochID, string(direction), before, after)
+// insertLedgerTx inserts one immutable ledger entry. The idempotency key
+// hashes the whole window including the runtime key: two users that happen
+// to share a counter window are distinct entries, while a replayed window
+// for the same user is silently skipped.
+func (r *Repository) insertLedgerTx(ctx context.Context, tx *sql.Tx, nodeID, userID, credentialID, epochID, runtimeKey string, direction core.Direction, delta, before, after int64) (bool, error) {
+	key := ledgerIdempotencyKey(nodeID, epochID, runtimeKey, string(direction), before, after)
 	result, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO usage_ledger
 			(id, node_id, user_id, credential_id, core_epoch_id, direction,
@@ -299,19 +313,35 @@ func (r *Repository) insertLedgerTx(ctx context.Context, tx *sql.Tx, nodeID, use
 	return affected == 1, nil
 }
 
-// ledgerIdempotencyKey hashes the whole window.
-func ledgerIdempotencyKey(nodeID, epochID, direction string, before, after int64) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%d", nodeID, epochID, direction, before, after)))
+// ledgerIdempotencyKey hashes the whole window and the counter identity.
+// The runtime key is part of the key: without it, two users with the same
+// counter window in the same epoch and direction would collide and one of
+// them would be silently dropped.
+func ledgerIdempotencyKey(nodeID, epochID, runtimeKey, direction string, before, after int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%d|%d", nodeID, epochID, runtimeKey, direction, before, after)))
 	return hex.EncodeToString(sum[:])
+}
+
+// sampleItem is one counter of a sample with its resolved identity.
+type sampleItem struct {
+	counter      core.UserCounter
+	userID       string
+	credentialID string
+	after        int64
+	cursor       *cursorRow
 }
 
 // ApplySample applies one counter snapshot to the ledger in a single
 // IMMEDIATE transaction: every cursor, ledger entry, gap and the
 // last_sampled_at_ms timestamp commit together or not at all.
 //
-// A counter that went backwards is a reset: the old epoch closes
-// INCOMPLETE/COUNTER_RESET with a gap, a new epoch opens, and the current
-// value counts from zero in it.
+// A counter that went backwards proves that its counter restarted, but not
+// when or from which origin. The sample therefore closes the old epoch
+// INCOMPLETE/COUNTER_RESET, records the gap, opens a replacement epoch,
+// carries the untouched cursors into it (so no other key is recounted from
+// zero), and baselines the reset key at its current value with a zero
+// delta: the unprovable first value never enters the ledger. Subsequent
+// samples count normally from that baseline.
 func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoch, counters []core.UserCounter) (ApplyResult, error) {
 	var result ApplyResult
 	err := database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
@@ -321,15 +351,17 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 		if err != nil {
 			return err
 		}
-		if current == nil || current.ID != epoch.ID {
-			// The epoch was closed concurrently; retry with the current
-			// one instead of writing into a closed epoch.
-			epoch = current
-		}
-		if epoch == nil {
+		if current == nil {
 			return core.NewErrorf(core.ErrUnavailable, "traffic.Repository.ApplySample", "no open epoch for node %q", nodeID)
 		}
+		if current.ID != epoch.ID {
+			epoch = current
+		}
 
+		// Phase 1: resolve every counter and detect rollbacks before any
+		// epoch transition, so one sample cannot open a chain of epochs.
+		var items []sampleItem
+		rollbackKeys := map[string]bool{}
 		for _, counter := range counters {
 			if counter.RuntimeKey == "" {
 				continue
@@ -352,104 +384,146 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 				})
 				continue
 			}
-
 			cursor, err := r.findCursorTx(ctx, tx, nodeID, epoch.ID, counter.RuntimeKey, counter.Direction)
 			if err != nil {
 				return err
 			}
 			after := int64(counter.Bytes)
+			if cursor != nil && after < cursor.last {
+				rollbackKeys[counter.RuntimeKey] = true
+			}
+			items = append(items, sampleItem{
+				counter: counter, userID: userID, credentialID: credentialID,
+				after: after, cursor: cursor,
+			})
+		}
 
-			switch {
-			case cursor == nil && (epoch.Reason == epochReasonStart || epoch.Reason == epochReasonRestart || epoch.Reason == epochReasonCounterReset):
-				// A fresh process counts from zero for every user.
-				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, counter.RuntimeKey, counter.Direction, after, BaselineKnownZeroNewEpoch); err != nil {
+		// Phase 2: rollback handling. The old epoch closes exactly once,
+		// one gap is recorded per reset key, the untouched cursors move to
+		// the replacement epoch, and the reset keys keep no cursor so their
+		// first value is baselined conservatively below.
+		if len(rollbackKeys) > 0 {
+			if err := r.closeEpochTx(ctx, tx, epoch, epochIntegrityIncomplete, anomalyCounterReset); err != nil {
+				return err
+			}
+			since := epoch.OpenedAtMs
+			if epoch.IncompleteSinceMs != nil {
+				since = *epoch.IncompleteSinceMs
+			}
+			for key := range rollbackKeys {
+				for _, item := range items {
+					if item.counter.RuntimeKey != key || item.cursor == nil || item.after >= item.cursor.last {
+						continue
+					}
+					last := item.cursor.last
+					if err := r.recordGapTx(ctx, tx, nodeID, epoch.ID, gapReasonCounterReset,
+						&item.counter.RuntimeKey, since, &last,
+						`{"note":"counter went backwards; the first value after the reset has no provable window"}`); err != nil {
+						return err
+					}
+					result.Gaps = append(result.Gaps, Gap{
+						NodeID: nodeID, EpochID: epoch.ID, RuntimeKey: &item.counter.RuntimeKey,
+						Reason: gapReasonCounterReset, StartedAtMs: since, LastKnownCounter: &last,
+					})
+					break
+				}
+			}
+			replacement, err := r.insertEpochTx(ctx, tx, nodeID, epochReasonCounterReset, nil, nil, nil)
+			if err != nil {
+				return err
+			}
+			result.NewEpoch = replacement
+			for _, item := range items {
+				if item.cursor == nil || rollbackKeys[item.counter.RuntimeKey] {
+					continue
+				}
+				if err := r.upsertCursorTx(ctx, tx, nodeID, replacement.ID, item.counter.RuntimeKey,
+					item.counter.Direction, item.cursor.last, BaselineContinuous); err != nil {
 					return err
 				}
-				inserted, err := r.insertLedgerTx(ctx, tx, nodeID, userID, credentialID, epoch.ID, counter.Direction, after, 0, after)
+			}
+			epoch = replacement
+		}
+
+		// Phase 3: apply every counter against the (possibly replaced)
+		// epoch. Only identity-proven new processes count from zero.
+		for _, item := range items {
+			key := item.counter.RuntimeKey
+			cursor, err := r.findCursorTx(ctx, tx, nodeID, epoch.ID, key, item.counter.Direction)
+			if err != nil {
+				return err
+			}
+			after := item.after
+			switch {
+			case cursor == nil && identityProvenNewEpoch(epoch):
+				// A new process is proven by the observed identity change:
+				// its counters start at zero and the whole value is new.
+				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, key, item.counter.Direction, after, BaselineKnownZeroNewEpoch); err != nil {
+					return err
+				}
+				inserted, err := r.insertLedgerTx(ctx, tx, nodeID, item.userID, item.credentialID, epoch.ID, key, item.counter.Direction, after, 0, after)
 				if err != nil {
 					return err
 				}
 				if inserted {
 					result.LedgerEntries = append(result.LedgerEntries, LedgerEntry{
-						NodeID: nodeID, UserID: userID, CredentialID: credentialID, EpochID: epoch.ID,
-						Direction: counter.Direction, DeltaBytes: after, CounterBefore: 0, CounterAfter: after,
+						NodeID: nodeID, UserID: item.userID, CredentialID: item.credentialID, EpochID: epoch.ID,
+						Direction: item.counter.Direction, DeltaBytes: after, CounterBefore: 0, CounterAfter: after,
 					})
 				}
 
 			case cursor == nil:
-				// Unknown history: baseline at the current value, record
-				// the gap, count nothing.
-				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, counter.RuntimeKey, counter.Direction, after, BaselineUnknownTakeover); err != nil {
+				// No trustworthy zero origin: baseline at the current value
+				// and record the gap. A reset key already has its gap from
+				// phase 2, so it is not duplicated.
+				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, key, item.counter.Direction, after, BaselineUnknownTakeover); err != nil {
 					return err
 				}
-				if err := r.recordGapTx(ctx, tx, nodeID, epoch.ID, gapReasonUnknownTakeover,
-					&counter.RuntimeKey, epoch.OpenedAtMs, int64Ptr(after),
-					`{"note":"takeover baseline; traffic before the first observation is not counted"}`); err != nil {
-					return err
-				}
-				result.Gaps = append(result.Gaps, Gap{
-					NodeID: nodeID, EpochID: epoch.ID, RuntimeKey: &counter.RuntimeKey,
-					Reason: gapReasonUnknownTakeover, StartedAtMs: epoch.OpenedAtMs, LastKnownCounter: int64Ptr(after),
-				})
-
-			case after < cursor.last:
-				// Counter rollback: the process restarted without an
-				// observed identity change. Close the old epoch, open a
-				// COUNTER_RESET one and count the current value from zero.
-				if err := r.closeEpochTx(ctx, tx, epoch, epochIntegrityIncomplete, anomalyCounterReset); err != nil {
-					return err
-				}
-				since := epoch.OpenedAtMs
-				if epoch.IncompleteSinceMs != nil {
-					since = *epoch.IncompleteSinceMs
-				}
-				if err := r.recordGapTx(ctx, tx, nodeID, epoch.ID, gapReasonCounterReset,
-					&counter.RuntimeKey, since, int64Ptr(cursor.last),
-					`{"note":"counter went backwards; the new process value counts from zero"}`); err != nil {
-					return err
-				}
-				result.Gaps = append(result.Gaps, Gap{
-					NodeID: nodeID, EpochID: epoch.ID, RuntimeKey: &counter.RuntimeKey,
-					Reason: gapReasonCounterReset, StartedAtMs: since, LastKnownCounter: int64Ptr(cursor.last),
-				})
-				// The counter rollback disproves the recorded identity: the
-				// replacement epoch opens without one (NULLs are distinct
-				// under the node/pid/start-time uniqueness constraint).
-				replacement, err := r.insertEpochTx(ctx, tx, nodeID, epochReasonCounterReset, nil, nil, nil)
-				if err != nil {
-					return err
-				}
-				result.NewEpoch = replacement
-				epoch = replacement
-				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, counter.RuntimeKey, counter.Direction, after, BaselineKnownZeroNewEpoch); err != nil {
-					return err
-				}
-				inserted, err := r.insertLedgerTx(ctx, tx, nodeID, userID, credentialID, epoch.ID, counter.Direction, after, 0, after)
-				if err != nil {
-					return err
-				}
-				if inserted {
-					result.LedgerEntries = append(result.LedgerEntries, LedgerEntry{
-						NodeID: nodeID, UserID: userID, CredentialID: credentialID, EpochID: epoch.ID,
-						Direction: counter.Direction, DeltaBytes: after, CounterBefore: 0, CounterAfter: after,
+				if !rollbackKeys[key] {
+					if err := r.recordGapTx(ctx, tx, nodeID, epoch.ID, gapReasonUnknownTakeover,
+						&item.counter.RuntimeKey, epoch.OpenedAtMs, int64Ptr(after),
+						`{"note":"takeover baseline; the traffic before the first observation is not counted"}`); err != nil {
+						return err
+					}
+					result.Gaps = append(result.Gaps, Gap{
+						NodeID: nodeID, EpochID: epoch.ID, RuntimeKey: &item.counter.RuntimeKey,
+						Reason: gapReasonUnknownTakeover, StartedAtMs: epoch.OpenedAtMs, LastKnownCounter: int64Ptr(after),
 					})
 				}
+
+			case after < cursor.last:
+				// A rollback on a key that was not part of the sample's
+				// reset detection (for example a carried cursor): baseline
+				// conservatively instead of trusting an unproven origin.
+				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, key, item.counter.Direction, after, BaselineUnknownTakeover); err != nil {
+					return err
+				}
+				last := cursor.last
+				if err := r.recordGapTx(ctx, tx, nodeID, epoch.ID, gapReasonCounterReset,
+					&item.counter.RuntimeKey, epoch.OpenedAtMs, &last,
+					`{"note":"counter went backwards without a provable origin"}`); err != nil {
+					return err
+				}
+				result.Gaps = append(result.Gaps, Gap{
+					NodeID: nodeID, EpochID: epoch.ID, RuntimeKey: &item.counter.RuntimeKey,
+					Reason: gapReasonCounterReset, StartedAtMs: epoch.OpenedAtMs, LastKnownCounter: &last,
+				})
 
 			default:
 				// Continuous: delta against the persisted cursor.
 				delta := after - cursor.last
-				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, counter.RuntimeKey, counter.Direction, after, cursor.kind); err != nil {
+				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, key, item.counter.Direction, after, cursor.kind); err != nil {
 					return err
 				}
 				if delta > 0 {
-					inserted, err := r.insertLedgerTx(ctx, tx, nodeID, userID, credentialID, epoch.ID, counter.Direction, delta, cursor.last, after)
+					inserted, err := r.insertLedgerTx(ctx, tx, nodeID, item.userID, item.credentialID, epoch.ID, key, item.counter.Direction, delta, cursor.last, after)
 					if err != nil {
 						return err
 					}
 					if inserted {
 						result.LedgerEntries = append(result.LedgerEntries, LedgerEntry{
-							NodeID: nodeID, UserID: userID, CredentialID: credentialID, EpochID: epoch.ID,
-							Direction: counter.Direction, DeltaBytes: delta, CounterBefore: cursor.last, CounterAfter: after,
+							NodeID: nodeID, UserID: item.userID, CredentialID: item.credentialID, EpochID: epoch.ID,
+							Direction: item.counter.Direction, DeltaBytes: delta, CounterBefore: cursor.last, CounterAfter: after,
 						})
 					}
 				}
@@ -461,9 +535,8 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `
-			UPDATE core_epochs SET last_sampled_at_ms = `+dbNow+` WHERE id = ?`, epoch.ID)
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE core_epochs SET last_sampled_at_ms = `+dbNow+` WHERE id = ?`, epoch.ID); err != nil {
 			return core.NewErrorf(core.ErrUnavailable, "traffic.Repository.ApplySample", "update last sample: %v", err)
 		}
 		return nil
@@ -472,6 +545,13 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 		return ApplyResult{}, err
 	}
 	return result, nil
+}
+
+// identityProvenNewEpoch reports whether the epoch was opened because a
+// full process identity was observed to be new. Only then may counters
+// start from zero without further evidence.
+func identityProvenNewEpoch(epoch *Epoch) bool {
+	return epoch.Reason == epochReasonStart || epoch.Reason == epochReasonRestart
 }
 
 // RecordGap records a gap outside a sample transaction (for sampling
