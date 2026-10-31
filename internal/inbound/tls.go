@@ -99,6 +99,52 @@ func (r *TLSResolver) Resolve(ref TLSRef) (ResolvedTLS, error) {
 	return ResolvedTLS{CertificateFile: certPath, KeyFile: keyPath, Ref: ref}, nil
 }
 
+// ValidatePair proves that an absolute certificate/key pair is a readable,
+// matching pair inside the configured TLS directory. Raw Xray JSON drafts use
+// file paths rather than references; the draft validator uses this method so
+// those paths remain inside the same controlled directory.
+func (r *TLSResolver) ValidatePair(certificatePath, keyPath string) error {
+	certPath, err := r.resolveAbsolute(certificatePath)
+	if err != nil {
+		return err
+	}
+	keyPath, err = r.resolveAbsolute(keyPath)
+	if err != nil {
+		return err
+	}
+	certPEM, err := readTLSFile(certPath)
+	if err != nil {
+		return err
+	}
+	keyPEM, err := readTLSFile(keyPath)
+	if err != nil {
+		return err
+	}
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		return core.NewError(core.ErrInvalidArgument, "inbound.TLSResolver.ValidatePair",
+			"the TLS certificate and private key are not a valid matching pair")
+	}
+	return nil
+}
+
+func (r *TLSResolver) resolveAbsolute(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", core.NewError(core.ErrInvalidArgument, "inbound.TLSResolver.resolveAbsolute",
+			"a TLS file path must be absolute and inside the TLS directory")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || filepath.Dir(resolved) != r.dir {
+		return "", core.NewError(core.ErrInvalidArgument, "inbound.TLSResolver.resolveAbsolute",
+			"a TLS file path resolves outside the TLS directory")
+	}
+	info, err := os.Lstat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", core.NewError(core.ErrInvalidArgument, "inbound.TLSResolver.resolveAbsolute",
+			"a TLS file path does not name a regular file")
+	}
+	return resolved, nil
+}
+
 // pathFor maps one reference name to a regular file inside the TLS directory.
 func (r *TLSResolver) pathFor(name string) (string, error) {
 	if !tlsRefPattern.MatchString(name) {

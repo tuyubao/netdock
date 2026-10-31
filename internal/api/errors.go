@@ -57,6 +57,10 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "DEPLOYMENT_IN_PROGRESS", "another deployment is in progress"
 	case errors.Is(err, deployment.ErrActiveHashMismatch):
 		status, code, message = http.StatusConflict, "ACTIVE_HASH_MISMATCH", "the active configuration changed"
+	case errors.Is(err, deployment.ErrInvalidRollbackRevision):
+		status, code, message = http.StatusConflict, "INVALID_ROLLBACK_REVISION", "the selected revision is not a release of this node"
+	case errors.Is(err, deployment.ErrRollbackToActive):
+		status, code, message = http.StatusConflict, "ROLLBACK_TO_ACTIVE", "the selected revision is already active"
 	case errors.Is(err, deployment.ErrNoRollbackRevision),
 		errors.Is(err, deployment.ErrUnknownActiveContent),
 		errors.Is(err, deployment.ErrInvalidTransition),

@@ -114,6 +114,20 @@ type Deployment struct {
 	ErrorMessage string
 }
 
+// RollbackRequest asks the service to deploy a selected historical RELEASE
+// revision as a new controlled deployment.
+type RollbackRequest struct {
+	// NodeID is the target node.
+	NodeID string
+	// RevisionID is the RELEASE revision to activate. It must belong to the
+	// node and its content must verify against its recorded digest.
+	RevisionID string
+	// ExpectedActiveHash pins the active file hash the caller observed.
+	ExpectedActiveHash string
+	// RequestID correlates the audit records with the caller.
+	RequestID string
+}
+
 // Request asks the service to publish the current desired state.
 type Request struct {
 	// NodeID is the target node.
@@ -143,6 +157,12 @@ var (
 	// ErrOwnershipLost marks a worker that lost the node or the active
 	// revision to a newer owner.
 	ErrOwnershipLost = errors.New("deployment: ownership lost")
+	// ErrInvalidRollbackRevision marks a selected revision that is not a
+	// RELEASE revision of the target node.
+	ErrInvalidRollbackRevision = errors.New("deployment: the selected revision is not a release of this node")
+	// ErrRollbackToActive marks a rollback that selects the already active
+	// revision; it would only restart the core without changing content.
+	ErrRollbackToActive = errors.New("deployment: the selected revision is already active")
 )
 
 // audit actions.

@@ -68,6 +68,7 @@ type App struct {
 	reconciler  *user.Reconciler
 	checkpoint  *config.Checkpointer
 	deployments *deployment.Service
+	drafts      *config.DraftService
 	adapter     *xray.Adapter
 	supervisor  *Supervisor
 	engine      *gin.Engine
@@ -267,6 +268,16 @@ func (a *App) composeStep(ctx context.Context) error {
 			return err
 		}
 	}
+	var draftValidator config.Validator
+	if validator != nil {
+		draftValidator = validator
+	}
+	a.drafts, err = config.NewDraftService(config.DraftServiceConfig{
+		DB: a.db, Validator: draftValidator, TLS: tlsResolver,
+	})
+	if err != nil {
+		return err
+	}
 	if a.adapter != nil && a.checkpoint != nil {
 		a.worker, err = user.NewOperationWorker(user.WorkerConfig{
 			DB: a.db, Repo: a.users, Coordinator: a.coord, Gate: a.deployRepo,
@@ -328,13 +339,15 @@ func (a *App) composeStep(ctx context.Context) error {
 	}
 	gate := &ReadinessGate{State: a.state, Ping: a.db.PingContext, Base: base}
 	var deployer api.Deployer = unavailableDeployer{}
+	var rollbacker api.Rollbacker = unavailableRollbacker{}
 	if a.deployments != nil {
 		deployer = a.deployments
+		rollbacker = a.deployments
 	}
 	engine, err := api.NewRouter(api.RouterConfig{
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
-		Deployer: deployer, DeploymentQuery: a.deployRepo,
-		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db),
+		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
+		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, Audits: audits, Logger: a.logger,
 	})
@@ -354,6 +367,16 @@ type unavailableDeployer struct{}
 func (unavailableDeployer) Publish(context.Context, deployment.Request) (*deployment.Deployment, error) {
 	return nil, core.NewError(core.ErrUnavailable, "bootstrap.unavailableDeployer",
 		"the deployment service is not available: the Xray binary is not configured")
+}
+
+// unavailableRollbacker keeps the management API composed while the
+// deployment service cannot exist. A rollback request gets a truthful
+// unavailable error; nothing is written.
+type unavailableRollbacker struct{}
+
+func (unavailableRollbacker) Rollback(context.Context, deployment.RollbackRequest) (*deployment.Deployment, error) {
+	return nil, core.NewError(core.ErrUnavailable, "bootstrap.unavailableRollbacker",
+		"the rollback service is not available: the Xray binary is not configured")
 }
 
 // buildSupervisor composes the supervised workers. The session cleaner always

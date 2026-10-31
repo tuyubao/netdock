@@ -17,11 +17,12 @@ import (
 
 // expectedTables lists the reviewed tables of the Phase 1 logical DDL
 // (docs/phase1/ARCHITECTURE_DESIGN.md section 4.2) plus the approved Task 11
-// admin_sessions table.
+// admin_sessions table and the Phase 1.1 config_drafts table.
 var expectedTables = []string{
 	"admin_sessions",
 	"admins",
 	"audit_logs",
+	"config_drafts",
 	"config_revisions",
 	"core_epochs",
 	"deployment_checks",

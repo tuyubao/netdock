@@ -92,6 +92,9 @@ type apiEnv struct {
 	deployer   *fakeDeployer
 	inboundSvc *inbound.Service
 	tlsDir     string
+	store      *config.Store
+	drafts     *config.DraftService
+	rollbacker *fakeRollbacker
 	adminName  string
 	password   string
 }
@@ -165,10 +168,20 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	if err != nil {
 		t.Fatalf("inbound.NewService: %v", err)
 	}
+	drafts, err := config.NewDraftService(config.DraftServiceConfig{
+		DB: db, Validator: &apiDraftValidator{valid: true}, TLS: apiTLSPair{},
+	})
+	if err != nil {
+		t.Fatalf("config.NewDraftService: %v", err)
+	}
+	rollbacker := &fakeRollbacker{dep: &deployment.Deployment{
+		ID: "rollback-1", NodeID: "node-1", CandidateRevisionID: "rev-1", State: deployment.StateActive,
+	}}
 	engine, err := NewRouter(RouterConfig{
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
 		Store: store, Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
+		Drafts: drafts, Rollbacker: rollbacker,
 		Admins: adminRepo, Sessions: sessions, Limiter: auth.NewLoginLimiter(5, time.Minute),
 		Readiness: readiness, Audits: audit.NewRepository(db, secret.NewRedactor()),
 		AllowInsecureCookies: true,
@@ -177,8 +190,8 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		t.Fatalf("NewRouter: %v", err)
 	}
 	return &apiEnv{db: db, engine: engine, userRepo: userRepo, readiness: readiness,
-		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir,
-		adminName: username, password: password}
+		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir, store: store,
+		drafts: drafts, rollbacker: rollbacker, adminName: username, password: password}
 }
 
 // writeAPITestCertificate creates a throwaway pair for inbound API tests.

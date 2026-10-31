@@ -468,6 +468,122 @@ func (s *Store) MarkReleaseActive(ctx context.Context, lease *coordination.Lease
 	})
 }
 
+// ActiveRelease returns the currently ACTIVE RELEASE revision of a node, or
+// nil when the node has no active release. It filters by state: the newest
+// revision by generation may be SUPERSEDED after a rollback.
+func (s *Store) ActiveRelease(ctx context.Context, nodeID string) (*Revision, error) {
+	const op = "config.Store.ActiveRelease"
+	var revision Revision
+	var kind, state string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, node_id, generation, kind, state, content_path, content_sha256, created_at_ms
+		FROM config_revisions
+		WHERE node_id = ? AND kind = 'RELEASE' AND state = 'ACTIVE'
+		ORDER BY created_at_ms DESC LIMIT 1`, nodeID).Scan(
+		&revision.ID, &revision.NodeID, &revision.Generation, &kind, &state,
+		&revision.ContentPath, &revision.ContentSHA256, &revision.CreatedAtMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read the active release: %v", err)
+	}
+	revision.Kind = Kind(kind)
+	revision.State = State(state)
+	return &revision, nil
+}
+
+// ActivateExistingRevision publishes an already recorded RELEASE revision as
+// the active configuration. It is the rollback primitive: the selected file
+// is verified against its digest, the active and runtime files are replaced
+// atomically, the previous active release is superseded and the node pointer
+// is updated inside one fenced IMMEDIATE transaction.
+//
+// It never creates or modifies revision content; rollback MUST NOT synthesize
+// a new revision row because the (node, generation, kind) contract belongs to
+// the renderer.
+func (s *Store) ActivateExistingRevision(ctx context.Context, lease *coordination.Lease, revision *Revision) (*Revision, *Revision, error) {
+	const op = "config.Store.ActivateExistingRevision"
+	if lease == nil || revision == nil {
+		return nil, nil, core.NewError(core.ErrInvalidArgument, op, "lease and revision are required")
+	}
+	if revision.NodeID != lease.NodeID {
+		return nil, nil, core.NewErrorf(core.ErrInvalidArgument, op, "the revision belongs to another node")
+	}
+	if revision.Kind != KindRelease {
+		return nil, nil, core.NewErrorf(core.ErrInvalidArgument, op, "only a RELEASE revision can be activated")
+	}
+	if revision.State == StateRejected {
+		return nil, nil, core.NewErrorf(core.ErrInvalidArgument, op, "a rejected revision cannot be activated")
+	}
+	digest, err := digestFile(revision.ContentPath)
+	if err != nil {
+		return nil, nil, core.NewErrorf(core.ErrUnavailable, op, "read the rollback revision: %v", err)
+	}
+	if digest != revision.ContentSHA256 {
+		return nil, nil, core.NewError(core.ErrUnavailable, op,
+			"the rollback revision does not match its recorded digest")
+	}
+
+	var activated, previous *Revision
+	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
+		generation, err := generationTx(ctx, tx, revision.NodeID)
+		if err != nil {
+			return err
+		}
+		if err := lease.AssertCurrent(tx, generation); err != nil {
+			return err
+		}
+		current, err := revisionTx(ctx, tx, revision.ID)
+		if err != nil {
+			return err
+		}
+		if current.NodeID != lease.NodeID || current.Kind != KindRelease {
+			return core.NewErrorf(core.ErrInvalidArgument, op, "the revision changed identity")
+		}
+		if current.State == StateRejected {
+			return core.NewErrorf(core.ErrInvalidArgument, op, "a rejected revision cannot be activated")
+		}
+		previous, err = findActiveReleaseTx(ctx, tx, current.NodeID, current.ID)
+		if err != nil {
+			return err
+		}
+		if err := s.writeActiveFile(current.NodeID, current.ContentPath); err != nil {
+			return err
+		}
+		if err := s.writeRuntimeFile(current.NodeID, current.ContentPath); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE config_revisions SET state = 'SUPERSEDED'
+			WHERE node_id = ? AND kind = 'RELEASE' AND state = 'ACTIVE' AND id <> ?`,
+			current.NodeID, current.ID); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "supersede the previous revision: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE config_revisions SET state = 'ACTIVE' WHERE id = ?`, current.ID); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "activate the revision: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE nodes SET active_revision_id = ?, updated_at_ms = `+dbNow+` WHERE id = ?`,
+			current.ID, current.NodeID); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "update the node active revision: %v", err)
+		}
+		if s.testHookBeforeCommit != nil {
+			if err := s.testHookBeforeCommit(); err != nil {
+				return err
+			}
+		}
+		current.State = StateActive
+		activated = current
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return activated, previous, nil
+}
+
 // FindReleaseRevision returns the RELEASE revision of a node and
 // generation, or nil. Publication is idempotent per generation: the
 // renderer is deterministic, so a replayed publish must reuse the revision

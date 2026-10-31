@@ -95,6 +95,18 @@ var AllowedDetailKeys = map[string]bool{
 	"idempotency_key": true,
 	"runtime_key":     true,
 	"core_epoch":      true,
+	"inbound_id":      true,
+	"revision_id":     true,
+	"deployment_id":   true,
+
+	// Phase 1.1 resource descriptions. They are identifiers or counts only.
+	"tag":            true,
+	"protocol":       true,
+	"revision":       true,
+	"state":          true,
+	"content_sha256": true,
+	"size_bytes":     true,
+	"operation_id":   true,
 
 	// Counters and versions.
 	"count":         true,

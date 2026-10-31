@@ -31,6 +31,11 @@ type Deployer interface {
 	Publish(ctx context.Context, req deployment.Request) (*deployment.Deployment, error)
 }
 
+// Rollbacker deploys a selected historical RELEASE revision.
+type Rollbacker interface {
+	Rollback(ctx context.Context, req deployment.RollbackRequest) (*deployment.Deployment, error)
+}
+
 // RouterConfig wires the API to application services. Every dependency is
 // required; a missing one would silently disable a security or truthfulness
 // control.
@@ -40,9 +45,11 @@ type RouterConfig struct {
 	Traffic         *traffic.Repository
 	Store           *config.Store
 	Deployer        Deployer
+	Rollbacker      Rollbacker
 	DeploymentQuery *deployment.Repository
 	Inbounds        InboundMutations
 	InboundQuery    InboundQueries
+	Drafts          *config.DraftService
 	Admins          *auth.AdminRepository
 	Sessions        *auth.SessionManager
 	Limiter         *auth.LoginLimiter
@@ -72,12 +79,16 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: revision store is required")
 	case cfg.Deployer == nil:
 		return nil, errors.New("api: deployment service is required")
+	case cfg.Rollbacker == nil:
+		return nil, errors.New("api: rollback service is required")
 	case cfg.DeploymentQuery == nil:
 		return nil, errors.New("api: deployment query is required")
 	case cfg.Inbounds == nil:
 		return nil, errors.New("api: inbound service is required")
 	case cfg.InboundQuery == nil:
 		return nil, errors.New("api: inbound query is required")
+	case cfg.Drafts == nil:
+		return nil, errors.New("api: draft service is required")
 	case cfg.Admins == nil:
 		return nil, errors.New("api: admin repository is required")
 	case cfg.Sessions == nil:
@@ -128,8 +139,13 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.POST("/inbounds", s.createInbound)
 	protected.PATCH("/inbounds/:id", s.updateInbound)
 	protected.DELETE("/inbounds/:id", s.deleteInbound)
+	protected.GET("/config/draft", s.getDraft)
+	protected.PUT("/config/draft", s.saveDraft)
+	protected.POST("/config/validate", s.validateDraft)
 	protected.GET("/config/revisions", s.listRevisions)
+	protected.GET("/config/revisions/:id", s.getRevision)
 	protected.POST("/config/deploy", s.deployConfig)
+	protected.POST("/config/rollback", s.rollbackConfig)
 	protected.GET("/deployments", s.listDeployments)
 	protected.GET("/runtime", s.runtimeState)
 	return engine, nil
