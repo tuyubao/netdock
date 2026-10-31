@@ -132,3 +132,43 @@ func TestLoadConfig_RespectsNetdockConfigEnv(t *testing.T) {
 		t.Errorf("DataDir = %q, want /var/lib/netdock", cfg.DataDir)
 	}
 }
+
+func TestLoadConfig_Task12Defaults(t *testing.T) {
+	path := writeConfigFile(t, `{"data_dir":"/var/lib/netdock","session_secret":"`+testSecret+`"}`)
+	cfg, err := bootstrap.LoadConfigFrom(path)
+	if err != nil {
+		t.Fatalf("LoadConfigFrom: %v", err)
+	}
+	if cfg.HTTPListen != "127.0.0.1:8080" {
+		t.Fatalf("HTTPListen = %q, want loopback default", cfg.HTTPListen)
+	}
+	if cfg.KeysDir != "/var/lib/netdock/keys" {
+		t.Fatalf("KeysDir = %q, want the data dir key directory", cfg.KeysDir)
+	}
+	if cfg.XrayBinaryPath != "" {
+		t.Fatalf("XrayBinaryPath = %q, want empty when unset", cfg.XrayBinaryPath)
+	}
+}
+
+func TestLoadConfig_RejectsNonLoopbackHTTPListen(t *testing.T) {
+	for _, listen := range []string{"0.0.0.0:8080", "10.0.0.5:8080", "netdock.example:8080", "bad"} {
+		path := writeConfigFile(t, `{"data_dir":"/var/lib/netdock","session_secret":"`+testSecret+
+			`","http_listen":"`+listen+`"}`)
+		if _, err := bootstrap.LoadConfigFrom(path); err == nil {
+			t.Fatalf("expected error for HTTP listen %q", listen)
+		}
+	}
+}
+
+func TestLoadConfig_RejectsRelativeXrayBinaryOrKeysDir(t *testing.T) {
+	path := writeConfigFile(t, `{"data_dir":"/var/lib/netdock","session_secret":"`+testSecret+
+		`","xray_binary_path":"bin/xray"}`)
+	if _, err := bootstrap.LoadConfigFrom(path); err == nil {
+		t.Fatal("expected error for a relative xray_binary_path")
+	}
+	path = writeConfigFile(t, `{"data_dir":"/var/lib/netdock","session_secret":"`+testSecret+
+		`","keys_dir":"keys"}`)
+	if _, err := bootstrap.LoadConfigFrom(path); err == nil {
+		t.Fatal("expected error for a relative keys_dir")
+	}
+}

@@ -151,6 +151,30 @@ func (m *SessionManager) Authenticate(ctx context.Context, token string) (*Sessi
 	return &session, nil
 }
 
+// RevokedSessionRetention keeps revoked sessions for this long so a delayed
+// request is still rejected with an auditable record; afterwards they are
+// deleted.
+const RevokedSessionRetention = 24 * time.Hour
+
+// Cleanup deletes expired sessions and revoked sessions older than the
+// retention window. It keeps the session table bounded.
+func (m *SessionManager) Cleanup(ctx context.Context) (int64, error) {
+	const op = "auth.SessionManager.Cleanup"
+	result, err := m.db.ExecContext(ctx, `
+		DELETE FROM admin_sessions
+		WHERE expires_at_ms <= `+dbNow+`
+		   OR (revoked_at_ms IS NOT NULL AND revoked_at_ms <= `+dbNow+` - ?)`,
+		RevokedSessionRetention.Milliseconds())
+	if err != nil {
+		return 0, core.NewErrorf(core.ErrUnavailable, op, "delete expired sessions: %v", err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return 0, core.NewErrorf(core.ErrUnavailable, op, "count deleted sessions: %v", err)
+	}
+	return deleted, nil
+}
+
 // Revoke invalidates a session token immediately.
 func (m *SessionManager) Revoke(ctx context.Context, token string) error {
 	const op = "auth.SessionManager.Revoke"

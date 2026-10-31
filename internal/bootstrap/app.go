@@ -1,22 +1,546 @@
 package bootstrap
 
-import "fmt"
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
 
-// App owns process composition and lifecycle. Task 1 wires no external
-// components; later tasks attach the database, Xray gRPC client, background
-// workers, and the Gin listener here, and extend shutdown in the
-// architecture-defined order.
+	"github.com/gin-gonic/gin"
+
+	"netdock/internal/api"
+	"netdock/internal/audit"
+	"netdock/internal/auth"
+	"netdock/internal/config"
+	"netdock/internal/coordination"
+	"netdock/internal/core"
+	"netdock/internal/core/xray"
+	"netdock/internal/database"
+	"netdock/internal/deployment"
+	"netdock/internal/health"
+	"netdock/internal/process"
+	"netdock/internal/secret"
+	"netdock/internal/traffic"
+	"netdock/internal/user"
+)
+
+// Loop intervals of the supervised background workers. They are package
+// constants, not operator input: a request can never change how NetDock
+// schedules its own work.
+const (
+	operationLoopInterval  = time.Second
+	reconcileLoopInterval  = 30 * time.Second
+	recoveryLoopInterval   = 30 * time.Second
+	coreMonitorInterval    = 10 * time.Second
+	sessionCleanupInterval = time.Hour
+)
+
+// App owns process composition and lifecycle: database, keys, authentication,
+// REST API, background workers, traffic collection, process control and
+// health checks. Task 12 wires them in the architecture-defined order.
 type App struct {
-	cfg Config
+	cfg    Config
+	logger *slog.Logger
+	state  *StartupState
+
+	db          *sql.DB
+	store       *config.Store
+	users       *user.Repository
+	userSvc     *user.Service
+	sessions    *auth.SessionManager
+	coord       *coordination.Coordinator
+	controller  core.ProcessController
+	identity    traffic.ProcessIdentityProbe
+	epochs      *traffic.EpochManager
+	trafficDB   *traffic.Repository
+	collector   *traffic.Collector
+	worker      *user.OperationWorker
+	reconciler  *user.Reconciler
+	checkpoint  *config.Checkpointer
+	deployments *deployment.Service
+	adapter     *xray.Adapter
+	supervisor  *Supervisor
+	engine      *gin.Engine
+	httpServer  *http.Server
+	listener    net.Listener
+	nodeID      string
 }
 
 // Config returns the validated immutable configuration the process runs with.
 func (a *App) Config() Config { return a.cfg }
 
-// NewApp validates cfg and constructs the application.
+// NewApp validates cfg and constructs the application. External components
+// are opened during Run so a configuration error is distinct from a failed
+// runtime dependency.
 func NewApp(cfg Config) (*App, error) {
 	if err := cfg.normalizeAndValidate(); err != nil {
 		return nil, fmt.Errorf("bootstrap: invalid config: %w", err)
 	}
-	return &App{cfg: cfg}, nil
+	return &App{cfg: cfg, logger: slog.Default(), state: NewStartupState()}, nil
+}
+
+// Run starts the composed application, serves until the context is cancelled
+// or SIGTERM/SIGINT arrives, then shuts down in the architecture order. It
+// never stops Xray.
+func (a *App) Run(ctx context.Context) error {
+	ctx, stop := signalContext(ctx)
+	defer stop()
+
+	if err := a.start(ctx); err != nil {
+		a.cleanup(context.Background())
+		if ctx.Err() != nil {
+			// A termination signal during startup is a clean stop, not a
+			// failed boot: no readiness was ever claimed.
+			return nil
+		}
+		return err
+	}
+
+	<-ctx.Done()
+	stop()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return a.shutdown(shutdownCtx)
+}
+
+// start runs the ordered startup.
+func (a *App) start(ctx context.Context) error {
+	steps := StartupSteps{
+		Migrate:            a.migrateStep,
+		OpenStore:          a.composeStep,
+		RecoverDeployments: a.recoverDeploymentsStep,
+		ObserveCore:        a.observeCoreStep,
+		Checkpoint:         a.checkpointStep,
+		ReconcileUsers:     a.reconcileUsersStep,
+		StartWorkers: func(ctx context.Context) error {
+			if a.supervisor == nil {
+				return errors.New("no workers were composed")
+			}
+			return a.supervisor.Start(ctx)
+		},
+		StartHTTP: func(context.Context) error { return a.startHTTP() },
+	}
+	return RunStartup(ctx, steps, a.state, a.logger)
+}
+
+// migrateStep opens SQLite and applies the forward-only migrations.
+func (a *App) migrateStep(ctx context.Context) error {
+	db, err := database.Open(database.Config{
+		Path: a.cfg.DBPath(), MaxOpenConns: 4, MaxIdleConns: 4, BusyTimeoutMS: 5000,
+	})
+	if err != nil {
+		return err
+	}
+	if err := database.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return err
+	}
+	a.db = db
+	return nil
+}
+
+// composeStep loads the keyring and composes every service and worker. A
+// missing Xray binary or adapter leaves the core-dependent services absent;
+// the management API still composes.
+func (a *App) composeStep(ctx context.Context) error {
+	keyring, err := secret.LoadKeyring(a.cfg.KeysDir)
+	if err != nil {
+		return err
+	}
+	cipher, err := keyring.Active()
+	if err != nil {
+		return err
+	}
+	masterKey, err := secret.LoadMasterKey(filepath.Join(a.cfg.KeysDir, secret.KeyFileName(keyring.ActiveVersion())))
+	if err != nil {
+		return err
+	}
+	audits := audit.NewRepository(a.db, secret.NewRedactor())
+	a.coord = coordination.NewCoordinator(a.db)
+	a.users = user.NewRepository(a.db, cipher, user.HMACFingerprinter{MasterKey: masterKey})
+	a.store, err = config.NewStore(config.StoreConfig{DB: a.db, Dir: filepath.Join(a.cfg.DataDir, "config")})
+	if err != nil {
+		return err
+	}
+	a.userSvc, err = user.NewService(user.ServiceConfig{
+		DB: a.db, Repo: a.users, Coordinator: a.coord, Audits: audits, Logger: a.logger,
+	})
+	if err != nil {
+		return err
+	}
+	a.controller, err = process.NewSystemdController(process.ControllerConfig{})
+	if err != nil {
+		return err
+	}
+	identity, err := process.NewSystemdIdentityReader(process.IdentityReaderConfig{})
+	if err != nil {
+		return err
+	}
+	a.identity = identity
+	a.trafficDB = traffic.NewRepository(a.db)
+	a.epochs, err = traffic.NewEpochManager(a.trafficDB, a.logger)
+	if err != nil {
+		return err
+	}
+	a.nodeID = singleNodeID(ctx, a.db)
+
+	renderer := xray.NewRenderer()
+	var validator *xray.CommandValidator
+	var versionProbe *process.BinaryVersionProbe
+	if strings.TrimSpace(a.cfg.XrayBinaryPath) != "" {
+		validator, err = xray.NewCommandValidator(xray.ValidatorConfig{BinaryPath: a.cfg.XrayBinaryPath})
+		if err != nil {
+			a.logger.Warn("xray validator unavailable", slog.String("error", err.Error()))
+			validator = nil
+		}
+		versionProbe, err = process.NewBinaryVersionProbe(process.VersionProbeConfig{BinaryPath: a.cfg.XrayBinaryPath})
+		if err != nil {
+			a.logger.Warn("xray version probe unavailable", slog.String("error", err.Error()))
+			versionProbe = nil
+		}
+	}
+	if versionProbe != nil {
+		adapter, err := xray.New(xray.Config{VersionProbe: versionProbe, Logger: a.logger})
+		if err != nil {
+			a.logger.Warn("xray adapter unavailable", slog.String("error", err.Error()))
+			a.adapter = nil
+		} else {
+			a.adapter = adapter
+		}
+	}
+	if validator != nil {
+		a.checkpoint, err = config.NewCheckpointer(config.CheckpointerConfig{
+			Store: a.store, Renderer: renderer, Validator: validator, Logger: a.logger,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if a.adapter != nil && a.checkpoint != nil {
+		a.worker, err = user.NewOperationWorker(user.WorkerConfig{
+			DB: a.db, Repo: a.users, Coordinator: a.coord, Checkpointer: a.checkpoint,
+			Adapter: a.adapter, ZeroSeeder: a.trafficDB, Logger: a.logger,
+		})
+		if err != nil {
+			return err
+		}
+		a.reconciler, err = user.NewReconciler(user.ReconcilerConfig{
+			DB: a.db, Repo: a.users, Coordinator: a.coord, Checkpointer: a.checkpoint,
+			Adapter: a.adapter, Logger: a.logger,
+		})
+		if err != nil {
+			return err
+		}
+		a.collector, err = traffic.NewCollector(traffic.CollectorConfig{
+			DB: a.db, Repo: a.trafficDB, Epochs: a.epochs, Counters: a.adapter,
+			Probe: identity, Logger: a.logger,
+		})
+		if err != nil {
+			return err
+		}
+		checker, err := health.NewChecker(health.CheckerConfig{
+			Controller: a.controller, Version: versionProbe, AllowedVersions: xray.SupportedCoreVersions,
+			Users: a.adapter, Stats: a.adapter,
+			Listeners: &health.ProcListenerInspector{},
+			Canary:    health.NewTLSCanary(health.DefaultCanaryTimeout, "", nil),
+			Logger:    a.logger,
+		})
+		if err != nil {
+			return err
+		}
+		a.deployments, err = deployment.NewService(deployment.ServiceConfig{
+			DB: a.db, Store: a.store, Renderer: renderer, Validator: validator,
+			Coordinator: a.coord, Users: a.users, Reconciler: a.reconciler,
+			Health: checker, Controller: a.controller, Identity: identity, Epochs: a.epochs,
+			Audits: audits, Logger: a.logger,
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	a.sessions, err = auth.NewSessionManager(a.db, auth.SessionConfig{TTL: auth.DefaultSessionTTL, Secure: true})
+	if err != nil {
+		return err
+	}
+	admins, err := auth.NewAdminRepository(a.db, secret.NewHasher())
+	if err != nil {
+		return err
+	}
+	var base api.ReadinessProvider
+	if a.adapter != nil && versionProbe != nil {
+		base = &api.ComponentReadiness{
+			Controller: a.controller, Version: versionProbe, Stats: a.adapter,
+			AllowedVersions: xray.SupportedCoreVersions,
+		}
+	}
+	gate := &ReadinessGate{State: a.state, Ping: a.db.PingContext, Base: base}
+	var deployer api.Deployer = unavailableDeployer{}
+	if a.deployments != nil {
+		deployer = a.deployments
+	}
+	engine, err := api.NewRouter(api.RouterConfig{
+		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
+		Deployer: deployer, DeploymentQuery: deployment.NewRepository(a.db),
+		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
+		Readiness: gate, Audits: audits, Logger: a.logger,
+	})
+	if err != nil {
+		return err
+	}
+	a.engine = engine
+	a.supervisor = a.buildSupervisor()
+	return nil
+}
+
+// unavailableDeployer keeps the management API composed while the deployment
+// service cannot exist (missing Xray binary/validator). A deploy attempt gets
+// a truthful unavailable error; nothing is written.
+type unavailableDeployer struct{}
+
+func (unavailableDeployer) Publish(context.Context, deployment.Request) (*deployment.Deployment, error) {
+	return nil, core.NewError(core.ErrUnavailable, "bootstrap.unavailableDeployer",
+		"the deployment service is not available: the Xray binary is not configured")
+}
+
+// buildSupervisor composes the supervised workers. The session cleaner always
+// exists; core-dependent loops are added only when their services exist.
+func (a *App) buildSupervisor() *Supervisor {
+	workers := []Worker{{
+		Name: "session_cleanup",
+		Run: func(ctx context.Context) error {
+			return every(ctx, sessionCleanupInterval, func(ctx context.Context) {
+				if deleted, err := a.sessions.Cleanup(ctx); err != nil {
+					a.logger.Warn("session cleanup failed", slog.String("error", err.Error()))
+				} else if deleted > 0 {
+					a.logger.Info("expired sessions removed", slog.Int64("count", deleted))
+				}
+			})
+		},
+	}}
+	if a.identity != nil && a.epochs != nil && a.nodeID != "" {
+		workers = append(workers, Worker{
+			Name: "core_monitor",
+			Run: func(ctx context.Context) error {
+				return every(ctx, coreMonitorInterval, func(ctx context.Context) {
+					identity, err := a.identity.Probe(ctx)
+					if err != nil || identity.PID == 0 {
+						a.state.SetCoreKnown(false)
+						return
+					}
+					if _, err := a.epochs.Observe(ctx, a.nodeID, identity, false, false); err != nil {
+						a.state.SetCoreKnown(false)
+						return
+					}
+					a.state.SetCoreKnown(true)
+				})
+			},
+		})
+	}
+	if a.worker != nil {
+		workers = append(workers, Worker{
+			Name: "operation_worker",
+			Run: func(ctx context.Context) error {
+				return every(ctx, operationLoopInterval, func(ctx context.Context) {
+					if _, err := a.worker.RunOnce(ctx); err != nil {
+						a.logger.Warn("operation worker error", slog.String("error", err.Error()))
+					}
+				})
+			},
+		})
+	}
+	if a.reconciler != nil && a.nodeID != "" {
+		workers = append(workers, Worker{
+			Name: "reconciler",
+			Run: func(ctx context.Context) error {
+				return every(ctx, reconcileLoopInterval, func(ctx context.Context) {
+					if _, err := a.reconciler.ReconcileNode(ctx, a.nodeID); err != nil {
+						a.logger.Warn("reconciler error", slog.String("error", err.Error()))
+					}
+				})
+			},
+		})
+	}
+	if a.collector != nil && a.nodeID != "" {
+		scheduler, err := traffic.NewScheduler(traffic.SchedulerConfig{
+			Sampler: a.collector, NodeID: a.nodeID, Interval: 5 * time.Second, Logger: a.logger,
+		})
+		if err == nil {
+			workers = append(workers, Worker{Name: "traffic_collector", Run: scheduler.Run})
+		}
+	}
+	if a.deployments != nil && a.nodeID != "" {
+		workers = append(workers, Worker{
+			Name: "deployment_recovery",
+			Run: func(ctx context.Context) error {
+				return every(ctx, recoveryLoopInterval, func(ctx context.Context) {
+					if _, err := a.deployments.Recover(ctx, a.nodeID); err != nil {
+						a.logger.Warn("deployment recovery error", slog.String("error", err.Error()))
+					}
+				})
+			},
+		})
+	}
+	supervisor, err := NewSupervisor(SupervisorConfig{Workers: workers, State: a.state, Logger: a.logger})
+	if err != nil {
+		// Session cleanup alone is always valid; this is unreachable in
+		// practice but keeps the constructor total.
+		panic(err)
+	}
+	return supervisor
+}
+
+// every runs fn on a ticker until the context is cancelled. A failure inside
+// fn must be handled by fn; the loop itself only stops on cancellation.
+func every(ctx context.Context, interval time.Duration, fn func(context.Context)) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			fn(ctx)
+		}
+	}
+}
+
+// recoverDeploymentsStep resumes or terminates nonterminal deployments.
+func (a *App) recoverDeploymentsStep(ctx context.Context) error {
+	if a.deployments == nil || a.nodeID == "" {
+		return errors.New("deployment recovery is unavailable")
+	}
+	_, err := a.deployments.Recover(ctx, a.nodeID)
+	return err
+}
+
+// observeCoreStep observes the process identity and opens the traffic epoch.
+func (a *App) observeCoreStep(ctx context.Context) error {
+	if a.identity == nil || a.epochs == nil || a.nodeID == "" {
+		return errors.New("core observation is unavailable")
+	}
+	identity, err := a.identity.Probe(ctx)
+	if err != nil {
+		return err
+	}
+	if identity.PID == 0 {
+		return errors.New("the core process is not running")
+	}
+	_, err = a.epochs.Observe(ctx, a.nodeID, identity, false, false)
+	return err
+}
+
+// checkpointStep renders and publishes the recovery checkpoint of the current
+// desired generation under a short lease.
+func (a *App) checkpointStep(ctx context.Context) error {
+	if a.checkpoint == nil || a.users == nil || a.nodeID == "" {
+		return errors.New("recovery checkpoint is unavailable")
+	}
+	snapshot, err := a.users.SnapshotDesired(ctx, a.nodeID)
+	if err != nil {
+		return err
+	}
+	lease, err := a.coord.Acquire(ctx, a.nodeID, coordination.OwnerCheckpoint, "startup-checkpoint", time.Minute)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lease.Release(context.Background()) }()
+	_, err = a.checkpoint.Checkpoint(ctx, lease, config.DesiredSnapshot{
+		NodeID: a.nodeID, Generation: snapshot.Generation, Config: snapshot.Config,
+	})
+	return err
+}
+
+// reconcileUsersStep reconciles the desired users into the runtime.
+func (a *App) reconcileUsersStep(ctx context.Context) error {
+	if a.reconciler == nil || a.nodeID == "" {
+		return errors.New("user reconciliation is unavailable")
+	}
+	_, err := a.reconciler.ReconcileNode(ctx, a.nodeID)
+	return err
+}
+
+// startHTTP opens the management listener. It is the last startup step and
+// must bind loopback only.
+func (a *App) startHTTP() error {
+	listener, err := net.Listen("tcp", a.cfg.HTTPListen)
+	if err != nil {
+		return fmt.Errorf("bootstrap: listen on %s: %w", a.cfg.HTTPListen, err)
+	}
+	a.listener = listener
+	a.httpServer = &http.Server{
+		Handler:           a.engine,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		if serveErr := a.httpServer.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			a.logger.Error("management listener stopped", slog.String("error", serveErr.Error()))
+		}
+	}()
+	a.logger.Info("management API listening", slog.String("address", listener.Addr().String()))
+	return nil
+}
+
+// shutdown follows the architecture order: stop accepting mutations, stop the
+// workers, attempt a final traffic sample, close gRPC and SQLite. Xray is
+// never stopped.
+func (a *App) shutdown(ctx context.Context) error {
+	a.cleanup(ctx)
+	return nil
+}
+
+func (a *App) cleanup(ctx context.Context) {
+	if a.httpServer != nil {
+		_ = a.httpServer.Shutdown(ctx)
+	}
+	if a.supervisor != nil {
+		if err := a.supervisor.Stop(ctx); err != nil {
+			a.logger.Warn("worker shutdown incomplete", slog.String("error", err.Error()))
+		}
+	}
+	if a.collector != nil && a.nodeID != "" {
+		sampleCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := a.collector.Sample(sampleCtx, a.nodeID); err != nil {
+			a.logger.Warn("final traffic sample failed", slog.String("error", err.Error()))
+		}
+		cancel()
+	}
+	if a.adapter != nil {
+		_ = a.adapter.Close()
+	}
+	if a.db != nil {
+		_ = a.db.Close()
+	}
+}
+
+// singleNodeID returns the node id of a single-node deployment, or an empty
+// string when zero or multiple nodes exist (multi-node is out of Phase 1).
+func singleNodeID(ctx context.Context, db *sql.DB) string {
+	rows, err := db.QueryContext(ctx, `SELECT id FROM nodes LIMIT 2`)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return ""
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) != 1 {
+		return ""
+	}
+	return ids[0]
 }

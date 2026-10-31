@@ -8,13 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"netdock/internal/bootstrap"
 )
-
-func testBootstrapConfig(dataDir string) bootstrap.Config {
-	return bootstrap.Config{DataDir: dataDir, SessionSecret: strings.Repeat("a", 32)}
-}
 
 func TestWithImmediateTx_CommitsOnSuccess(t *testing.T) {
 	db := migratedDB(t)

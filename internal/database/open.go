@@ -20,8 +20,6 @@ import (
 
 	// Registers the "sqlite3" driver.
 	_ "github.com/mattn/go-sqlite3"
-
-	"netdock/internal/bootstrap"
 )
 
 const (
@@ -56,11 +54,12 @@ type Config struct {
 	BusyTimeoutMS int
 }
 
-// ConfigFromBootstrap derives the database configuration from the immutable
-// process configuration.
-func ConfigFromBootstrap(cfg bootstrap.Config) Config {
+// DefaultConfig builds the reviewed connection configuration for a database
+// file. The caller supplies the path; the database package never depends on
+// the process configuration package.
+func DefaultConfig(path string) Config {
 	return Config{
-		Path:            cfg.DBPath(),
+		Path:            path,
 		MaxOpenConns:    DefaultMaxOpenConns,
 		MaxIdleConns:    DefaultMaxIdleConns,
 		ConnMaxLifetime: DefaultConnMaxLifetime,

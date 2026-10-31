@@ -3,17 +3,30 @@ package bootstrap_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
 
 	"netdock/internal/bootstrap"
+	"netdock/internal/secret"
 )
 
-func validTestConfig() bootstrap.Config {
+func validTestConfig(t *testing.T) bootstrap.Config {
+	t.Helper()
+	dir := t.TempDir()
+	keys := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(keys, 0o700); err != nil {
+		t.Fatalf("create key directory: %v", err)
+	}
+	if err := secret.GenerateMasterKey(filepath.Join(keys, secret.KeyFileName(0))); err != nil {
+		t.Fatalf("generate master key: %v", err)
+	}
 	return bootstrap.Config{
-		DataDir:       "/var/lib/netdock",
+		DataDir:       dir,
 		SessionSecret: testSecret,
+		HTTPListen:    "127.0.0.1:0",
+		KeysDir:       keys,
 	}
 }
 
@@ -24,7 +37,7 @@ func TestLifecycle_NewAppRejectsInvalidConfig(t *testing.T) {
 }
 
 func TestLifecycle_NewAppAcceptsValidConfig(t *testing.T) {
-	app, err := bootstrap.NewApp(validTestConfig())
+	app, err := bootstrap.NewApp(validTestConfig(t))
 	if err != nil {
 		t.Fatalf("unexpected error for valid config: %v", err)
 	}
@@ -34,7 +47,7 @@ func TestLifecycle_NewAppAcceptsValidConfig(t *testing.T) {
 }
 
 func TestLifecycle_RunReturnsWhenContextCancelled(t *testing.T) {
-	app, err := bootstrap.NewApp(validTestConfig())
+	app, err := bootstrap.NewApp(validTestConfig(t))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -57,7 +70,7 @@ func TestLifecycle_RunReturnsWhenContextCancelled(t *testing.T) {
 // components, so a nil return also proves the exit path never invokes Xray or
 // any other service.
 func TestLifecycle_RunSIGTERMShutsDownGracefully(t *testing.T) {
-	app, err := bootstrap.NewApp(validTestConfig())
+	app, err := bootstrap.NewApp(validTestConfig(t))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

@@ -246,10 +246,10 @@ func TestOpen_DSNCarriesRequiredPragmas(t *testing.T) {
 	}
 }
 
-func TestConfigFromBootstrap_UsesDatabasePath(t *testing.T) {
-	cfg := ConfigFromBootstrap(testBootstrapConfig("/var/lib/netdock"))
+func TestDefaultConfig_UsesTheReviewedPoolAndPragmas(t *testing.T) {
+	cfg := DefaultConfig("/var/lib/netdock/netdock.db")
 	if cfg.Path != "/var/lib/netdock/netdock.db" {
-		t.Errorf("Path = %q, want /var/lib/netdock/netdock.db", cfg.Path)
+		t.Errorf("Path = %q, want the supplied path", cfg.Path)
 	}
 	if cfg.BusyTimeoutMS != DefaultBusyTimeoutMS {
 		t.Errorf("BusyTimeoutMS = %d, want %d", cfg.BusyTimeoutMS, DefaultBusyTimeoutMS)

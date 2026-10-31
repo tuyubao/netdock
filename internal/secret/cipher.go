@@ -264,6 +264,9 @@ func NewKeyring(active int, ciphers ...*Cipher) (*Keyring, error) {
 	return &Keyring{active: active, keys: keys}, nil
 }
 
+// ActiveVersion returns the version of the active key.
+func (k *Keyring) ActiveVersion() int { return k.active }
+
 // Active returns the cipher used to seal new material.
 func (k *Keyring) Active() (*Cipher, error) {
 	c, ok := k.keys[k.active]

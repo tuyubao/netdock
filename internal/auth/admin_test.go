@@ -229,3 +229,52 @@ func TestCSRFIsBoundToTheSession(t *testing.T) {
 		t.Fatal("a CSRF token was accepted by another session")
 	}
 }
+
+func TestSessionCleanupRemovesExpiredAndOldRevoked(t *testing.T) {
+	db := testDB(t)
+	repo := newAdminRepo(t, db)
+	admin, err := repo.Create(context.Background(), "alice", "correct horse battery staple")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	manager, err := NewSessionManager(db, SessionConfig{TTL: time.Hour})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	active, _, _, err := manager.Create(context.Background(), admin.ID)
+	if err != nil {
+		t.Fatalf("active session: %v", err)
+	}
+	expired, _, _, err := manager.Create(context.Background(), admin.ID)
+	if err != nil {
+		t.Fatalf("expired session: %v", err)
+	}
+	oldRevoked, _, _, err := manager.Create(context.Background(), admin.ID)
+	if err != nil {
+		t.Fatalf("revoked session: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE admin_sessions
+		SET created_at_ms = created_at_ms - 7200000, expires_at_ms = expires_at_ms - 7200000
+		WHERE id = ?`, expired.ID); err != nil {
+		t.Fatalf("expire session: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE admin_sessions
+		SET revoked_at_ms = `+dbNow+` - 172800000
+		WHERE id = ?`, oldRevoked.ID); err != nil {
+		t.Fatalf("revoke session: %v", err)
+	}
+	deleted, err := manager.Cleanup(context.Background())
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted = %d sessions, want the expired and old revoked ones", deleted)
+	}
+	var remaining int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM admin_sessions WHERE id = ?`, active.ID).Scan(&remaining); err != nil {
+		t.Fatalf("count active: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatal("the active session was deleted")
+	}
+}

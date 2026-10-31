@@ -587,31 +587,37 @@ Run: `git add internal/auth internal/api openapi && git commit -m "feat: expose 
 - Produces: ordered startup/recovery and supervised operation/reconcile/collector loops.
 - Consumes: all application services from prior tasks.
 
-- [ ] **Step 1: Write failing startup-order tests**
+- [x] **Step 1: Write failing startup-order tests**
 
 Require migrations → deployment recovery → Xray identity/epoch → recovery checkpoint → full user reconcile → workers → HTTP readiness.
 
-- [ ] **Step 2: Write failing collector-crash supervision tests**
+- [x] **Step 2: Write failing collector-crash supervision tests**
 
 A collector panic/error must not stop Xray or the HTTP liveness endpoint; readiness and alerts reflect the failure, and the worker restarts with persisted cursor state.
 
-- [ ] **Step 3: Verify failure**
+- [x] **Step 3: Verify failure**
 
 Run: `go test ./internal/bootstrap ./tests/integration -run 'Startup|Worker' -count=1`
 
 Expected: FAIL.
 
-- [ ] **Step 4: Implement bounded worker supervision and graceful shutdown**
+Observed: startup/worker contracts and the Task 12 configuration fields did not exist (`undefined: StartupSteps / RunStartup / Supervisor / NewStartupState / Config.KeysDir / XrayBinaryPath / HTTPListen`), and the Task 12 composition exposed an import cycle (`bootstrap → api → database → bootstrap`).
+
+- [x] **Step 4: Implement bounded worker supervision and graceful shutdown**
 
 Stop new mutations, drain to safe points, attempt a final traffic sample, release leases, and close gRPC/SQLite; never stop Xray as part of NetDock shutdown.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 Run: `go test -race ./internal/bootstrap ./tests/integration -run 'Startup|Worker' -count=1`
 
 Expected: PASS.
 
 Run: `git add internal/bootstrap tests/integration/startup_recovery_test.go && git commit -m "feat: recover and supervise backend workers"`
+
+**Implementation note (2026-10-31):** `bootstrap.App` now composes the database, keyring, audit, revision store, coordination, process controller/identity/version probe, Xray adapter, health checker, user service/worker/reconciler, traffic repository/epoch manager/collector, deployment service, authentication/sessions (always `Secure`, no `AllowInsecureCookies` in production composition), REST API and the supervisor. `RunStartup` executes the reviewed order (migrate → open store/compose → deployment recovery → core observation/epoch → recovery checkpoint → full user reconcile → workers → HTTP) with required steps (migrations, keyring/composition, worker start, listener) aborting before HTTP and core-dependent steps tolerated: on Xray failure they are logged, readiness stays false, and the authenticated read-only management API remains available. A core monitor and recovery/reconcile/collector/operation loops retry while supervised. The supervisor isolates panics, restarts with bounded backoff, lowers readiness until a worker is stable again, and never stops Xray or the liveness endpoint; the liveness/readiness split and the readiness gate (database writable, startup complete, workers healthy, core known plus component readiness) keep `/health/live` available. Shutdown stops HTTP first, then workers (cancelling their contexts so leases are released), attempts one final traffic sample, closes gRPC and SQLite, and never stops Xray. A session-cleanup worker deletes expired sessions and revoked sessions older than 24 hours. Configuration gained `http_listen` (loopback-only), `xray_binary_path` (optional, absolute) and `keys_dir` (default `data_dir/keys`). The composition exposed a real import cycle with `database.ConfigFromBootstrap`; it was removed in favour of `database.DefaultConfig(path)`, so the database package no longer depends on bootstrap. All subscription/credential semantics, fencing boundaries and epoch/gap rules are unchanged; readiness=false only affects response reporting and never mutates stored sync state.
+
+**Acceptance note (pending):** Task 12 awaits review; no acceptance decision has been recorded yet.
 
 ### Task 13: Ubuntu 24.04 Least-Privilege Deployment
 

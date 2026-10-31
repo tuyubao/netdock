@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -33,6 +35,16 @@ type Config struct {
 	DataDir string
 	// SessionSecret protects administrator sessions; at least 32 bytes.
 	SessionSecret string
+	// HTTPListen is the management listener. It must bind loopback: the API
+	// is reached through a local reverse proxy, never directly from the
+	// network.
+	HTTPListen string
+	// XrayBinaryPath is the pinned Xray binary used for validation and the
+	// version gate. It is optional; without it the core-dependent features
+	// stay unavailable and readiness stays false.
+	XrayBinaryPath string
+	// KeysDir holds the versioned master key files.
+	KeysDir string
 
 	xrayAPIEndpoint string
 }
@@ -48,6 +60,9 @@ type configFile struct {
 	DataDir         string `json:"data_dir"`
 	SessionSecret   string `json:"session_secret"`
 	XrayAPIEndpoint string `json:"xray_api_endpoint"`
+	HTTPListen      string `json:"http_listen"`
+	XrayBinaryPath  string `json:"xray_binary_path"`
+	KeysDir         string `json:"keys_dir"`
 }
 
 // LoadConfig loads configuration from the path in ConfigEnvVar, or
@@ -76,6 +91,9 @@ func LoadConfigFrom(path string) (Config, error) {
 	cfg := Config{
 		DataDir:         cf.DataDir,
 		SessionSecret:   cf.SessionSecret,
+		HTTPListen:      cf.HTTPListen,
+		XrayBinaryPath:  cf.XrayBinaryPath,
+		KeysDir:         cf.KeysDir,
 		xrayAPIEndpoint: cf.XrayAPIEndpoint,
 	}
 	if err := cfg.normalizeAndValidate(); err != nil {
@@ -100,6 +118,29 @@ func (c *Config) normalizeAndValidate() error {
 		c.xrayAPIEndpoint = XrayAPIEndpoint
 	} else if c.xrayAPIEndpoint != XrayAPIEndpoint {
 		return fmt.Errorf("xray_api_endpoint is fixed to %s, got %q", XrayAPIEndpoint, c.xrayAPIEndpoint)
+	}
+	if c.HTTPListen == "" {
+		c.HTTPListen = "127.0.0.1:8080"
+	}
+	host, portText, err := net.SplitHostPort(c.HTTPListen)
+	if err != nil {
+		return fmt.Errorf("http_listen must be host:port: %w", err)
+	}
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		return fmt.Errorf("http_listen must bind loopback, got %q", host)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("http_listen has an invalid port %q", portText)
+	}
+	if c.KeysDir == "" {
+		c.KeysDir = filepath.Join(c.DataDir, "keys")
+	}
+	if !filepath.IsAbs(c.KeysDir) {
+		return fmt.Errorf("keys_dir must be an absolute path, got %q", c.KeysDir)
+	}
+	if c.XrayBinaryPath != "" && !filepath.IsAbs(c.XrayBinaryPath) {
+		return fmt.Errorf("xray_binary_path must be an absolute path, got %q", c.XrayBinaryPath)
 	}
 	return nil
 }
