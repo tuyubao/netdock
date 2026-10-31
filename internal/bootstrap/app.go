@@ -25,6 +25,7 @@ import (
 	"netdock/internal/database"
 	"netdock/internal/deployment"
 	"netdock/internal/health"
+	"netdock/internal/inbound"
 	"netdock/internal/process"
 	"netdock/internal/secret"
 	"netdock/internal/traffic"
@@ -54,6 +55,7 @@ type App struct {
 	store       *config.Store
 	users       *user.Repository
 	userSvc     *user.Service
+	inbounds    *inbound.Service
 	sessions    *auth.SessionManager
 	coord       *coordination.Coordinator
 	deployRepo  *deployment.Repository
@@ -200,6 +202,17 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	tlsResolver, err := inbound.NewTLSResolver(a.cfg.TLSDir)
+	if err != nil {
+		return err
+	}
+	a.inbounds, err = inbound.NewService(inbound.ServiceConfig{
+		DB: a.db, Repo: inbound.NewRepository(a.db), Coordinator: a.coord,
+		Gate: a.deployRepo, TLS: tlsResolver, Audits: audits, Logger: a.logger,
+	})
+	if err != nil {
+		return err
+	}
 	a.controller = a.deps.Controller
 	if a.controller == nil {
 		a.controller, err = process.NewSystemdController(process.ControllerConfig{})
@@ -321,6 +334,7 @@ func (a *App) composeStep(ctx context.Context) error {
 	engine, err := api.NewRouter(api.RouterConfig{
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
 		Deployer: deployer, DeploymentQuery: a.deployRepo,
+		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db),
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, Audits: audits, Logger: a.logger,
 	})

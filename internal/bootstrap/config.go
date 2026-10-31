@@ -45,6 +45,10 @@ type Config struct {
 	XrayBinaryPath string
 	// KeysDir holds the versioned master key files.
 	KeysDir string
+	// TLSDir holds the certificate and private key files addressable by the
+	// controlled TLS references of inbound management. Callers never supply
+	// a path; only a file name inside this directory.
+	TLSDir string
 
 	xrayAPIEndpoint string
 }
@@ -63,6 +67,7 @@ type configFile struct {
 	HTTPListen      string `json:"http_listen"`
 	XrayBinaryPath  string `json:"xray_binary_path"`
 	KeysDir         string `json:"keys_dir"`
+	TLSDir          string `json:"tls_dir"`
 }
 
 // LoadConfig loads configuration from the path in ConfigEnvVar, or
@@ -94,6 +99,7 @@ func LoadConfigFrom(path string) (Config, error) {
 		HTTPListen:      cf.HTTPListen,
 		XrayBinaryPath:  cf.XrayBinaryPath,
 		KeysDir:         cf.KeysDir,
+		TLSDir:          cf.TLSDir,
 		xrayAPIEndpoint: cf.XrayAPIEndpoint,
 	}
 	if err := cfg.normalizeAndValidate(); err != nil {
@@ -141,6 +147,12 @@ func (c *Config) normalizeAndValidate() error {
 	}
 	if c.XrayBinaryPath != "" && !filepath.IsAbs(c.XrayBinaryPath) {
 		return fmt.Errorf("xray_binary_path must be an absolute path, got %q", c.XrayBinaryPath)
+	}
+	if c.TLSDir == "" {
+		c.TLSDir = filepath.Join(c.DataDir, "tls")
+	}
+	if !filepath.IsAbs(c.TLSDir) {
+		return fmt.Errorf("tls_dir must be an absolute path, got %q", c.TLSDir)
 	}
 	return nil
 }

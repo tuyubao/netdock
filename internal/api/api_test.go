@@ -3,11 +3,19 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,6 +31,7 @@ import (
 	"netdock/internal/core"
 	"netdock/internal/database"
 	"netdock/internal/deployment"
+	"netdock/internal/inbound"
 	"netdock/internal/secret"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
@@ -76,13 +85,15 @@ func (f *fakeDeployer) Publish(_ context.Context, req deployment.Request) (*depl
 }
 
 type apiEnv struct {
-	db        *sql.DB
-	engine    *gin.Engine
-	userRepo  *user.Repository
-	readiness *fakeReadiness
-	deployer  *fakeDeployer
-	adminName string
-	password  string
+	db         *sql.DB
+	engine     *gin.Engine
+	userRepo   *user.Repository
+	readiness  *fakeReadiness
+	deployer   *fakeDeployer
+	inboundSvc *inbound.Service
+	tlsDir     string
+	adminName  string
+	password   string
 }
 
 func newAPIEnv(t *testing.T) *apiEnv {
@@ -138,9 +149,26 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	}
 	readiness := &fakeReadiness{}
 	deployer := &fakeDeployer{dep: &deployment.Deployment{ID: "dep-1", NodeID: "node-1", State: deployment.StateActive}}
+	tlsDir := filepath.Join(t.TempDir(), "tls")
+	if err := os.MkdirAll(tlsDir, 0o700); err != nil {
+		t.Fatalf("mkdir tls: %v", err)
+	}
+	writeAPITestCertificate(t, tlsDir, "example.com")
+	resolver, err := inbound.NewTLSResolver(tlsDir)
+	if err != nil {
+		t.Fatalf("NewTLSResolver: %v", err)
+	}
+	inboundService, err := inbound.NewService(inbound.ServiceConfig{
+		DB: db, Repo: inbound.NewRepository(db), Coordinator: coordination.NewCoordinator(db),
+		Gate: deployment.NewRepository(db), TLS: resolver,
+	})
+	if err != nil {
+		t.Fatalf("inbound.NewService: %v", err)
+	}
 	engine, err := NewRouter(RouterConfig{
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
 		Store: store, Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
+		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Admins: adminRepo, Sessions: sessions, Limiter: auth.NewLoginLimiter(5, time.Minute),
 		Readiness: readiness, Audits: audit.NewRepository(db, secret.NewRedactor()),
 		AllowInsecureCookies: true,
@@ -149,7 +177,40 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		t.Fatalf("NewRouter: %v", err)
 	}
 	return &apiEnv{db: db, engine: engine, userRepo: userRepo, readiness: readiness,
-		deployer: deployer, adminName: username, password: password}
+		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir,
+		adminName: username, password: password}
+}
+
+// writeAPITestCertificate creates a throwaway pair for inbound API tests.
+func writeAPITestCertificate(t *testing.T, dir, name string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{name},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write certificate: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
 }
 
 type loginResult struct {

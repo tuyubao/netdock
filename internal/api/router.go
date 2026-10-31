@@ -41,6 +41,8 @@ type RouterConfig struct {
 	Store           *config.Store
 	Deployer        Deployer
 	DeploymentQuery *deployment.Repository
+	Inbounds        InboundMutations
+	InboundQuery    InboundQueries
 	Admins          *auth.AdminRepository
 	Sessions        *auth.SessionManager
 	Limiter         *auth.LoginLimiter
@@ -72,6 +74,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: deployment service is required")
 	case cfg.DeploymentQuery == nil:
 		return nil, errors.New("api: deployment query is required")
+	case cfg.Inbounds == nil:
+		return nil, errors.New("api: inbound service is required")
+	case cfg.InboundQuery == nil:
+		return nil, errors.New("api: inbound query is required")
 	case cfg.Admins == nil:
 		return nil, errors.New("api: admin repository is required")
 	case cfg.Sessions == nil:
@@ -118,6 +124,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.POST("/users/:id/revoke", s.revokeUser)
 	protected.POST("/users/:id/rotate", s.rotateUser)
 	protected.GET("/inbounds", s.listInbounds)
+	protected.GET("/inbounds/:id", s.getInbound)
+	protected.POST("/inbounds", s.createInbound)
+	protected.PATCH("/inbounds/:id", s.updateInbound)
+	protected.DELETE("/inbounds/:id", s.deleteInbound)
 	protected.GET("/config/revisions", s.listRevisions)
 	protected.POST("/config/deploy", s.deployConfig)
 	protected.GET("/deployments", s.listDeployments)
