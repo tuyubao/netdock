@@ -74,16 +74,29 @@ func (m *EpochManager) Observe(ctx context.Context, nodeID string, identity core
 			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonUnknown, nil, nil, nil, nil, nil)
 			return err
 		case open == nil:
+			// A closed epoch of the same process (NetDock restarted, the core
+			// did not) must be reused: the identity triple is unique per node
+			// and the counters continued, so the existing epoch and its
+			// cursors stay authoritative.
+			if previous, err := m.repo.findClosedEpochByIdentityTx(ctx, tx, nodeID,
+				identity.PID, identity.BootID, identity.StartTicks, identity.StartedAt.UnixMilli()); err != nil {
+				return err
+			} else if previous != nil {
+				if err := m.repo.reopenEpochTx(ctx, tx, previous); err != nil {
+					return err
+				}
+				epoch = previous
+				return nil
+			}
 			epoch, err = m.repo.insertEpochTx(ctx, tx, nodeID, epochReasonDiscovered,
 				intPtr(identity.PID), bootIDPtr(identity.BootID), startTicksPtr(identity.StartTicks),
 				int64Ptr(identity.StartedAt.UnixMilli()), uint32Ptr(identity.UptimeSeconds))
 			if err != nil {
 				return err
 			}
-			// A previous epoch of the same identity (NetDock restarted, the
-			// core did not) carries the cursors forward.
-			return m.repo.copyCursorsFromSameIdentityTx(ctx, tx, nodeID, epoch,
-				identity.PID, identity.BootID, identity.StartTicks, identity.StartedAt.UnixMilli())
+			// The process changed while NetDock was down: the interval since
+			// the last sample is unobservable and must be a gap.
+			return m.repo.recordDowntimeGapTx(ctx, tx, nodeID, epoch)
 
 		case open.PID == nil && !known:
 			// Still no identity; keep the placeholder epoch.

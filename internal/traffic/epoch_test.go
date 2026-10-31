@@ -909,3 +909,175 @@ func TestConcurrentObservationAndStaleSamples(t *testing.T) {
 		t.Fatalf("%d rows but %d distinct idempotency keys", rows, distinct)
 	}
 }
+
+// Scenario A: NetDock shuts down orderly while Xray keeps running. The final
+// sample closes the epoch COMPLETE; after NetDock restarts with the same
+// identity the cursors must continue, the 200 bytes accumulated while
+// NetDock was down must be ledgered once, and no UNGRACEFUL_EXIT gap may
+// appear.
+func TestOrderlyShutdownSameProcessResumesWithoutGap(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	epoch, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if err := repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 500},
+	}); err != nil {
+		t.Fatalf("ApplySample(500): %v", err)
+	}
+	if err := manager.CloseOrderly(context.Background(), "node-1"); err != nil {
+		t.Fatalf("CloseOrderly: %v", err)
+	}
+
+	// NetDock restarts with the same PID, boot id and start ticks.
+	next, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe after restart: %v", err)
+	}
+	if next.ID != epoch.ID {
+		t.Fatalf("same-process resume opened a new epoch %s instead of reopening %s", next.ID, epoch.ID)
+	}
+	var integrity string
+	var last int
+	if err := db.QueryRow(`SELECT integrity_status FROM core_epochs WHERE id = ?`, epoch.ID).Scan(&integrity); err != nil {
+		t.Fatalf("read epoch: %v", err)
+	}
+	if integrity != "OPEN" {
+		t.Fatalf("epoch integrity after resume = %s, want OPEN", integrity)
+	}
+	if err := db.QueryRow(`SELECT last_counter_bytes FROM traffic_cursors
+		WHERE core_epoch_id = ? AND runtime_key = 'nd:a' AND direction = 'UPLINK'`, epoch.ID).Scan(&last); err != nil {
+		t.Fatalf("read preserved cursor: %v", err)
+	}
+	if last != 500 {
+		t.Fatalf("preserved cursor = %d, want 500", last)
+	}
+	result, err := repo.ApplySample(context.Background(), "node-1", next, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 700},
+	})
+	if err != nil {
+		t.Fatalf("ApplySample(700): %v", err)
+	}
+	if len(result.LedgerEntries) != 1 || result.LedgerEntries[0].DeltaBytes != 200 {
+		t.Fatalf("ledger = %+v, want the 200 accumulated while NetDock was down", result.LedgerEntries)
+	}
+	var total, gaps int
+	if err := db.QueryRow(`SELECT COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&total); err != nil {
+		t.Fatalf("sum ledger: %v", err)
+	}
+	if total != 700 {
+		t.Fatalf("ledger total = %d, want 700", total)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM traffic_gaps WHERE node_id='node-1'`).Scan(&gaps); err != nil {
+		t.Fatalf("count gaps: %v", err)
+	}
+	if gaps != 0 {
+		t.Fatalf("%d gaps were recorded for a continuous same-process resume", gaps)
+	}
+}
+
+// Scenario B: NetDock shuts down orderly and Xray restarts while NetDock is
+// down. Counters must not be treated as continuous; the new process is
+// baselined conservatively, the downtime interval is an explicit gap, and
+// the new process traffic is never attributed to the old epoch.
+func TestOrderlyShutdownThenCoreRestartIsConservative(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	epoch, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if err := repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 500},
+	}); err != nil {
+		t.Fatalf("ApplySample(500): %v", err)
+	}
+	if err := manager.CloseOrderly(context.Background(), "node-1"); err != nil {
+		t.Fatalf("CloseOrderly: %v", err)
+	}
+
+	// The core restarted while NetDock was down: a different PID and ticks.
+	next, err := manager.Observe(context.Background(), "node-1", identity(77), false, false)
+	if err != nil {
+		t.Fatalf("Observe after core restart: %v", err)
+	}
+	if next.ID == epoch.ID {
+		t.Fatal("the new process reused the old epoch")
+	}
+	var copied int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM traffic_cursors WHERE core_epoch_id = ?`, next.ID).Scan(&copied); err != nil {
+		t.Fatalf("count cursors: %v", err)
+	}
+	if copied != 0 {
+		t.Fatalf("%d cursors were copied across a process restart, want 0", copied)
+	}
+
+	// The first observation of the new process is a baseline, not traffic.
+	result, err := repo.ApplySample(context.Background(), "node-1", next, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 200},
+	})
+	if err != nil {
+		t.Fatalf("ApplySample(200): %v", err)
+	}
+	if len(result.LedgerEntries) != 0 {
+		t.Fatalf("ledger = %+v, want no entry for the unobservable baseline", result.LedgerEntries)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", next, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 300},
+	}); err != nil {
+		t.Fatalf("ApplySample(300): %v", err)
+	}
+	var total int
+	if err := db.QueryRow(`SELECT COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&total); err != nil {
+		t.Fatalf("sum ledger: %v", err)
+	}
+	if total != 600 {
+		t.Fatalf("ledger total = %d, want 500 (old observed) + 0 (baseline) + 100 (new delta)", total)
+	}
+	var oldIntegrity string
+	if err := db.QueryRow(`SELECT integrity_status FROM core_epochs WHERE id = ?`, epoch.ID).Scan(&oldIntegrity); err != nil {
+		t.Fatalf("read old epoch: %v", err)
+	}
+	if oldIntegrity != "COMPLETE" {
+		t.Fatalf("old epoch integrity = %s, want COMPLETE", oldIntegrity)
+	}
+	var ungraceful int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM traffic_gaps WHERE core_epoch_id = ? AND reason = 'UNGRACEFUL_EXIT'`, epoch.ID).Scan(&ungraceful); err != nil {
+		t.Fatalf("count ungraceful gaps: %v", err)
+	}
+	if ungraceful != 0 {
+		t.Fatal("an orderly shutdown was reported as an ungraceful exit")
+	}
+	var downtime int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM traffic_gaps WHERE core_epoch_id = ? AND reason = 'COLLECTOR_PAUSED'`, epoch.ID).Scan(&downtime); err != nil {
+		t.Fatalf("count downtime gaps: %v", err)
+	}
+	if downtime != 1 {
+		t.Fatal("the interval between the final sample and the new process was not recorded as a gap")
+	}
+	var newEpochLedger int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM usage_ledger WHERE core_epoch_id = ? AND delta_bytes = 500`, next.ID).Scan(&newEpochLedger); err != nil {
+		t.Fatalf("count new eaves: %v", err)
+	}
+	if newEpochLedger != 0 {
+		t.Fatal("old-process bytes were attributed to the new epoch")
+	}
+}

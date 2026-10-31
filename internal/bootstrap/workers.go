@@ -29,6 +29,13 @@ type WorkerStatus struct {
 	// Healthy reports a continuous stable run since the last failure. It is
 	// set only after the worker has actually executed for the stability
 	// window; a worker that keeps returning errors never becomes healthy.
+	//
+	// Contract: Healthy means "the worker loop is running stably"; it does
+	// NOT mean the most recent business operation (a traffic sample, a
+	// reconcile pass, a deployment recovery) succeeded. Business success is
+	// reported separately by component readiness (StatsService), deployment
+	// state and traffic gaps, and readiness must not be read as sampling
+	// success.
 	Healthy bool
 	// LastExit distinguishes PANIC, ERROR and STOPPED exits.
 	LastExit string

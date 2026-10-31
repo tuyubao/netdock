@@ -44,7 +44,13 @@ func (s *StartupState) SetCoreKnown(known bool) {
 	s.coreKnown = known
 }
 
-// SetWorkersHealthy records whether all background workers are healthy.
+// SetWorkersHealthy records whether all background workers are running
+// stably. It is a liveness/stability signal only: a healthy worker loop may
+// still have failed its latest business operation (for example a traffic
+// sample rejected as stale, or a reconcile pass that found the lease busy).
+// Those outcomes are reported through their own state (traffic gaps,
+// deployment state, component readiness) and must not be collapsed into this
+// flag.
 func (s *StartupState) SetWorkersHealthy(healthy bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -224,6 +224,100 @@ func (r *Repository) closeEpochTx(ctx context.Context, tx *sql.Tx, epoch *Epoch,
 	return nil
 }
 
+// findClosedEpochByIdentityTx returns the most recent closed epoch with the
+// given process identity, if any. The identity triple is unique per node, so
+// a resumed same process must reuse (reopen) its epoch instead of inserting
+// a conflicting one.
+func (r *Repository) findClosedEpochByIdentityTx(ctx context.Context, tx *sql.Tx, nodeID string, pid int, bootID string, startTicks uint64, processStartedMs int64) (*Epoch, error) {
+	query := `
+		SELECT id, node_id, pid, boot_id, process_start_ticks, process_started_ms,
+		       xray_uptime_seconds, reason, integrity_status, anomaly_reason,
+		       opened_at_ms, last_sampled_at_ms, incomplete_since_ms, closed_at_ms
+		FROM core_epochs
+		WHERE node_id = ? AND pid = ? AND closed_at_ms IS NOT NULL`
+	args := []any{nodeID, pid}
+	if bootID != "" && startTicks > 0 {
+		query += ` AND boot_id = ? AND process_start_ticks = ?`
+		args = append(args, bootID, startTicks)
+	} else {
+		query += ` AND process_started_ms = ?`
+		args = append(args, processStartedMs)
+	}
+	query += ` ORDER BY closed_at_ms DESC LIMIT 1`
+	epoch := &Epoch{}
+	err := scanEpoch(tx.QueryRowContext(ctx, query, args...), epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, "traffic.Repository.findClosedEpochByIdentity", "read epoch: %v", err)
+	}
+	return epoch, nil
+}
+
+// findLatestClosedEpochTx returns the most recently closed epoch of a node,
+// regardless of identity.
+func (r *Repository) findLatestClosedEpochTx(ctx context.Context, tx *sql.Tx, nodeID string) (*Epoch, error) {
+	epoch := &Epoch{}
+	err := scanEpoch(tx.QueryRowContext(ctx, `
+		SELECT id, node_id, pid, boot_id, process_start_ticks, process_started_ms,
+		       xray_uptime_seconds, reason, integrity_status, anomaly_reason,
+		       opened_at_ms, last_sampled_at_ms, incomplete_since_ms, closed_at_ms
+		FROM core_epochs WHERE node_id = ? AND closed_at_ms IS NOT NULL
+		ORDER BY closed_at_ms DESC LIMIT 1`, nodeID), epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, "traffic.Repository.findLatestClosedEpoch", "read epoch: %v", err)
+	}
+	return epoch, nil
+}
+
+// reopenEpochTx reopens a closed epoch of the same process after NetDock was
+// restarted. The counters continued, so the same epoch and its cursors stay
+// authoritative. Any historical gap rows remain untouched.
+func (r *Repository) reopenEpochTx(ctx context.Context, tx *sql.Tx, epoch *Epoch) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE core_epochs
+		SET integrity_status = 'OPEN', anomaly_reason = NULL,
+		    incomplete_since_ms = NULL, closed_at_ms = NULL
+		WHERE id = ?`, epoch.ID); err != nil {
+		return core.NewErrorf(core.ErrUnavailable, "traffic.Repository.reopenEpoch", "reopen epoch: %v", err)
+	}
+	epoch.Integrity = epochIntegrityOpen
+	epoch.Anomaly = nil
+	epoch.IncompleteSinceMs = nil
+	epoch.ClosedAtMs = nil
+	return nil
+}
+
+// recordDowntimeGapTx records the interval between the last sample of a
+// closed epoch and the first observation of a different process after a
+// NetDock restart. The old process traffic in that interval is unobservable
+// and is never fabricated.
+func (r *Repository) recordDowntimeGapTx(ctx context.Context, tx *sql.Tx, nodeID string, newEpoch *Epoch) error {
+	previous, err := r.findLatestClosedEpochTx(ctx, tx, nodeID)
+	if err != nil || previous == nil || previous.ID == newEpoch.ID {
+		return err
+	}
+	startedAt := previous.OpenedAtMs
+	if previous.LastSampledAtMs != nil {
+		startedAt = *previous.LastSampledAtMs
+	}
+	endedAt := newEpoch.OpenedAtMs
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO traffic_gaps
+			(id, node_id, core_epoch_id, runtime_key, reason, started_at_ms,
+			 ended_at_ms, details_json, created_at_ms)
+		VALUES (?, ?, ?, NULL, 'COLLECTOR_PAUSED', ?, ?, ?, `+dbNow+`)`,
+		ulid.Make().String(), nodeID, previous.ID, startedAt, endedAt,
+		`{"note":"the collector was stopped while the core restarted; the interval is unobservable"}`); err != nil {
+		return core.NewErrorf(core.ErrUnavailable, "traffic.Repository.recordDowntimeGap", "insert downtime gap: %v", err)
+	}
+	return nil
+}
+
 // copyCursorsFromSameIdentityTx carries the cursors of the most recent
 // closed epoch of the same process into a new epoch: the counters kept
 // counting while NetDock was down, so the delta chain continues without
