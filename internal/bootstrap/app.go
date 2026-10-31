@@ -26,6 +26,7 @@ import (
 	"netdock/internal/deployment"
 	"netdock/internal/health"
 	"netdock/internal/inbound"
+	"netdock/internal/operations"
 	"netdock/internal/process"
 	"netdock/internal/secret"
 	"netdock/internal/traffic"
@@ -69,6 +70,7 @@ type App struct {
 	checkpoint  *config.Checkpointer
 	deployments *deployment.Service
 	drafts      *config.DraftService
+	operations  *operations.Service
 	adapter     *xray.Adapter
 	supervisor  *Supervisor
 	engine      *gin.Engine
@@ -338,6 +340,43 @@ func (a *App) composeStep(ctx context.Context) error {
 		}
 	}
 	gate := &ReadinessGate{State: a.state, Ping: a.db.PingContext, Base: base}
+	var versionReader operations.VersionProbe
+	if versionProbe != nil {
+		versionReader = versionProbe
+	}
+	var statsReader core.TrafficCounterReader
+	if a.adapter != nil {
+		statsReader = a.adapter
+	}
+	var reconciler operations.Reconciler
+	if a.reconciler != nil {
+		reconciler = a.reconciler
+	}
+	a.operations, err = operations.NewService(operations.ServiceConfig{
+		DB: a.db, NodeID: a.nodeID, Coordinator: a.coord, Gate: a.deployRepo,
+		Deployments: a.deployRepo, Controller: a.controller, Version: versionReader,
+		Stats: statsReader, Identity: identity, Traffic: a.trafficDB,
+		Reconciler: reconciler, Retrier: a.userSvc, Readiness: gate,
+		AllowedVersions: xray.SupportedCoreVersions,
+		Workers: func() []operations.WorkerState {
+			if a.supervisor == nil {
+				return nil
+			}
+			snapshot := a.supervisor.Snapshot()
+			out := make([]operations.WorkerState, 0, len(snapshot))
+			for _, worker := range snapshot {
+				out = append(out, operations.WorkerState{
+					Name: worker.Name, Running: worker.Running, Healthy: worker.Healthy,
+					Restarts: worker.Restarts, LastExit: worker.LastExit, LastError: worker.LastError,
+				})
+			}
+			return out
+		},
+		Audits: audits, Logger: a.logger,
+	})
+	if err != nil {
+		return err
+	}
 	var deployer api.Deployer = unavailableDeployer{}
 	var rollbacker api.Rollbacker = unavailableRollbacker{}
 	if a.deployments != nil {
@@ -348,6 +387,7 @@ func (a *App) composeStep(ctx context.Context) error {
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
+		Operations: a.operations, System: a.operations,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, Audits: audits, Logger: a.logger,
 	})

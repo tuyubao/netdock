@@ -32,6 +32,7 @@ import (
 	"netdock/internal/database"
 	"netdock/internal/deployment"
 	"netdock/internal/inbound"
+	"netdock/internal/operations"
 	"netdock/internal/secret"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
@@ -95,6 +96,8 @@ type apiEnv struct {
 	store      *config.Store
 	drafts     *config.DraftService
 	rollbacker *fakeRollbacker
+	operator   *fakeOperator
+	system     *fakeSystem
 	adminName  string
 	password   string
 }
@@ -177,11 +180,14 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	rollbacker := &fakeRollbacker{dep: &deployment.Deployment{
 		ID: "rollback-1", NodeID: "node-1", CandidateRevisionID: "rev-1", State: deployment.StateActive,
 	}}
+	operator := &fakeOperator{}
+	system := &fakeSystem{status: &operations.SystemStatus{NodeID: "node-1"}}
 	engine, err := NewRouter(RouterConfig{
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
 		Store: store, Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,
+		Operations: operator, System: system,
 		Admins: adminRepo, Sessions: sessions, Limiter: auth.NewLoginLimiter(5, time.Minute),
 		Readiness: readiness, Audits: audit.NewRepository(db, secret.NewRedactor()),
 		AllowInsecureCookies: true,
@@ -191,7 +197,8 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	}
 	return &apiEnv{db: db, engine: engine, userRepo: userRepo, readiness: readiness,
 		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir, store: store,
-		drafts: drafts, rollbacker: rollbacker, adminName: username, password: password}
+		drafts: drafts, rollbacker: rollbacker, operator: operator, system: system,
+		adminName: username, password: password}
 }
 
 // writeAPITestCertificate creates a throwaway pair for inbound API tests.

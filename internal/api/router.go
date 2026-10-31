@@ -13,6 +13,7 @@ import (
 	"netdock/internal/auth"
 	"netdock/internal/config"
 	"netdock/internal/deployment"
+	"netdock/internal/operations"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
 )
@@ -36,6 +37,19 @@ type Rollbacker interface {
 	Rollback(ctx context.Context, req deployment.RollbackRequest) (*deployment.Deployment, error)
 }
 
+// OperatorActions exposes the bounded recovery actions.
+type OperatorActions interface {
+	Restart(ctx context.Context, nodeID string) (*operations.RestartResult, error)
+	Reconcile(ctx context.Context, nodeID string) (*user.ReconcileReport, error)
+	RetryOperation(ctx context.Context, operationID string) (*user.Operation, error)
+}
+
+// SystemStatusProvider exposes the truthful system and worker state.
+type SystemStatusProvider interface {
+	Status(ctx context.Context) (*operations.SystemStatus, error)
+	Workers(ctx context.Context) ([]operations.WorkerState, error)
+}
+
 // RouterConfig wires the API to application services. Every dependency is
 // required; a missing one would silently disable a security or truthfulness
 // control.
@@ -50,6 +64,8 @@ type RouterConfig struct {
 	Inbounds        InboundMutations
 	InboundQuery    InboundQueries
 	Drafts          *config.DraftService
+	Operations      OperatorActions
+	System          SystemStatusProvider
 	Admins          *auth.AdminRepository
 	Sessions        *auth.SessionManager
 	Limiter         *auth.LoginLimiter
@@ -89,6 +105,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: inbound query is required")
 	case cfg.Drafts == nil:
 		return nil, errors.New("api: draft service is required")
+	case cfg.Operations == nil:
+		return nil, errors.New("api: operator actions are required")
+	case cfg.System == nil:
+		return nil, errors.New("api: system status provider is required")
 	case cfg.Admins == nil:
 		return nil, errors.New("api: admin repository is required")
 	case cfg.Sessions == nil:
@@ -148,6 +168,11 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.POST("/config/rollback", s.rollbackConfig)
 	protected.GET("/deployments", s.listDeployments)
 	protected.GET("/runtime", s.runtimeState)
+	protected.POST("/runtime/restart", s.restartCore)
+	protected.POST("/runtime/reconcile", s.reconcileCore)
+	protected.POST("/operations/:id/retry", s.retryOperation)
+	protected.GET("/system/status", s.systemStatus)
+	protected.GET("/workers", s.workerStatus)
 	return engine, nil
 }
 

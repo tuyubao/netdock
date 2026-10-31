@@ -39,9 +39,10 @@ func (s *Service) Rollback(ctx context.Context, req RollbackRequest) (*Deploymen
 	}
 	defer s.releaseLease(lease)
 
-	if err := s.repo.AssertNodeMutable(ctx, req.NodeID); err != nil {
-		return nil, err
-	}
+	// A verified rollback is the retained operator recovery entry for a
+	// DEGRADED node: the current active content is unknown or failed, and
+	// restoring a digest-verified, re-validated RELEASE revision is how it is
+	// resolved. Every other mutation remains blocked by the gate.
 	generation, err := s.users.Generation(ctx, req.NodeID)
 	if err != nil {
 		return nil, err

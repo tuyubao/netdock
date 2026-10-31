@@ -18,6 +18,7 @@ import (
 	"netdock/internal/core"
 	"netdock/internal/deployment"
 	"netdock/internal/inbound"
+	"netdock/internal/user"
 )
 
 // maxBodyBytes bounds every request body.
@@ -71,6 +72,10 @@ func mapError(c *gin.Context, err error) {
 	case errors.Is(err, config.ErrRevisionConflict), errors.Is(err, config.ErrNothingToAdopt),
 		errors.Is(err, inbound.ErrRevisionConflict):
 		status, code, message = http.StatusConflict, "REVISION_CONFLICT", "the configuration revision conflicts with the current state"
+	case errors.Is(err, user.ErrOperationStale):
+		status, code, message = http.StatusConflict, "OPERATION_STALE", "the operation belongs to an older desired generation"
+	case errors.Is(err, user.ErrOperationNotRetryable):
+		status, code, message = http.StatusConflict, "OPERATION_NOT_RETRYABLE", "only a retryable or failed operation can be retried"
 	case errors.Is(err, inbound.ErrInUse):
 		status, code, message = http.StatusConflict, "INBOUND_IN_USE", "the inbound is referenced by user credentials and cannot be deleted"
 	case errors.Is(err, coordination.ErrLeaseHeld):

@@ -231,3 +231,31 @@ func TestRollbackIsBlockedByAnOpenDeployment(t *testing.T) {
 		t.Fatalf("rollback with an open deployment error = %v, want ErrDeploymentInProgress", err)
 	}
 }
+
+func TestRollbackResolvesADegradedNode(t *testing.T) {
+	e, first, _ := publishTwo(t)
+	if _, err := e.db.Exec(`INSERT INTO deployments
+		(id, node_id, candidate_revision_id, state, started_at_ms)
+		SELECT 'dep-degraded','node-1', candidate_revision_id, 'DEGRADED',
+		       (SELECT COALESCE(MAX(started_at_ms),0)+1 FROM deployments)
+		FROM deployments WHERE id = ?`, first.ID); err != nil {
+		t.Fatalf("insert DEGRADED deployment: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	dep, err := e.service.Rollback(context.Background(), RollbackRequest{
+		NodeID: "node-1", RevisionID: first.CandidateRevisionID,
+	})
+	if err != nil {
+		t.Fatalf("Rollback on DEGRADED: %v", err)
+	}
+	if dep.State != StateActive {
+		t.Fatalf("state = %s, want ACTIVE", dep.State)
+	}
+	latest, err := e.repo.Latest(context.Background(), "node-1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if latest.State != StateActive {
+		t.Fatalf("latest deployment = %s, want ACTIVE", latest.State)
+	}
+}

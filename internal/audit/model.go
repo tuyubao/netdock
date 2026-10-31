@@ -98,6 +98,7 @@ var AllowedDetailKeys = map[string]bool{
 	"inbound_id":      true,
 	"revision_id":     true,
 	"deployment_id":   true,
+	"pid":             true,
 
 	// Phase 1.1 resource descriptions. They are identifiers or counts only.
 	"tag":            true,

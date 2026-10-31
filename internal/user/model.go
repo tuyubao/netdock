@@ -311,6 +311,9 @@ var (
 	// ErrStateTransition marks an invalid business state transition, for
 	// example suspending a user that is not active.
 	ErrStateTransition = errors.New("user: invalid state transition")
+	// ErrOperationNotRetryable marks a retry of an operation that is not
+	// RETRYABLE or FAILED.
+	ErrOperationNotRetryable = errors.New("user: operation is not retryable")
 )
 
 // namespacePrefix is the runtime key namespace NetDock manages. Runtime

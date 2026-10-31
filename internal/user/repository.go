@@ -686,3 +686,55 @@ func (r *Repository) MarkRuntimeMissing(ctx context.Context, runtimeKeys []strin
 		return nil
 	})
 }
+
+// FindOperation returns one runtime user operation.
+func (r *Repository) FindOperation(ctx context.Context, id string) (*Operation, error) {
+	const op = "user.Repository.FindOperation"
+	operation := &Operation{}
+	err := scanOperation(r.db.QueryRowContext(ctx, operationColumns+` WHERE id = ?`, id), operation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, core.NewErrorf(core.ErrNotFound, op, "operation %q does not exist", id)
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read operation: %v", err)
+	}
+	return operation, nil
+}
+
+// findOperationTx returns one operation inside the caller's transaction.
+func (r *Repository) findOperationTx(ctx context.Context, tx *sql.Tx, id string) (*Operation, error) {
+	const op = "user.Repository.findOperation"
+	operation := &Operation{}
+	err := scanOperation(tx.QueryRowContext(ctx, operationColumns+` WHERE id = ?`, id), operation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, core.NewErrorf(core.ErrNotFound, op, "operation %q does not exist", id)
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read operation: %v", err)
+	}
+	return operation, nil
+}
+
+// requeueOperationTx returns a RETRYABLE or FAILED operation to the queue
+// with a fresh attempt budget. The state CAS makes the transition atomic with
+// the lease fence check the caller already performed.
+func (r *Repository) requeueOperationTx(ctx context.Context, tx *sql.Tx, id string) error {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE runtime_user_operations
+		SET state = 'PENDING', attempts = 0, next_attempt_at_ms = `+dbNow+`,
+		    error_code = NULL, error_message = NULL,
+		    lease_owner = NULL, lease_expires_at_ms = NULL, fencing_token = NULL,
+		    updated_at_ms = `+dbNow+`
+		WHERE id = ? AND state IN ('RETRYABLE','FAILED')`, id)
+	if err != nil {
+		return core.NewErrorf(core.ErrUnavailable, "user.Repository.requeueOperation", "requeue operation: %v", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return core.NewErrorf(core.ErrUnavailable, "user.Repository.requeueOperation", "count requeue: %v", err)
+	}
+	if affected != 1 {
+		return ErrOperationNotRetryable
+	}
+	return nil
+}
