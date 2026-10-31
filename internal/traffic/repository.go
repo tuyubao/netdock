@@ -276,7 +276,10 @@ func (r *Repository) findLatestClosedEpochTx(ctx context.Context, tx *sql.Tx, no
 
 // reopenEpochTx reopens a closed epoch of the same process after NetDock was
 // restarted. The counters continued, so the same epoch and its cursors stay
-// authoritative. Any historical gap rows remain untouched.
+// authoritative. Any historical gap rows remain untouched: gap facts live
+// in traffic_gaps (epoch id, reason, interval, last known counter, details),
+// so clearing the transient integrity/anomaly columns does not lose the
+// recorded loss history. Queries must read traffic_gaps for provenance.
 func (r *Repository) reopenEpochTx(ctx context.Context, tx *sql.Tx, epoch *Epoch) error {
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE core_epochs

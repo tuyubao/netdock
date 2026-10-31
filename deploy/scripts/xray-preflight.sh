@@ -20,4 +20,10 @@ grep -q 'ip daddr 127.0.0.1 tcp dport 10085 meta skuid @api_clients accept' <<<"
   || fail "the allow rule for 127.0.0.1:10085 is missing"
 grep -q 'ip daddr 127.0.0.1 tcp dport 10085 meta skuid != @api_clients reject' <<<"$chain" \
   || fail "the fail-closed reject rule is missing"
+# A stale or rogue third rule for the IPv4 tuple (for example an unrestricted
+# accept) would bypass the ACL: require exactly the two reviewed rules.
+ipv4_rules="$(grep -c 'ip daddr 127.0.0.1 tcp dport 10085' <<<"$chain" || true)"
+[[ "$ipv4_rules" == "2" ]] || fail "expected exactly two IPv4 ACL rules for 127.0.0.1:10085, found ${ipv4_rules}"
+grep -q 'ip6 daddr ::1 tcp dport 10085 reject' <<<"$chain" \
+  || fail "the IPv6 loopback management port is not closed"
 exit 0

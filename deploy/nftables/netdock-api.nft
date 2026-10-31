@@ -14,5 +14,6 @@ table inet netdock_acl {
 
         ip daddr 127.0.0.1 tcp dport 10085 meta skuid @api_clients accept
         ip daddr 127.0.0.1 tcp dport 10085 meta skuid != @api_clients reject
+        ip6 daddr ::1 tcp dport 10085 reject
     }
 }

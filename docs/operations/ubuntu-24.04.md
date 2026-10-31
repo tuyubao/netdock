@@ -45,14 +45,31 @@ does not authorize changes to an existing production host by itself.
 - `NFTSet=user:inet:netdock_acl:api_clients` registers the netdock UID in the
   nftables set. An empty set rejects every API connection (fail-closed).
   Only `127.0.0.1:10085` is filtered; other host traffic is untouched.
-- Xray refuses to start when the table, set or either ACL rule is missing
-  (`xray-preflight.sh`). The preflight only reads nftables state.
+- Xray refuses to start when the table, set or the ACL rules are missing
+  (`xray-preflight.sh`). The preflight only reads nftables state. **It is a
+  point-in-time startup gate, not continuous enforcement**: a later
+  `nft flush ruleset` or a reload that omits this fragment removes the
+  protection while Xray keeps running. Persist the fragment in the host's
+  nftables configuration, never reload with a bare flush, and re-run
+  `install-check.sh` after any firewall change. Continuous tamper detection
+  is deferred to the isolated acceptance.
+- The ACL matches IPv4 `127.0.0.1:10085` and rejects IPv6 `::1:10085`
+  explicitly; Xray never binds the IPv6 tuple. Other loopback aliases are
+  not listeners for the fixed Xray endpoint. Root and any process holding
+  `CAP_NET_ADMIN` can modify the rules or connect directly and are outside
+  the UID ACL threat model.
+- Docker manages its own iptables/nftables tables; the separate
+  `inet netdock_acl` table does not conflict with Docker chains. A host-wide
+  `nft flush ruleset` is the dangerous operation described above.
 - The polkit rule is limited to subject `netdock`, action
   `org.freedesktop.systemd1.manage-units`, unit `xray.service`, verb
   `restart`. There is no sudo grant and no wildcard systemd permission.
 - If the deployed polkit version cannot reliably distinguish the `verb`
   detail, do not widen the rule: replace it with a root-owned, zero-argument
   restart helper (per the architecture) before enabling deployment.
+  **Status: the verb-detail restriction is not yet verified on a live
+  polkit host; least-privilege acceptance remains open until the runtime
+  restart/start/stop/kill tests pass on an isolated host.**
 
 ## Health and reverse proxy
 

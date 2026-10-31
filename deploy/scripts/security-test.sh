@@ -73,6 +73,7 @@ static_checks() {
   grep -q 'priority -10' "$NFT_FILE" || fail "the output hook priority is wrong"
   grep -q 'meta skuid @api_clients accept' "$NFT_FILE" || fail "the allow rule is missing"
   grep -q 'meta skuid != @api_clients reject' "$NFT_FILE" || fail "the fail-closed reject rule is missing"
+  grep -q 'ip6 daddr ::1 tcp dport 10085 reject' "$NFT_FILE" || fail "the IPv6 loopback management port is not closed"
   note "nftables rules are fail-closed"
 
   grep -q 'subject.user === "netdock"' "$POLKIT_RULE" || fail "the polkit subject is not netdock"
@@ -93,6 +94,8 @@ static_checks() {
   grep -q 'list chain' "$PREFLIGHT" || fail "the preflight does not check the nft chain"
   grep -q 'meta skuid @api_clients accept' "$PREFLIGHT" || fail "the preflight does not check the allow rule"
   grep -q 'meta skuid != @api_clients reject' "$PREFLIGHT" || fail "the preflight does not check the reject rule"
+  grep -q 'expected exactly two IPv4 ACL rules' "$PREFLIGHT" || fail "the preflight does not reject extra IPv4 rules"
+  grep -q 'ip6 daddr ::1 tcp dport 10085 reject' "$PREFLIGHT" || fail "the preflight does not check the IPv6 close"
   if grep -RqE --exclude=security-test.sh 'nft[[:space:]]+(add|delete|flush)|systemctl[[:space:]]+(start|stop|restart|enable|disable)' "$DEPLOY"; then
     fail "a deployment script modifies host state"
   fi

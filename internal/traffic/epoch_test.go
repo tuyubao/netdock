@@ -1081,3 +1081,44 @@ func TestOrderlyShutdownThenCoreRestartIsConservative(t *testing.T) {
 		t.Fatal("old-process bytes were attributed to the new epoch")
 	}
 }
+
+// Reopening a same-process epoch clears the transient integrity/anomaly
+// columns but must preserve the historical gap rows that record the loss.
+func TestReopeningAnEpochPreservesGapTraceability(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	if _, err := db.Exec(`INSERT INTO core_epochs
+		(id, node_id, pid, boot_id, process_start_ticks, process_started_ms,
+		 reason, integrity_status, anomaly_reason, incomplete_since_ms,
+		 opened_at_ms, last_sampled_at_ms, closed_at_ms)
+		VALUES ('legacy-open','node-1',42,'boot-a',12345,?, 'START','INCOMPLETE','API_UNAVAILABLE',500,100,500,900)`,
+		time.Unix(1000, 0).UnixMilli()); err != nil {
+		t.Fatalf("insert epoch: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO traffic_gaps
+		(id, node_id, core_epoch_id, reason, started_at_ms, ended_at_ms, details_json, created_at_ms)
+		VALUES ('gap-1','node-1','legacy-open','API_UNAVAILABLE',500,900,'{"note":"historical"}',900)`); err != nil {
+		t.Fatalf("insert gap: %v", err)
+	}
+	manager := newEpochManager(t, db)
+	epoch, err := manager.Observe(context.Background(), "node-1", core.CoreProcessIdentity{
+		PID: 42, BootID: "boot-a", StartTicks: 12345,
+		StartedAt: time.Unix(1000, 0), UptimeSeconds: 1,
+	}, false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if epoch.ID != "legacy-open" || epoch.Integrity != "OPEN" {
+		t.Fatalf("epoch = %+v, want the same epoch reopened", epoch)
+	}
+	var gaps int
+	var reason string
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(MAX(reason),'') FROM traffic_gaps WHERE core_epoch_id = 'legacy-open'`).Scan(&gaps, &reason); err != nil {
+		t.Fatalf("read gaps: %v", err)
+	}
+	if gaps != 1 || reason != "API_UNAVAILABLE" {
+		t.Fatalf("gaps = %d/%s, want the historical API_UNAVAILABLE gap preserved", gaps, reason)
+	}
+}
