@@ -500,27 +500,31 @@ func (a *App) shutdown(ctx context.Context) error {
 }
 
 func (a *App) cleanup(ctx context.Context) {
+	hooks := shutdownHooks{
+		CloseAdapter: func() {
+			if a.adapter != nil {
+				_ = a.adapter.Close()
+			}
+		},
+		CloseDB: func() {
+			if a.db != nil {
+				_ = a.db.Close()
+			}
+		},
+	}
 	if a.httpServer != nil {
-		_ = a.httpServer.Shutdown(ctx)
+		hooks.StopHTTP = a.httpServer.Shutdown
 	}
 	if a.supervisor != nil {
-		if err := a.supervisor.Stop(ctx); err != nil {
-			a.logger.Warn("worker shutdown incomplete", slog.String("error", err.Error()))
-		}
+		hooks.StopWorkers = a.supervisor.Stop
 	}
 	if a.collector != nil && a.nodeID != "" {
-		sampleCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if err := a.collector.Sample(sampleCtx, a.nodeID); err != nil {
-			a.logger.Warn("final traffic sample failed", slog.String("error", err.Error()))
-		}
-		cancel()
+		hooks.FinalSample = func(ctx context.Context) error { return a.collector.Sample(ctx, a.nodeID) }
 	}
-	if a.adapter != nil {
-		_ = a.adapter.Close()
+	if a.epochs != nil && a.nodeID != "" {
+		hooks.CloseOrderly = func(ctx context.Context) error { return a.epochs.CloseOrderly(ctx, a.nodeID) }
 	}
-	if a.db != nil {
-		_ = a.db.Close()
-	}
+	runShutdown(ctx, hooks, a.logger)
 }
 
 // singleNodeID returns the node id of a single-node deployment, or an empty

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -795,5 +796,116 @@ func TestLegacyEpochWithoutIdentityIsNotTrusted(t *testing.T) {
 	}
 	if len(result.Gaps) == 0 {
 		t.Fatal("no gap was recorded for the untrusted legacy identity")
+	}
+}
+
+// TestCloseOrderlyRequiresASuccessfulSample pins the shutdown rule: an epoch
+// without a successful final sample is never marked COMPLETE.
+func TestCloseOrderlyRequiresASuccessfulSample(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	epoch, err := manager.Observe(context.Background(), "node-1", identity(42), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if err := manager.CloseOrderly(context.Background(), "node-1"); err != nil {
+		t.Fatalf("CloseOrderly without a sample: %v", err)
+	}
+	var integrity string
+	if err := db.QueryRow(`SELECT integrity_status FROM core_epochs WHERE id = ?`, epoch.ID).Scan(&integrity); err != nil {
+		t.Fatalf("read epoch: %v", err)
+	}
+	if integrity != "OPEN" {
+		t.Fatalf("epoch integrity = %s after closing without a sample, want OPEN", integrity)
+	}
+
+	if err := repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 100},
+	}); err != nil {
+		t.Fatalf("ApplySample: %v", err)
+	}
+	if err := manager.CloseOrderly(context.Background(), "node-1"); err != nil {
+		t.Fatalf("CloseOrderly after a sample: %v", err)
+	}
+	if err := db.QueryRow(`SELECT integrity_status FROM core_epochs WHERE id = ?`, epoch.ID).Scan(&integrity); err != nil {
+		t.Fatalf("read epoch: %v", err)
+	}
+	if integrity != "COMPLETE" {
+		t.Fatalf("epoch integrity = %s after a successful final sample, want COMPLETE", integrity)
+	}
+}
+
+// TestConcurrentObservationAndStaleSamples exercises the core monitor and a
+// collector racing: stale samples are rejected, ledger rows stay unique, and
+// no sample is attributed to an epoch other than the one it was read under.
+func TestConcurrentObservationAndStaleSamples(t *testing.T) {
+	db := testDB(t)
+	insertNode(t, db, "node-1")
+	insertUser(t, db, "user-a")
+	insertCredential(t, db, "cred-a", "user-a", "nd:a")
+	manager := newEpochManager(t, db)
+	repo := NewRepository(db)
+
+	epoch, err := manager.Observe(context.Background(), "node-1", identity(41), false, false)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if err := repo.SeedKnownZeroUser(context.Background(), "node-1", "nd:a"); err != nil {
+		t.Fatalf("SeedKnownZeroUser: %v", err)
+	}
+	if _, err := repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+		{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: 100},
+	}); err != nil {
+		t.Fatalf("ApplySample: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			observed := identity(41)
+			if i%2 == 0 {
+				observed = identity(42)
+			}
+			_, _ = manager.Observe(context.Background(), "node-1", observed, false, false)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _ = repo.ApplySample(context.Background(), "node-1", epoch, []core.UserCounter{
+				{RuntimeKey: "nd:a", Direction: core.DirectionUplink, Bytes: uint64(101 + i)},
+			})
+		}
+	}()
+	wg.Wait()
+
+	var rows, sum int
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(delta_bytes),0) FROM usage_ledger`).Scan(&rows, &sum); err != nil {
+		t.Fatalf("count ledger: %v", err)
+	}
+	if rows == 0 {
+		t.Fatal("no ledger rows were captured")
+	}
+	// The last counter value in the loop is 120; a stale sample must never
+	// add more than the final observable counter.
+	if sum > 120 {
+		t.Fatalf("ledger sum = %d, cannot exceed the final sampled counter (120)", sum)
+	}
+	var distinct int
+	if err := db.QueryRow(`SELECT COUNT(DISTINCT idempotency_key) FROM usage_ledger`).Scan(&distinct); err != nil {
+		t.Fatalf("count keys: %v", err)
+	}
+	if distinct != rows {
+		t.Fatalf("%d rows but %d distinct idempotency keys", rows, distinct)
 	}
 }

@@ -248,3 +248,22 @@ func startTicksPtr(value uint64) *uint64 {
 	}
 	return &value
 }
+
+// CloseOrderly marks the open epoch COMPLETE after a successful final
+// sample. It must only be called when the sample succeeded: a failed,
+// timed-out, or stale sample leaves the epoch OPEN so the next observation
+// records the appropriate INCOMPLETE anomaly and gap.
+func (m *EpochManager) CloseOrderly(ctx context.Context, nodeID string) error {
+	return database.WithImmediateTx(ctx, m.repo.db, func(tx *sql.Tx) error {
+		open, err := m.repo.findOpenEpochTx(ctx, tx, nodeID)
+		if err != nil {
+			return err
+		}
+		if open == nil || open.LastSampledAtMs == nil {
+			// No epoch or no successful sample: closing COMPLETE would claim
+			// an observation that never happened.
+			return nil
+		}
+		return m.repo.closeEpochTx(ctx, tx, open, epochIntegrityComplete, "")
+	})
+}

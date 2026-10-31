@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -27,6 +26,14 @@ type WorkerStatus struct {
 	Running   bool
 	Restarts  int
 	LastError string
+	// Healthy reports a continuous stable run since the last failure. It is
+	// set only after the worker has actually executed for the stability
+	// window; a worker that keeps returning errors never becomes healthy.
+	Healthy bool
+	// LastExit distinguishes PANIC, ERROR and STOPPED exits.
+	LastExit string
+
+	attempt uint64
 }
 
 // SupervisorConfig configures a Supervisor.
@@ -44,14 +51,13 @@ type SupervisorConfig struct {
 // liveness endpoint; it only lowers readiness until the worker has run
 // stably again.
 type Supervisor struct {
-	cfg        SupervisorConfig
-	mu         sync.Mutex
-	statuses   map[string]*WorkerStatus
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	failureGen atomic.Uint64
-	started    bool
-	stopped    bool
+	cfg      SupervisorConfig
+	mu       sync.Mutex
+	statuses map[string]*WorkerStatus
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	started  bool
+	stopped  bool
 }
 
 // NewSupervisor returns a supervisor.
@@ -103,9 +109,11 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.started = true
 	childCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
-	s.cfg.State.SetWorkersHealthy(true)
+	// Workers are not healthy until they have run stably; a worker that
+	// fails immediately must never produce a ready window.
+	s.cfg.State.SetWorkersHealthy(false)
 	for _, worker := range s.cfg.Workers {
-		status := &WorkerStatus{Name: worker.Name, Running: true}
+		status := &WorkerStatus{Name: worker.Name, Running: true, LastExit: "STARTED"}
 		s.statuses[worker.Name] = status
 		s.wg.Add(1)
 		go s.runWorker(childCtx, worker, status)
@@ -119,25 +127,41 @@ func (s *Supervisor) runWorker(ctx context.Context, worker Worker, status *Worke
 	backoff := s.cfg.Backoff
 	for {
 		if ctx.Err() != nil {
-			s.setRunning(status, false)
+			s.finish(status)
 			return
 		}
+		s.mu.Lock()
+		status.attempt++
+		attempt := status.attempt
+		status.Running = true
+		s.mu.Unlock()
+
+		// Health is earned by a real stable run, not by a timer after a
+		// failure: the timer only fires if this attempt is still running.
+		stable := time.AfterFunc(s.cfg.StabilityWindow, func() {
+			s.markStable(worker.Name, attempt)
+		})
 		startedAt := time.Now()
-		err := safeCall(ctx, worker.Run)
+		err, panicked := safeRunWorker(ctx, worker.Run)
+		stable.Stop()
 		if ctx.Err() != nil {
-			s.setRunning(status, false)
+			s.finish(status)
 			return
 		}
 		if err == nil {
 			err = errors.New("worker returned unexpectedly")
 		}
-		s.recordFailure(worker.Name, status, err)
+		kind := "ERROR"
+		if panicked {
+			kind = "PANIC"
+		}
+		s.recordFailure(worker.Name, status, err, kind)
 		if time.Since(startedAt) > s.cfg.StabilityWindow {
 			backoff = s.cfg.Backoff
 		}
 		select {
 		case <-ctx.Done():
-			s.setRunning(status, false)
+			s.finish(status)
 			return
 		case <-time.After(backoff):
 		}
@@ -147,34 +171,67 @@ func (s *Supervisor) runWorker(ctx context.Context, worker Worker, status *Worke
 				backoff = s.cfg.MaxBackoff
 			}
 		}
-		s.setRunning(status, true)
 	}
 }
 
-// recordFailure marks readiness unhealthy and schedules a stable restart.
-func (s *Supervisor) recordFailure(name string, status *WorkerStatus, err error) {
+// markStable promotes a worker to healthy only if the attempt it was
+// scheduled for is still running.
+func (s *Supervisor) markStable(name string, attempt uint64) {
+	s.mu.Lock()
+	status, ok := s.statuses[name]
+	if !ok || !status.Running || status.attempt != attempt {
+		s.mu.Unlock()
+		return
+	}
+	status.Healthy = true
+	allHealthy := true
+	for _, other := range s.statuses {
+		if !other.Healthy {
+			allHealthy = false
+			break
+		}
+	}
+	s.mu.Unlock()
+	if allHealthy {
+		s.cfg.State.SetWorkersHealthy(true)
+	}
+}
+
+// finish records a worker stop due to cancellation.
+func (s *Supervisor) finish(status *WorkerStatus) {
+	s.mu.Lock()
+	status.Running = false
+	status.Healthy = false
+	status.LastExit = "STOPPED"
+	s.mu.Unlock()
+	s.cfg.State.SetWorkersHealthy(false)
+}
+
+// safeRunWorker runs a worker and reports a panic separately from an error.
+func safeRunWorker(ctx context.Context, fn func(context.Context) error) (err error, panicked bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("panic: %v", recovered)
+			panicked = true
+		}
+	}()
+	return fn(ctx), false
+}
+
+// recordFailure marks readiness unhealthy; recovery only happens after a
+// stable run.
+func (s *Supervisor) recordFailure(name string, status *WorkerStatus, err error, kind string) {
 	s.mu.Lock()
 	status.Restarts++
 	status.LastError = err.Error()
 	status.Running = false
-	generation := s.failureGen.Add(1)
+	status.Healthy = false
+	status.LastExit = kind
 	s.mu.Unlock()
 
 	s.cfg.State.SetWorkersHealthy(false)
 	s.cfg.Logger.Warn("background worker failed; restarting",
-		slog.String("worker", name), slog.String("error", err.Error()))
-
-	time.AfterFunc(s.cfg.StabilityWindow, func() {
-		if s.failureGen.Load() == generation {
-			s.cfg.State.SetWorkersHealthy(true)
-		}
-	})
-}
-
-func (s *Supervisor) setRunning(status *WorkerStatus, running bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	status.Running = running
+		slog.String("worker", name), slog.String("error", err.Error()), slog.String("kind", kind))
 }
 
 // Stop cancels the workers and waits for them to return.
