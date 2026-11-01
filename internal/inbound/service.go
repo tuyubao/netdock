@@ -11,7 +11,6 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
-	"netdock/internal/audit"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/database"
@@ -75,8 +74,6 @@ type ServiceConfig struct {
 	Gate MutationGate
 	// TLS maps controlled references to existing TLS material.
 	TLS *TLSResolver
-	// Audits receives success audit events. It may be nil.
-	Audits *audit.Repository
 	// Logger receives identifier-only events.
 	Logger *slog.Logger
 }
@@ -88,7 +85,6 @@ type Service struct {
 	coord  *coordination.Coordinator
 	gate   MutationGate
 	tls    *TLSResolver
-	audits *audit.Repository
 	logger *slog.Logger
 }
 
@@ -111,7 +107,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		logger = slog.New(discardLogHandler{})
 	}
 	return &Service{db: cfg.DB, repo: cfg.Repo, coord: cfg.Coordinator, gate: cfg.Gate,
-		tls: cfg.TLS, audits: cfg.Audits, logger: logger}, nil
+		tls: cfg.TLS, logger: logger}, nil
 }
 
 // Create validates, resolves TLS material and inserts a new inbound under the
@@ -180,7 +176,6 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*Inbound, erro
 			slog.String("error_class", errorClassName(err)))
 		return nil, err
 	}
-	s.audit(ctx, "inbound.create", inbound)
 	return inbound, nil
 }
 
@@ -282,7 +277,6 @@ func (s *Service) Update(ctx context.Context, req UpdateRequest) (*Inbound, erro
 			slog.String("error_class", errorClassName(err)))
 		return nil, err
 	}
-	s.audit(ctx, "inbound.update", updated)
 	return updated, nil
 }
 
@@ -362,7 +356,6 @@ func (s *Service) Delete(ctx context.Context, id string, expectedRevision int64)
 		}
 		return err
 	}
-	s.audit(ctx, "inbound.delete", existing)
 	return nil
 }
 
@@ -425,24 +418,6 @@ func (s *Service) release(lease *coordination.Lease, op string) {
 	if err := lease.Release(context.Background()); err != nil {
 		s.logger.Debug("inbound lease release failed", slog.String("op", op),
 			slog.String("error_class", errorClassName(err)))
-	}
-}
-
-// audit records identifiers only: no TLS reference, path or material.
-func (s *Service) audit(ctx context.Context, action string, inbound *Inbound) {
-	if s.audits == nil || inbound == nil {
-		return
-	}
-	event := audit.NewEvent(action, "inbound", audit.OutcomeSuccess)
-	event.ActorType = audit.ActorSystem
-	event.ResourceID = inbound.ID
-	event.Details = map[string]any{
-		"node_id": inbound.NodeID, "inbound_id": inbound.ID, "tag": inbound.Tag,
-		"protocol": string(inbound.Protocol), "revision": inbound.Revision,
-		"generation": inbound.DesiredGeneration,
-	}
-	if err := s.audits.Append(ctx, event); err != nil {
-		s.logger.Warn("inbound audit append failed", slog.String("action", action))
 	}
 }
 

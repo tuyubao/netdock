@@ -211,7 +211,7 @@ func (a *App) composeStep(ctx context.Context) error {
 	}
 	a.inbounds, err = inbound.NewService(inbound.ServiceConfig{
 		DB: a.db, Repo: inbound.NewRepository(a.db), Coordinator: a.coord,
-		Gate: a.deployRepo, TLS: tlsResolver, Audits: audits, Logger: a.logger,
+		Gate: a.deployRepo, TLS: tlsResolver, Logger: a.logger,
 	})
 	if err != nil {
 		return err

@@ -67,6 +67,13 @@ func TestCreateInboundIsAuthenticatedFencedAndPathFree(t *testing.T) {
 	if strings.Contains(details, e.tlsDir) || strings.Contains(details, "BEGIN") {
 		t.Fatalf("the audit record leaks TLS material: %s", details)
 	}
+	var auditCount int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action='inbound.create' AND outcome='SUCCESS'`).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("inbound create audit records = %d, want exactly 1", auditCount)
+	}
 
 	list := e.do(t, http.MethodGet, "/api/v1/inbounds?node_id=node-1", nil, login.cookie, "")
 	if list.Code != http.StatusOK {
