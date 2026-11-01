@@ -26,6 +26,11 @@ info:
     HttpOnly, SameSite=Strict, Path=/, Secure outside local development;
     X-Forwarded-For is not trusted for client identification.
 
+    In control mode /api/v1 is a bounded compatibility layer for the node
+    migrated in place. Responses carry Deprecation, Sunset and Link headers;
+    new integrations must use /api/v2/nodes/{node_id}/... . Standalone mode
+    keeps /api/v1 as the primary contract without those headers.
+
     Protected mutation endpoints accept Idempotency-Key. When omitted the
     server generates one and returns it; repeating the same key and request
     within 24 hours replays the stored response, while reusing a key for a

@@ -96,6 +96,9 @@ type RouterConfig struct {
 	// subscription endpoint. Defaults are installed when nil.
 	SubscriptionIPLimiter    *subscription.RateLimiter
 	SubscriptionTokenLimiter *subscription.RateLimiter
+	// ControlMode marks the v1 API as a bounded compatibility layer for the
+	// in-place migrated node.
+	ControlMode bool
 	// AllowInsecureCookies permits a non-Secure session cookie. It exists
 	// only for local development and automated tests; production
 	// composition must leave it false.
@@ -201,6 +204,14 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	engine.GET("/health/ready", s.readyHandler)
 
 	api := engine.Group("/api/v1")
+	if cfg.ControlMode {
+		api.Use(func(c *gin.Context) {
+			c.Header("Deprecation", "true")
+			c.Header("Sunset", "Wed, 30 Jun 2027 00:00:00 GMT")
+			c.Header("Link", `</api/v2/nodes>; rel="successor-version"`)
+			c.Next()
+		})
+	}
 	api.POST("/auth/login", s.login)
 	api.POST("/auth/logout", auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions), s.logout)
 	api.GET("/subscriptions/public/:token", s.publicSubscription)

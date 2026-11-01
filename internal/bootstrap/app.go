@@ -575,7 +575,8 @@ func (a *App) composeStep(ctx context.Context) error {
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
 		Operations: operatorActions, System: systemStatus,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
-		Readiness: gate, AgentRuntime: a.agentRuntimeReadiness(), Audits: audits, Logger: a.logger,
+		Readiness: gate, AgentRuntime: a.agentRuntimeReadiness(), ControlMode: a.controlMode,
+		Audits: audits, Logger: a.logger,
 	})
 	if err != nil {
 		return err
