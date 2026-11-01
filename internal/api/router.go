@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -15,6 +16,7 @@ import (
 	"netdock/internal/config"
 	"netdock/internal/deployment"
 	"netdock/internal/operations"
+	"netdock/internal/subscription"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
 )
@@ -60,6 +62,9 @@ type RouterConfig struct {
 	UserQuery       *user.Repository
 	Traffic         *traffic.Repository
 	Store           *config.Store
+	Nodes           NodeQueries
+	NodeMutations   NodeMutations
+	Subscriptions   *subscription.Service
 	Deployer        Deployer
 	Rollbacker      Rollbacker
 	DeploymentQuery *deployment.Repository
@@ -74,6 +79,10 @@ type RouterConfig struct {
 	Readiness       ReadinessProvider
 	Audits          *audit.Repository
 	Logger          *slog.Logger
+	// SubscriptionIPLimiter and SubscriptionTokenLimiter bound the public
+	// subscription endpoint. Defaults are installed when nil.
+	SubscriptionIPLimiter    *subscription.RateLimiter
+	SubscriptionTokenLimiter *subscription.RateLimiter
 	// AllowInsecureCookies permits a non-Secure session cookie. It exists
 	// only for local development and automated tests; production
 	// composition must leave it false.
@@ -97,6 +106,12 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: traffic repository is required")
 	case cfg.Store == nil:
 		return nil, errors.New("api: revision store is required")
+	case cfg.Nodes == nil:
+		return nil, errors.New("api: node query is required")
+	case cfg.NodeMutations == nil:
+		return nil, errors.New("api: node mutation service is required")
+	case cfg.Subscriptions == nil:
+		return nil, errors.New("api: subscription service is required")
 	case cfg.Deployer == nil:
 		return nil, errors.New("api: deployment service is required")
 	case cfg.Rollbacker == nil:
@@ -125,6 +140,12 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	if !cfg.Sessions.Secure() && !cfg.AllowInsecureCookies {
 		return nil, errors.New("api: the session cookie must be Secure outside local development")
 	}
+	if cfg.SubscriptionIPLimiter == nil {
+		cfg.SubscriptionIPLimiter = subscription.NewRateLimiter(30, time.Minute, 10000)
+	}
+	if cfg.SubscriptionTokenLimiter == nil {
+		cfg.SubscriptionTokenLimiter = subscription.NewRateLimiter(60, time.Minute, 10000)
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -148,11 +169,20 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	api := engine.Group("/api/v1")
 	api.POST("/auth/login", s.login)
 	api.POST("/auth/logout", auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions), s.logout)
+	api.GET("/subscriptions/public/:token", s.publicSubscription)
 
 	protected := api.Group("")
 	protected.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions),
 		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly(), idempotencyMiddleware(cfg.DB))
 	protected.GET("/auth/me", s.me)
+	protected.GET("/nodes", s.listNodes)
+	protected.GET("/subscriptions", s.listSubscriptions)
+	protected.POST("/subscriptions", s.createSubscription)
+	protected.POST("/subscriptions/:id/rotate", s.rotateSubscription)
+	protected.DELETE("/subscriptions/:id", s.revokeSubscription)
+	protected.GET("/subscriptions/:id/preview",
+		auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.previewSubscription)
+	protected.PATCH("/nodes/:id", s.updateNode)
 	protected.GET("/users", s.listUsers)
 	protected.POST("/users", s.createUser)
 	protected.POST("/users/:id/suspend", s.suspendUser)

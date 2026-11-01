@@ -14,7 +14,7 @@ const dbNow = `CAST(unixepoch('subsec')*1000 AS INTEGER)`
 
 const inboundColumns = `
 	SELECT id, node_id, tag, protocol, enabled, listen_address, listen_port,
-	       tls_json, revision, created_at_ms, updated_at_ms
+	       advertised_port, tls_json, revision, created_at_ms, updated_at_ms
 	FROM inbounds`
 
 // Repository persists inbound rows. It performs no business validation: the
@@ -83,15 +83,20 @@ func findInboundTx(ctx context.Context, tx *sql.Tx, id string) (*Inbound, error)
 
 func scanInbound(row interface{ Scan(...any) error }) (*Inbound, error) {
 	var (
-		inbound  Inbound
-		protocol string
-		enabled  int
-		tlsJSON  []byte
+		inbound        Inbound
+		protocol       string
+		enabled        int
+		advertisedPort sql.NullInt64
+		tlsJSON        []byte
 	)
 	if err := row.Scan(&inbound.ID, &inbound.NodeID, &inbound.Tag, &protocol, &enabled,
-		&inbound.ListenAddress, &inbound.Port, &tlsJSON, &inbound.Revision,
+		&inbound.ListenAddress, &inbound.Port, &advertisedPort, &tlsJSON, &inbound.Revision,
 		&inbound.CreatedAtMs, &inbound.UpdatedAtMs); err != nil {
 		return nil, err
+	}
+	if advertisedPort.Valid {
+		port := uint32(advertisedPort.Int64)
+		inbound.AdvertisedPort = &port
 	}
 	inbound.Protocol = protocolFromDB(protocol)
 	inbound.Enabled = enabled == 1
@@ -199,10 +204,11 @@ func insertTx(ctx context.Context, tx *sql.Tx, inbound *Inbound, tlsJSON []byte)
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO inbounds
 			(id, node_id, tag, protocol, enabled, listen_address, listen_port,
-			 transport_json, tls_json, revision, created_at_ms, updated_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, `+dbNow+`, `+dbNow+`)`,
+			 advertised_port, transport_json, tls_json, revision, created_at_ms, updated_at_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, `+dbNow+`, `+dbNow+`)`,
 		inbound.ID, inbound.NodeID, inbound.Tag, protocolToDB(inbound.Protocol),
 		boolToInt(inbound.Enabled), inbound.ListenAddress, inbound.Port,
+		nullablePort(inbound.AdvertisedPort),
 		string(transportJSONPhase1), string(tlsJSON))
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -223,10 +229,11 @@ func updateTx(ctx context.Context, tx *sql.Tx, inbound *Inbound, expectedRevisio
 	result, err := tx.ExecContext(ctx, `
 		UPDATE inbounds
 		SET tag = ?, enabled = ?, listen_address = ?, listen_port = ?,
-		    tls_json = ?, revision = revision + 1, updated_at_ms = `+dbNow+`
+		    advertised_port = ?, tls_json = ?, revision = revision + 1,
+		    updated_at_ms = `+dbNow+`
 		WHERE id = ? AND revision = ?`,
 		inbound.Tag, boolToInt(inbound.Enabled), inbound.ListenAddress, inbound.Port,
-		string(tlsJSON), inbound.ID, expectedRevision)
+		nullablePort(inbound.AdvertisedPort), string(tlsJSON), inbound.ID, expectedRevision)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return core.NewError(core.ErrAlreadyExists, "inbound.update",
@@ -297,3 +304,11 @@ func protocolFromDB(value string) core.Protocol {
 }
 
 func protocolToDB(protocol core.Protocol) string { return strings.ToLower(string(protocol)) }
+
+// nullablePort renders an optional public port for SQLite.
+func nullablePort(port *uint32) any {
+	if port == nil {
+		return nil
+	}
+	return *port
+}

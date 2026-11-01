@@ -63,6 +63,7 @@ type inboundDTO struct {
 	Enabled           bool           `json:"enabled"`
 	ListenAddress     string         `json:"listen_address"`
 	ListenPort        uint32         `json:"listen_port"`
+	AdvertisedPort    *uint32        `json:"advertised_port,omitempty"`
 	Revision          int64          `json:"revision"`
 	DesiredGeneration int64          `json:"desired_generation,omitempty"`
 	TLS               inboundTLSView `json:"tls"`
@@ -75,7 +76,8 @@ func toInboundDTO(item inbound.Inbound) inboundDTO {
 		ID: item.ID, NodeID: item.NodeID, Tag: item.Tag,
 		Protocol: string(item.Protocol), Enabled: item.Enabled,
 		ListenAddress: item.ListenAddress, ListenPort: item.Port,
-		Revision: item.Revision, DesiredGeneration: item.DesiredGeneration,
+		AdvertisedPort: item.AdvertisedPort,
+		Revision:       item.Revision, DesiredGeneration: item.DesiredGeneration,
 		TLS: inboundTLSView{
 			ServerName: item.TLS.ServerName, CertificateRef: item.TLS.CertificateRef,
 			KeyRef: item.TLS.KeyRef, ALPN: item.TLS.ALPN,
@@ -118,13 +120,14 @@ func (s *server) getInbound(c *gin.Context) {
 
 // inboundCreateRequest is the only accepted inbound creation body.
 type inboundCreateRequest struct {
-	NodeID        string          `json:"node_id"`
-	Tag           string          `json:"tag"`
-	Protocol      string          `json:"protocol"`
-	ListenAddress string          `json:"listen_address"`
-	ListenPort    uint32          `json:"listen_port"`
-	Enabled       bool            `json:"enabled"`
-	TLS           inboundTLSInput `json:"tls"`
+	NodeID         string          `json:"node_id"`
+	Tag            string          `json:"tag"`
+	Protocol       string          `json:"protocol"`
+	ListenAddress  string          `json:"listen_address"`
+	ListenPort     uint32          `json:"listen_port"`
+	AdvertisedPort *uint32         `json:"advertised_port"`
+	Enabled        bool            `json:"enabled"`
+	TLS            inboundTLSInput `json:"tls"`
 }
 
 func (s *server) createInbound(c *gin.Context) {
@@ -136,7 +139,8 @@ func (s *server) createInbound(c *gin.Context) {
 	created, err := s.cfg.Inbounds.Create(c.Request.Context(), inbound.CreateRequest{
 		NodeID: req.NodeID, Tag: req.Tag,
 		Protocol:      core.Protocol(strings.ToUpper(strings.TrimSpace(req.Protocol))),
-		ListenAddress: req.ListenAddress, Port: req.ListenPort, Enabled: req.Enabled,
+		ListenAddress: req.ListenAddress, Port: req.ListenPort,
+		AdvertisedPort: req.AdvertisedPort, Enabled: req.Enabled,
 		TLS: req.TLS.toTLSRef(),
 	})
 	if err != nil {
@@ -160,6 +164,7 @@ type inboundUpdateRequest struct {
 	Tag              *string          `json:"tag"`
 	ListenAddress    *string          `json:"listen_address"`
 	ListenPort       *uint32          `json:"listen_port"`
+	AdvertisedPort   *uint32          `json:"advertised_port"`
 	Enabled          *bool            `json:"enabled"`
 	TLS              *inboundTLSInput `json:"tls"`
 }
@@ -177,7 +182,7 @@ func (s *server) updateInbound(c *gin.Context) {
 	update := inbound.UpdateRequest{
 		ID: c.Param("id"), ExpectedRevision: req.ExpectedRevision,
 		Tag: req.Tag, ListenAddress: req.ListenAddress, Port: req.ListenPort,
-		Enabled: req.Enabled,
+		AdvertisedPort: req.AdvertisedPort, Enabled: req.Enabled,
 	}
 	if req.TLS != nil {
 		ref := req.TLS.toTLSRef()

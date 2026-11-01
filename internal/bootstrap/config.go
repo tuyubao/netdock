@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,6 +50,10 @@ type Config struct {
 	// controlled TLS references of inbound management. Callers never supply
 	// a path; only a file name inside this directory.
 	TLSDir string
+	// PublicBaseURL is the externally reachable HTTPS origin used to build
+	// subscription URLs. It is optional; without it the API returns relative
+	// URLs marked incomplete.
+	PublicBaseURL string
 
 	xrayAPIEndpoint string
 }
@@ -68,6 +73,7 @@ type configFile struct {
 	XrayBinaryPath  string `json:"xray_binary_path"`
 	KeysDir         string `json:"keys_dir"`
 	TLSDir          string `json:"tls_dir"`
+	PublicBaseURL   string `json:"public_base_url"`
 }
 
 // LoadConfig loads configuration from the path in ConfigEnvVar, or
@@ -100,6 +106,7 @@ func LoadConfigFrom(path string) (Config, error) {
 		XrayBinaryPath:  cf.XrayBinaryPath,
 		KeysDir:         cf.KeysDir,
 		TLSDir:          cf.TLSDir,
+		PublicBaseURL:   cf.PublicBaseURL,
 		xrayAPIEndpoint: cf.XrayAPIEndpoint,
 	}
 	if err := cfg.normalizeAndValidate(); err != nil {
@@ -153,6 +160,13 @@ func (c *Config) normalizeAndValidate() error {
 	}
 	if !filepath.IsAbs(c.TLSDir) {
 		return fmt.Errorf("tls_dir must be an absolute path, got %q", c.TLSDir)
+	}
+	if strings.TrimSpace(c.PublicBaseURL) != "" {
+		parsed, err := url.Parse(c.PublicBaseURL)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
+			parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("public_base_url must be an https origin without userinfo, query or fragment")
+		}
 	}
 	return nil
 }

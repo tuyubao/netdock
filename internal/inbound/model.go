@@ -58,6 +58,9 @@ type Inbound struct {
 	ListenAddress string
 	// Port is the listening port.
 	Port uint32
+	// AdvertisedPort is the optional public port published in subscriptions
+	// and public diagnostics. It is never inferred from Port.
+	AdvertisedPort *uint32
 	// Revision is the optimistic concurrency token of the row.
 	Revision int64
 	// DesiredGeneration is the node desired generation after the mutation.

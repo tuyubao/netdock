@@ -1,0 +1,186 @@
+package subscription
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"netdock/internal/core"
+	"netdock/internal/user"
+)
+
+// ServiceConfig wires the token store and the authoritative user state.
+type ServiceConfig struct {
+	// Tokens is the token store.
+	Tokens *TokenService
+	// Users is the user repository that owns credential material.
+	Users *user.Repository
+	// PublicBaseURL is the externally reachable management origin. It must be
+	// an https URL without userinfo, query or fragment. Empty yields relative
+	// URLs and marks them incomplete.
+	PublicBaseURL string
+	// Now is the clock; tests inject one.
+	Now func() time.Time
+}
+
+// Service implements token lifecycle, profile construction and rendering.
+type Service struct {
+	tokens  *TokenService
+	users   *user.Repository
+	baseURL *url.URL
+	now     func() time.Time
+}
+
+// NewService returns a subscription service.
+func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.Tokens == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "subscription.NewService", "token service is required")
+	}
+	if cfg.Users == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "subscription.NewService", "user repository is required")
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	var base *url.URL
+	if strings.TrimSpace(cfg.PublicBaseURL) != "" {
+		parsed, err := url.Parse(cfg.PublicBaseURL)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
+			parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return nil, core.NewError(core.ErrInvalidArgument, "subscription.NewService",
+				"public_base_url must be an https origin without userinfo, query or fragment")
+		}
+		base = parsed
+	}
+	return &Service{tokens: cfg.Tokens, users: cfg.Users, baseURL: base, now: now}, nil
+}
+
+// Create issues a token and returns its one-time plaintext and URL.
+func (s *Service) Create(ctx context.Context, userID, label string, expiresAt *int64, adminID string) (*Created, error) {
+	token, plaintext, err := s.tokens.Create(ctx, userID, label, expiresAt, adminID)
+	if err != nil {
+		return nil, err
+	}
+	link, complete := s.tokenURL(plaintext)
+	return &Created{Token: *token, Plaintext: plaintext, URL: link, URLComplete: complete}, nil
+}
+
+// Rotate revokes a token and returns the new one-time plaintext and URL.
+func (s *Service) Rotate(ctx context.Context, tokenID, adminID string) (*Created, error) {
+	token, plaintext, err := s.tokens.Rotate(ctx, tokenID, adminID)
+	if err != nil {
+		return nil, err
+	}
+	link, complete := s.tokenURL(plaintext)
+	return &Created{Token: *token, Plaintext: plaintext, URL: link, URLComplete: complete}, nil
+}
+
+// Revoke invalidates a token.
+func (s *Service) Revoke(ctx context.Context, tokenID string) error {
+	return s.tokens.Revoke(ctx, tokenID)
+}
+
+// List returns redacted token metadata.
+func (s *Service) List(ctx context.Context, userID string) ([]Token, error) {
+	return s.tokens.List(ctx, userID)
+}
+
+// Preview renders a token for an authenticated administrator. It never
+// requires the plaintext token.
+func (s *Service) Preview(ctx context.Context, tokenID string, format Format) (*Rendered, error) {
+	token, err := s.tokens.Find(ctx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	if token.Revoked() || token.Expired(s.now()) {
+		return nil, ErrTokenNotFound
+	}
+	return s.renderForUser(ctx, token.UserID, format)
+}
+
+// Public resolves a plaintext token and renders it. Every token-state failure
+// and an inactive user collapse to ErrTokenNotFound to prevent enumeration.
+func (s *Service) Public(ctx context.Context, plaintext string, format Format, userAgent, clientIP string) (*Rendered, error) {
+	token, err := s.tokens.Resolve(ctx, plaintext)
+	if err != nil {
+		return nil, ErrTokenNotFound
+	}
+	rendered, err := s.renderForUser(ctx, token.UserID, format)
+	if err != nil {
+		if errors.Is(err, ErrUserInactive) {
+			return nil, ErrTokenNotFound
+		}
+		return nil, err
+	}
+	s.tokens.MarkUsed(ctx, token.ID, userAgent, clientIP)
+	return rendered, nil
+}
+
+func (s *Service) renderForUser(ctx context.Context, userID string, format Format) (*Rendered, error) {
+	profile, err := s.buildProfile(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	content, err := Render(profile, format)
+	if err != nil {
+		return nil, err
+	}
+	return &Rendered{Format: format, ContentType: format.ContentType(), Content: content,
+		Warnings: profile.Warnings}, nil
+}
+
+func (s *Service) buildProfile(ctx context.Context, userID string) (*Profile, error) {
+	material, err := s.users.SubscriptionMaterial(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(material.Status, "ACTIVE") {
+		return nil, ErrUserInactive
+	}
+	profile := &Profile{DisplayName: material.DisplayName, GeneratedAt: s.now()}
+	seen := map[string]int{}
+	for _, item := range material.Proxies {
+		if item.AdvertisedHost == "" || item.AdvertisedPort == nil || *item.AdvertisedPort == 0 {
+			profile.Warnings = append(profile.Warnings,
+				"inbound "+quoteName(item.InboundTag)+" has no advertised_host/advertised_port; link omitted")
+			continue
+		}
+		if item.Protocol != core.ProtocolTrojan && item.Protocol != core.ProtocolVLESS {
+			profile.Warnings = append(profile.Warnings,
+				"inbound "+quoteName(item.InboundTag)+" uses an unsupported protocol; link omitted")
+			continue
+		}
+		name := item.InboundTag
+		seen[name]++
+		if count := seen[name]; count > 1 {
+			name = name + " #" + strconv.Itoa(count)
+		}
+		profile.Proxies = append(profile.Proxies, Proxy{
+			Name: name, Protocol: item.Protocol, Host: item.AdvertisedHost,
+			Port: *item.AdvertisedPort, ServerName: item.ServerName,
+			ALPN: append([]string(nil), item.ALPN...), Secret: item.Secret,
+		})
+	}
+	return profile, nil
+}
+
+func (s *Service) tokenURL(plaintext string) (string, bool) {
+	path := "/api/v1/subscriptions/public/" + url.PathEscape(plaintext)
+	if s.baseURL == nil {
+		return path, false
+	}
+	copied := *s.baseURL
+	copied.Path = strings.TrimSuffix(copied.Path, "/") + path
+	return copied.String(), true
+}
+
+func quoteName(value string) string {
+	if value == "" {
+		return "(unnamed)"
+	}
+	return `"` + strings.ReplaceAll(value, `"`, `'`) + `"`
+}

@@ -217,7 +217,7 @@ function Inbounds({ locale, node, role, fail }: { locale: Locale; node: string; 
             <td><strong>{item.tag}</strong><small className="mono">{item.id}</small></td>
             <td><span className="protocol">{item.protocol}</span></td>
             <td className="mono">{item.listen_address}:{item.listen_port}</td>
-            <td><span>{item.tls.server_name || '—'}</span><small>{item.tls.certificate_ref || ''}</small></td>
+            <td><span>{item.tls.server_name || '—'}</span><small>{item.tls.certificate_ref || ''}{item.advertised_port ? ` · :${item.advertised_port}` : ''}</small></td>
             <td><span className={`state ${item.enabled ? 'ok' : 'off'}`}><i />{item.enabled ? say(locale, '已启用', 'Enabled') : say(locale, '已禁用', 'Disabled')}</span></td>
             <td className="row-actions">{canWrite && <><button onClick={() => setEditing(item)}>{c.edit}</button><button className="danger" onClick={() => { void remove(item) }} title={c.remove}><Trash2Icon /></button></>}</td>
           </tr>)}
@@ -232,7 +232,7 @@ function InboundForm({ locale, node, value, close, saved, fail }: { locale: Loca
   const c = t(locale)
   const [form, setForm] = useState({
     tag: value?.tag ?? '', protocol: value?.protocol ?? 'TROJAN', listen_address: value?.listen_address ?? '0.0.0.0',
-    listen_port: value?.listen_port ?? 443, enabled: value?.enabled ?? true,
+    listen_port: value?.listen_port ?? 443, advertised_port: value?.advertised_port ? String(value.advertised_port) : '', enabled: value?.enabled ?? true,
     server_name: value?.tls.server_name ?? '', certificate_ref: value?.tls.certificate_ref ?? '', key_ref: value?.tls.key_ref ?? '',
   })
   const [busy, setBusy] = useState(false)
@@ -248,12 +248,14 @@ function InboundForm({ locale, node, value, close, saved, fail }: { locale: Loca
         // protocol is immutable; sending it would be rejected as an unknown field.
         await api.updateInbound(value.id, {
           expected_revision: value.revision, tag: form.tag.trim(), listen_address: form.listen_address.trim(),
-          listen_port: Number(form.listen_port), enabled: form.enabled, tls,
+          listen_port: Number(form.listen_port), enabled: form.enabled,
+          ...(form.advertised_port ? { advertised_port: Number(form.advertised_port) } : {}), tls,
         })
       } else {
         await api.createInbound({
           ...(node ? { node_id: node } : {}), tag: form.tag.trim(), protocol: form.protocol,
-          listen_address: form.listen_address.trim(), listen_port: Number(form.listen_port), enabled: form.enabled, tls,
+          listen_address: form.listen_address.trim(), listen_port: Number(form.listen_port), enabled: form.enabled,
+          ...(form.advertised_port ? { advertised_port: Number(form.advertised_port) } : {}), tls,
         })
       }
       saved()
@@ -270,6 +272,7 @@ function InboundForm({ locale, node, value, close, saved, fail }: { locale: Loca
       <label>{say(locale, '协议', 'Protocol')}<select value={form.protocol} disabled={!!value} onChange={(event) => set('protocol', event.target.value)}><option>TROJAN</option><option>VLESS</option></select></label>
       <Field label={say(locale, '监听地址', 'Listen address')} value={form.listen_address} set={(next) => set('listen_address', next)} />
       <label>{say(locale, '端口', 'Port')}<input required type="number" min="1" max="65535" value={form.listen_port} onChange={(event) => set('listen_port', event.target.value)} /></label>
+      <label>{say(locale, '公网端口（订阅用，可选）', 'Advertised port (subscriptions, optional)')}<input type="number" min="1" max="65535" value={form.advertised_port} onChange={(event) => set('advertised_port', event.target.value)} /></label>
       <Field label="Server name (SNI)" value={form.server_name} set={(next) => set('server_name', next)} />
       <Field label={say(locale, '证书引用（tls_dir 内文件名）', 'Certificate ref (file in tls_dir)')} value={form.certificate_ref} set={(next) => set('certificate_ref', next)} />
       <Field label={say(locale, '私钥引用（tls_dir 内文件名）', 'Key ref (file in tls_dir)')} value={form.key_ref} set={(next) => set('key_ref', next)} />
@@ -367,6 +370,7 @@ function Config({ locale, node, role, fail }: { locale: Locale; node: string; ro
 function Health({ locale, status, role, refresh, fail }: { locale: Locale; status: import('./types').SystemStatus | null; role: Admin['role']; refresh: () => void; fail: (message: string) => void }) {
   const c = t(locale)
   const [busy, setBusy] = useState('')
+  const [nodeSettings, setNodeSettings] = useState(false)
   const canWrite = role !== 'VIEWER'
   async function act(name: 'restart' | 'reconcile') {
     if (!status?.node_id) return
@@ -378,7 +382,7 @@ function Health({ locale, status, role, refresh, fail }: { locale: Locale; statu
   const healthy = !!status?.readiness.ready && !!status.core.running
   return <>
     <Header eyebrow={`${c.node} / ${c.health}`} title={c.health} subtitle={say(locale, '区分管理 API 存活与核心健康；任何一层无法观测时保持非健康。', 'API liveness and core health are separate; unknown layers are never reported healthy.')}
-      action={<button className="table-button" onClick={refresh}><RefreshCw size={15} />{c.refresh}</button>} />
+      action={<div className="head-actions">{canWrite && <button className="table-button" onClick={() => setNodeSettings(true)}><Server size={15} />{say(locale, '节点公网设置', 'Node public settings')}</button>}<button className="table-button" onClick={refresh}><RefreshCw size={15} />{c.refresh}</button></div>} />
     {!status ? <section className="panel panel-loading"><RefreshCw className="spin" size={18} />{c.loading}</section> : <>
       <section className={`notice ${healthy ? '' : 'warning'}`}>
         <div>{healthy ? <CheckCircle2 /> : <AlertTriangle />}<div>
@@ -409,7 +413,38 @@ function Health({ locale, status, role, refresh, fail }: { locale: Locale; statu
         {status.workers.map((worker) => <div key={worker.name}><Dot ok={worker.healthy} /><strong>{worker.name}</strong><span>{worker.running ? say(locale, '运行中', 'Running') : say(locale, '已停止', 'Stopped')}</span><small>{worker.last_error || say(locale, `${worker.restarts} 次重启`, `${worker.restarts} restarts`)}</small></div>)}
       </section>
     </>}
+    {nodeSettings && status?.node_id && <NodeSettingsModal locale={locale} nodeID={status.node_id} close={() => setNodeSettings(false)} fail={fail} />}
   </>
+}
+
+
+function NodeSettingsModal({ locale, nodeID, close, fail }: { locale: Locale; nodeID: string; close: () => void; fail: (message: string) => void }) {
+  const [nodes, setNodes] = useState<import('./types').Node[]>([])
+  const [host, setHost] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    api.nodes().then((result) => {
+      setNodes(result.nodes)
+      setHost(result.nodes.find((item) => item.id === nodeID)?.advertised_host ?? '')
+    }).catch((cause) => setError(errorText(locale, cause))).finally(() => setLoading(false))
+  }, [nodeID, locale])
+  async function save(event: FormEvent) {
+    event.preventDefault(); setBusy(true); setError('')
+    try { await api.updateNode(nodeID, host.trim()); close() } catch (cause) { setError(errorText(locale, cause)) } finally { setBusy(false) }
+  }
+  return <div className="modal-backdrop"><form className="modal narrow" onSubmit={save}>
+    <header><h2>{say(locale, '节点公网设置', 'Node public settings')}</h2><button type="button" onClick={close}>×</button></header>
+    <div className="form-stack">
+      {loading ? <div className="inline-loading"><RefreshCw className="spin" size={15} />{say(locale, '加载中…', 'Loading…')}</div> : <>
+        <label>{say(locale, '公网主机名或 IP', 'Public host name or IP')}<input value={host} placeholder="edge.example.com" onChange={(event) => setHost(event.target.value)} /></label>
+        <p className="form-help">{say(locale, '订阅与公网诊断只使用该显式值，绝不使用监听地址推断公网地址。留空表示尚未发布，订阅将省略相关入站并给出警告。', 'Subscriptions and public diagnostics use only this explicit value, never a bind address. Empty means unpublished; affected inbounds are omitted with a warning.')}</p>
+      </>}
+      {error && <div className="form-error" role="alert">{error}</div>}
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy || loading}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存', 'Save')}</button></footer>
+  </form></div>
 }
 
 function Audit({ locale, fail }: { locale: Locale; fail: (message: string) => void }) {

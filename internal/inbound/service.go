@@ -40,6 +40,9 @@ type CreateRequest struct {
 	ListenAddress string
 	// Port is the listening port.
 	Port uint32
+	// AdvertisedPort is the optional public port. It is never inferred from
+	// the listening port.
+	AdvertisedPort *uint32
 	// Enabled reports whether the inbound is rendered. A disabled inbound is
 	// stored but not rendered.
 	Enabled bool
@@ -55,11 +58,12 @@ type UpdateRequest struct {
 	// ExpectedRevision is the revision the caller observed.
 	ExpectedRevision int64
 	// Tag, ListenAddress, Port, Enabled and TLS are optional patches.
-	Tag           *string
-	ListenAddress *string
-	Port          *uint32
-	Enabled       *bool
-	TLS           *TLSRef
+	Tag            *string
+	ListenAddress  *string
+	Port           *uint32
+	AdvertisedPort *uint32
+	Enabled        *bool
+	TLS            *TLSRef
 }
 
 // ServiceConfig configures a Service.
@@ -123,6 +127,9 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*Inbound, erro
 	if err := validateListener(req.ListenAddress, req.Port); err != nil {
 		return nil, core.NewErrorf(core.ErrInvalidArgument, op, "%v", err)
 	}
+	if err := validateAdvertisedPort(req.AdvertisedPort); err != nil {
+		return nil, core.NewErrorf(core.ErrInvalidArgument, op, "%v", err)
+	}
 	resolved, err := s.tls.Resolve(req.TLS)
 	if err != nil {
 		return nil, err
@@ -148,7 +155,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*Inbound, erro
 		ID: ulid.Make().String(), NodeID: nodeID, Tag: strings.TrimSpace(req.Tag),
 		Protocol: req.Protocol, Enabled: req.Enabled,
 		ListenAddress: strings.TrimSpace(req.ListenAddress), Port: req.Port,
-		TLS: resolved.Ref,
+		AdvertisedPort: req.AdvertisedPort, TLS: resolved.Ref,
 	}
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
 		generation, err := generationTx(ctx, tx, nodeID)
@@ -189,7 +196,8 @@ func (s *Service) Update(ctx context.Context, req UpdateRequest) (*Inbound, erro
 	if req.ExpectedRevision <= 0 {
 		return nil, core.NewError(core.ErrInvalidArgument, op, "expected_revision is required")
 	}
-	if req.Tag == nil && req.ListenAddress == nil && req.Port == nil && req.Enabled == nil && req.TLS == nil {
+	if req.Tag == nil && req.ListenAddress == nil && req.Port == nil && req.AdvertisedPort == nil &&
+		req.Enabled == nil && req.TLS == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, op, "at least one field must be provided")
 	}
 	if req.Tag != nil {
@@ -243,6 +251,13 @@ func (s *Service) Update(ctx context.Context, req UpdateRequest) (*Inbound, erro
 		}
 		if req.Port != nil {
 			current.Port = *req.Port
+		}
+		if req.AdvertisedPort != nil {
+			if err := validateAdvertisedPort(req.AdvertisedPort); err != nil {
+				return core.NewErrorf(core.ErrInvalidArgument, op, "%v", err)
+			}
+			port := *req.AdvertisedPort
+			current.AdvertisedPort = &port
 		}
 		if req.Enabled != nil {
 			current.Enabled = *req.Enabled
@@ -446,6 +461,18 @@ func validateTag(tag string) error {
 func validateProtocol(protocol core.Protocol) error {
 	if protocol != core.ProtocolTrojan && protocol != core.ProtocolVLESS {
 		return errors.New("protocol must be TROJAN or VLESS")
+	}
+	return nil
+}
+
+// validateAdvertisedPort validates the optional public port. A missing value
+// means "not published"; it is never inferred from the listening port.
+func validateAdvertisedPort(port *uint32) error {
+	if port == nil {
+		return nil
+	}
+	if *port == 0 {
+		return errors.New("advertised_port must be between 1 and 65535")
 	}
 	return nil
 }

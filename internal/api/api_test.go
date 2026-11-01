@@ -32,8 +32,10 @@ import (
 	"netdock/internal/database"
 	"netdock/internal/deployment"
 	"netdock/internal/inbound"
+	"netdock/internal/nodes"
 	"netdock/internal/operations"
 	"netdock/internal/secret"
+	"netdock/internal/subscription"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
 )
@@ -129,6 +131,17 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		t.Fatalf("NewKeyring: %v", err)
 	}
 	userRepo := user.NewRepository(db, cipher, user.HMACFingerprinter{MasterKey: key})
+	subscriptionTokens, err := subscription.NewTokenService(db, key, time.Now)
+	if err != nil {
+		t.Fatalf("subscription.NewTokenService: %v", err)
+	}
+	subscriptionService, err := subscription.NewService(subscription.ServiceConfig{
+		Tokens: subscriptionTokens, Users: userRepo,
+		PublicBaseURL: "https://panel.example.com",
+	})
+	if err != nil {
+		t.Fatalf("subscription.NewService: %v", err)
+	}
 	userService, err := user.NewService(user.ServiceConfig{
 		DB: db, Repo: userRepo, Coordinator: coordination.NewCoordinator(db),
 		Gate: deployment.NewRepository(db),
@@ -185,12 +198,14 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	rollbacker := &fakeRollbacker{dep: &deployment.Deployment{
 		ID: "rollback-1", NodeID: "node-1", CandidateRevisionID: "rev-1", State: deployment.StateActive,
 	}}
-	operator := &fakeOperator{}
+	operator := &fakeOperator{reconcile: &user.ReconcileReport{NodeID: "node-1"}}
 	system := &fakeSystem{status: &operations.SystemStatus{NodeID: "node-1"}}
 	engine, err := NewRouter(RouterConfig{
 		DB:    db,
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
-		Store: store, Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
+		Store: store, Nodes: nodes.NewRepository(db), NodeMutations: nodes.NewRepository(db),
+		Subscriptions: subscriptionService,
+		Deployer:      deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,
 		Operations: operator, System: system,

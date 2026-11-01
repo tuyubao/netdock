@@ -112,6 +112,157 @@ paths:
                   admin: { $ref: "#/components/schemas/AdminIdentity" }
                   role: { $ref: "#/components/schemas/Role" }
         "401": { description: Session missing, expired, revoked or administrator deleted }
+  /api/v1/nodes:
+    get:
+      summary: List node metadata
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Node metadata including the operator-published advertised host
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nodes:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+  /api/v1/nodes/{id}:
+    patch:
+      summary: Publish or clear the public host of a node
+      description: >-
+        Node metadata does not change the Xray configuration generation.
+        Subscriptions and public diagnostics only use this explicit value,
+        never the bind address.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [advertised_host]
+              additionalProperties: false
+              properties:
+                advertised_host: { type: string, description: DNS name or IP literal; empty clears }
+      responses:
+        "200":
+          description: Updated node metadata
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+        "400": { description: INVALID_HOST }
+        "403": { description: READ_ONLY or FORBIDDEN }
+        "404": { description: NOT_FOUND }
+  /api/v1/subscriptions:
+    get:
+      summary: List subscription token metadata
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: user_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Bounded token metadata; never contains the token or HMAC
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subscriptions:
+                    type: array
+                    items: { $ref: "#/components/schemas/SubscriptionToken" }
+    post:
+      summary: Issue a subscription token
+      description: The plaintext token and URL are returned exactly once.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              additionalProperties: false
+              properties:
+                user_id: { type: string }
+                label: { type: string }
+                expires_at_ms: { type: integer, format: int64 }
+      responses:
+        "201":
+          description: One-time token and URL
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionCreated" }
+        "400": { description: INVALID_REQUEST or INVALID_EXPIRY }
+        "403": { description: READ_ONLY }
+        "404": { description: user does not exist }
+  /api/v1/subscriptions/{id}:
+    delete:
+      summary: Revoke a subscription token
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Token revoked (idempotent) }
+        "404": { description: NOT_FOUND }
+  /api/v1/subscriptions/{id}/rotate:
+    post:
+      summary: Rotate a subscription token
+      description: Revokes the old token and returns the new plaintext once.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "201":
+          description: One-time new token and URL
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionCreated" }
+        "404": { description: NOT_FOUND (unknown, revoked or expired) }
+  /api/v1/subscriptions/{id}/preview:
+    get:
+      summary: Render a subscription without its plaintext token (OWNER/ADMIN)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - name: format
+          in: query
+          schema: { type: string, enum: [links, netdock, singbox, clash], default: links }
+      responses:
+        "200":
+          description: Rendered subscription; no-store; X-NetDock-Warnings counts omitted links
+          content:
+            text/plain: { schema: { type: string } }
+            application/json: { schema: { type: object } }
+            application/yaml: { schema: { type: string } }
+        "403": { description: VIEWER is not permitted to preview raw drafts }
+        "404": { description: NOT_FOUND }
+        "409": { description: SUBSCRIPTION_USER_INACTIVE }
+  /api/v1/subscriptions/public/{token}:
+    get:
+      summary: Public subscription endpoint (unauthenticated)
+      description: >-
+        Rate limited by client address and token. Unknown, revoked, expired and
+        inactive-user tokens return the same 404. Responses are no-store and
+        noindex. Endpoints never infer a public address from a bind address.
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+        - name: format
+          in: query
+          schema: { type: string, enum: [links, netdock, singbox, clash], default: links }
+      responses:
+        "200":
+          description: Rendered subscription
+          content:
+            text/plain: { schema: { type: string } }
+            application/json: { schema: { type: object } }
+            application/yaml: { schema: { type: string } }
+        "404": { description: NOT_FOUND }
+        "429": { description: RATE_LIMITED }
   /api/v1/users:
     get:
       summary: List users with redacted credential state
@@ -782,6 +933,35 @@ components:
         id: { type: string }
         username: { type: string }
         role: { $ref: "#/components/schemas/Role" }
+    SubscriptionToken:
+      type: object
+      properties:
+        id: { type: string }
+        user_id: { type: string }
+        label: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        expires_at_ms: { type: integer, format: int64 }
+        revoked_at_ms: { type: integer, format: int64 }
+        last_used_at_ms: { type: integer, format: int64 }
+    SubscriptionCreated:
+      type: object
+      properties:
+        token: { type: string, description: returned exactly once }
+        url: { type: string }
+        url_complete: { type: boolean }
+        subscription: { $ref: "#/components/schemas/SubscriptionToken" }
+    Node:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        core_type: { type: string }
+        advertised_host: { type: string }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        status: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
     Admin:
       type: object
       properties:

@@ -1,4 +1,4 @@
-import type { Admin, AuditEntry, Deployment, Draft, Inbound, ManagedAdmin, ManagedUser, Revision, SystemStatus, TrafficReport, Worker } from './types'
+import type { Admin, AuditEntry, CreatedSubscription, Deployment, Draft, Inbound, ManagedAdmin, ManagedUser, Node, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -78,6 +78,21 @@ export const api = {
   updateInbound: (id: string, value: unknown) => request<Inbound>(`/api/v1/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteInbound: (id: string, revision: number) => request<void>(`/api/v1/inbounds/${encodeURIComponent(id)}?expected_revision=${revision}`, { method: 'DELETE' }),
   status: () => request<SystemStatus>('/api/v1/system/status'),
+  nodes: () => request<{ nodes: Node[] }>('/api/v1/nodes'),
+  updateNode: (id: string, advertisedHost: string) => request<Node>(`/api/v1/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ advertised_host: advertisedHost }) }),
+  subscriptions: (userID: string) => request<{ subscriptions: SubscriptionToken[] }>(`/api/v1/subscriptions?user_id=${encodeURIComponent(userID)}`),
+  createSubscription: (userID: string, label: string, expiresAtMs?: number) => request<CreatedSubscription>('/api/v1/subscriptions', { method: 'POST', body: JSON.stringify({ user_id: userID, label, ...(expiresAtMs ? { expires_at_ms: expiresAtMs } : {}) }) }),
+  rotateSubscription: (id: string) => request<CreatedSubscription>(`/api/v1/subscriptions/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
+  revokeSubscription: (id: string) => request<void>(`/api/v1/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  async previewSubscription(id: string, format: string): Promise<SubscriptionPreview> {
+    const response = await fetch(`/api/v1/subscriptions/${encodeURIComponent(id)}/preview?format=${encodeURIComponent(format)}`, { credentials: 'include' })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
+      if (response.status === 401) { clearCSRF(); unauthorizedHandler?.() }
+      throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
+    }
+    return { contentType: response.headers.get('Content-Type') ?? '', warnings: Number(response.headers.get('X-NetDock-Warnings') ?? 0), text: await response.text() }
+  },
   workers: () => request<{ workers: Worker[] }>('/api/v1/workers'),
   restart: (nodeID: string) => request('/api/v1/runtime/restart', { method: 'POST', body: JSON.stringify({ node_id: nodeID }) }),
   reconcile: (nodeID: string) => request('/api/v1/runtime/reconcile', { method: 'POST', body: JSON.stringify({ node_id: nodeID }) }),

@@ -20,6 +20,8 @@ import (
 	"netdock/internal/core"
 	"netdock/internal/deployment"
 	"netdock/internal/inbound"
+	"netdock/internal/nodes"
+	"netdock/internal/subscription"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
 )
@@ -89,6 +91,18 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the administrator already exists"
 	case errors.Is(err, audit.ErrInvalidQuery), errors.Is(err, traffic.ErrInvalidReportQuery):
 		status, code, message = http.StatusBadRequest, "INVALID_QUERY", "the query violates the reviewed bounds"
+	case errors.Is(err, subscription.ErrTokenNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "the subscription does not exist"
+	case errors.Is(err, subscription.ErrInvalidFormat):
+		status, code, message = http.StatusBadRequest, "INVALID_FORMAT", "the subscription format is invalid"
+	case errors.Is(err, subscription.ErrUserInactive):
+		status, code, message = http.StatusConflict, "SUBSCRIPTION_USER_INACTIVE", "the user cannot receive a subscription"
+	case errors.Is(err, subscription.ErrInvalidExpiry):
+		status, code, message = http.StatusBadRequest, "INVALID_EXPIRY", "the subscription expiry must be in the future"
+	case errors.Is(err, nodes.ErrNodeNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "the node does not exist"
+	case errors.Is(err, nodes.ErrInvalidHost):
+		status, code, message = http.StatusBadRequest, "INVALID_HOST", "the advertised host is not a public DNS name or IP literal"
 	case errors.Is(err, inbound.ErrInUse):
 		status, code, message = http.StatusConflict, "INBOUND_IN_USE", "the inbound is referenced by user credentials and cannot be deleted"
 	case errors.Is(err, coordination.ErrLeaseHeld):

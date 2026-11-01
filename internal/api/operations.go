@@ -94,6 +94,10 @@ func (s *server) reconcileCore(c *gin.Context) {
 		mapError(c, err)
 		return
 	}
+	if report == nil {
+		writeError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "the reconciliation produced no authoritative report")
+		return
+	}
 	created := operationsDTO(report.Created)
 	if created == nil {
 		created = []operationDTO{}

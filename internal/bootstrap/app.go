@@ -26,9 +26,11 @@ import (
 	"netdock/internal/deployment"
 	"netdock/internal/health"
 	"netdock/internal/inbound"
+	"netdock/internal/nodes"
 	"netdock/internal/operations"
 	"netdock/internal/process"
 	"netdock/internal/secret"
+	"netdock/internal/subscription"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
 )
@@ -52,32 +54,33 @@ type App struct {
 	logger *slog.Logger
 	state  *StartupState
 
-	db          *sql.DB
-	store       *config.Store
-	users       *user.Repository
-	userSvc     *user.Service
-	inbounds    *inbound.Service
-	sessions    *auth.SessionManager
-	coord       *coordination.Coordinator
-	deployRepo  *deployment.Repository
-	controller  core.ProcessController
-	identity    traffic.ProcessIdentityProbe
-	epochs      *traffic.EpochManager
-	trafficDB   *traffic.Repository
-	collector   *traffic.Collector
-	worker      *user.OperationWorker
-	reconciler  *user.Reconciler
-	checkpoint  *config.Checkpointer
-	deployments *deployment.Service
-	drafts      *config.DraftService
-	operations  *operations.Service
-	adapter     *xray.Adapter
-	supervisor  *Supervisor
-	engine      *gin.Engine
-	httpServer  *http.Server
-	listener    net.Listener
-	nodeID      string
-	deps        RuntimeDeps
+	db            *sql.DB
+	store         *config.Store
+	users         *user.Repository
+	userSvc       *user.Service
+	inbounds      *inbound.Service
+	sessions      *auth.SessionManager
+	coord         *coordination.Coordinator
+	deployRepo    *deployment.Repository
+	controller    core.ProcessController
+	identity      traffic.ProcessIdentityProbe
+	epochs        *traffic.EpochManager
+	trafficDB     *traffic.Repository
+	collector     *traffic.Collector
+	worker        *user.OperationWorker
+	reconciler    *user.Reconciler
+	checkpoint    *config.Checkpointer
+	deployments   *deployment.Service
+	drafts        *config.DraftService
+	subscriptions *subscription.Service
+	operations    *operations.Service
+	adapter       *xray.Adapter
+	supervisor    *Supervisor
+	engine        *gin.Engine
+	httpServer    *http.Server
+	listener      net.Listener
+	nodeID        string
+	deps          RuntimeDeps
 }
 
 // RuntimeDeps injects alternate process implementations for an isolated
@@ -280,6 +283,17 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	subscriptionTokens, err := subscription.NewTokenService(a.db, masterKey, time.Now)
+	if err != nil {
+		return err
+	}
+	a.subscriptions, err = subscription.NewService(subscription.ServiceConfig{
+		Tokens: subscriptionTokens, Users: a.users,
+		PublicBaseURL: a.cfg.PublicBaseURL,
+	})
+	if err != nil {
+		return err
+	}
 	if a.adapter != nil && a.checkpoint != nil {
 		a.worker, err = user.NewOperationWorker(user.WorkerConfig{
 			DB: a.db, Repo: a.users, Coordinator: a.coord, Gate: a.deployRepo,
@@ -386,7 +400,9 @@ func (a *App) composeStep(ctx context.Context) error {
 	engine, err := api.NewRouter(api.RouterConfig{
 		DB:    a.db,
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
-		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
+		Nodes: nodes.NewRepository(a.db), NodeMutations: nodes.NewRepository(a.db),
+		Subscriptions: a.subscriptions,
+		Deployer:      deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
 		Operations: a.operations, System: a.operations,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),

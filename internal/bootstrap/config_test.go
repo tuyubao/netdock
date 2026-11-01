@@ -172,3 +172,26 @@ func TestLoadConfig_RejectsRelativeXrayBinaryOrKeysDir(t *testing.T) {
 		t.Fatal("expected error for a relative keys_dir")
 	}
 }
+
+func TestLoadConfig_PublicBaseURLMustBeHTTPSOrigin(t *testing.T) {
+	base := `{"data_dir":"/var/lib/netdock","session_secret":"` + testSecret + `"`
+	for _, value := range []string{
+		`"public_base_url":"http://panel.example.com"`,
+		`"public_base_url":"https://user:pass@panel.example.com"`,
+		`"public_base_url":"https://panel.example.com/?next=evil"`,
+		`"public_base_url":"https://panel.example.com/#fragment"`,
+	} {
+		path := writeConfigFile(t, base+","+value+"}")
+		if _, err := bootstrap.LoadConfigFrom(path); err == nil {
+			t.Fatalf("public base URL %s was accepted", value)
+		}
+	}
+	path := writeConfigFile(t, base+`,"public_base_url":"https://panel.example.com"}`)
+	cfg, err := bootstrap.LoadConfigFrom(path)
+	if err != nil {
+		t.Fatalf("valid public base URL rejected: %v", err)
+	}
+	if cfg.PublicBaseURL != "https://panel.example.com" {
+		t.Fatalf("public base URL = %q", cfg.PublicBaseURL)
+	}
+}

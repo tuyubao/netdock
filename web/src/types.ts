@@ -1,7 +1,7 @@
 export type Locale = 'zh-CN' | 'en'
 export type Page = 'overview'|'inbounds'|'users'|'traffic'|'config'|'health'|'audit'|'admins'
 export type Admin = { id: string; username: string; role: 'OWNER' | 'ADMIN' | 'VIEWER' }
-export type Inbound = { id:string; node_id:string; tag:string; protocol:'TROJAN'|'VLESS'; enabled:boolean; listen_address:string; listen_port:number; revision:number; desired_generation?:number; tls:{server_name?:string; certificate_ref?:string; key_ref?:string; alpn?:string[]} }
+export type Inbound = { id:string; node_id:string; tag:string; protocol:'TROJAN'|'VLESS'; enabled:boolean; listen_address:string; listen_port:number; advertised_port?:number; revision:number; desired_generation?:number; tls:{server_name?:string; certificate_ref?:string; key_ref?:string; alpn?:string[]} }
 export type Worker = { name:string; running:boolean; healthy:boolean; restarts:number; last_exit?:string; last_error?:string }
 export type SystemStatus = { node_id:string; desired_generation:number; observed_generation:number; readiness:{ready:boolean;reason?:string}; database:{available:boolean;schema_version:number}; core:{running:boolean;pid?:number;version?:string;version_verified?:boolean;version_reason?:string}; traffic:{collector_running:boolean;collector_healthy:boolean;open_gaps:number}; workers:Worker[] }
 export type Draft = { node_id:string; content:unknown; content_sha256:string; updated_at_ms:number }
@@ -15,3 +15,7 @@ export type TrafficEntry = { user_id:string;display_name:string;uplink_bytes:num
 export type TrafficGap = { id:string;epoch_id:string;runtime_key?:string;reason:string;started_at_ms:number;ended_at_ms?:number;last_known_counter?:number }
 export type TrafficReport = { node_id:string;since_ms:number;until_ms:number;integrity:string;gaps:TrafficGap[];epochs_truncated?:boolean;gaps_truncated?:boolean;points?:TrafficPoint[];entries?:TrafficEntry[] }
 export type ManagedAdmin = Admin & { disabled:boolean;created_at_ms:number;updated_at_ms:number }
+export type Node = { id:string;name:string;core_type:string;advertised_host?:string;desired_generation:number;observed_generation:number;status:string }
+export type SubscriptionToken = { id:string;user_id:string;label:string;created_at_ms:number;expires_at_ms?:number;revoked_at_ms?:number;last_used_at_ms?:number }
+export type CreatedSubscription = { token:string;url:string;url_complete:boolean;subscription:SubscriptionToken }
+export type SubscriptionPreview = { contentType:string;warnings:number;text:string }

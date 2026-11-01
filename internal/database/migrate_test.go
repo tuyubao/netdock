@@ -33,6 +33,7 @@ var expectedTables = []string{
 	"nodes",
 	"runtime_user_operations",
 	"schema_migrations",
+	"subscription_tokens",
 	"system_settings",
 	"traffic_cursors",
 	"traffic_gaps",
@@ -46,6 +47,8 @@ var expectedTables = []string{
 var expectedIndexes = []string{
 	"idx_api_idempotency_created",
 	"idx_config_revisions_hash",
+	"idx_subscription_tokens_hmac",
+	"idx_subscription_tokens_user",
 	"one_live_deployment_per_node",
 	"usage_ledger_user_time",
 }

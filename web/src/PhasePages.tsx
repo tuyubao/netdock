@@ -1,8 +1,8 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, ArrowDown, ArrowUp, Download, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowUp, Copy, Download, KeyRound, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import { api } from './api'
 import { errorText, say } from './i18n'
-import type { Admin, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, Revision, SystemStatus, TrafficEntry, TrafficPoint } from './types'
+import type { Admin, CreatedSubscription, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint } from './types'
 
 const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(2)} GiB`
 
@@ -63,6 +63,7 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
   const [runtime, setRuntime] = useState(true)
   const [reason, setReason] = useState('')
   const [form, setForm] = useState(false)
+  const [subscriptionUser, setSubscriptionUser] = useState<ManagedUser | null>(null)
   const [busy, setBusy] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -112,12 +113,14 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
               : <button disabled={!!busy} onClick={() => { void action(user, 'resume') }}>{say(locale, '恢复', 'Resume')}</button>}
               <button disabled={!!busy} onClick={() => { void action(user, 'rotate') }}>{say(locale, '轮换', 'Rotate')}</button>
               <button className="danger" disabled={!!busy || user.status === 'REVOKED'} onClick={() => { void action(user, 'revoke') }}>{say(locale, '撤销', 'Revoke')}</button>
+              <button disabled={!!busy} onClick={() => setSubscriptionUser(user)}><KeyRound size={14} />{say(locale, '订阅', 'Subscription')}</button>
             </>}</td>
           </tr>)}
         </tbody>
       </table>{!loading && !items.length && <div className="empty">{say(locale, '暂无用户。', 'No users yet.')}</div>}</div>
     </section>
     {form && <UserForm locale={locale} node={node} inbounds={inbounds} close={() => setForm(false)} saved={() => { setForm(false); load() }} fail={fail} />}
+    {subscriptionUser && <SubscriptionModal locale={locale} user={subscriptionUser} close={() => setSubscriptionUser(null)} fail={fail} />}
   </>
 }
 
@@ -287,6 +290,7 @@ export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; no
 export function AdminsPage({ locale, current, fail }: { locale: Locale; current: Admin; fail: (message: string) => void }) {
   const [items, setItems] = useState<ManagedAdmin[]>([])
   const [form, setForm] = useState(false)
+  const [subscriptionUser, setSubscriptionUser] = useState<ManagedUser | null>(null)
   const [busy, setBusy] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -352,6 +356,98 @@ function AdminForm({ locale, close, saved, fail }: { locale: Locale; close: () =
     </div>
     <footer><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存', 'Save')}</button></footer>
   </form></div>
+}
+
+
+function SubscriptionModal({ locale, user, close, fail }: { locale: Locale; user: ManagedUser; close: () => void; fail: (message: string) => void }) {
+  const [tokens, setTokens] = useState<SubscriptionToken[]>([])
+  const [label, setLabel] = useState('')
+  const [expires, setExpires] = useState('')
+  const [created, setCreated] = useState<CreatedSubscription | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+  const [preview, setPreview] = useState<{ id: string; format: string; text: string; warnings: number } | null>(null)
+  const [previewFormat, setPreviewFormat] = useState('links')
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    api.subscriptions(user.id).then((result) => setTokens(result.subscriptions))
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [user.id, fail, locale])
+  useEffect(() => { void load() }, [load])
+
+  async function create() {
+    setBusy('create'); setError('')
+    try {
+      const expiresAt = expires ? new Date(expires).getTime() : undefined
+      setCreated(await api.createSubscription(user.id, label.trim(), expiresAt))
+      setLabel(''); setExpires(''); await load()
+    } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
+  }
+  async function rotate(token: SubscriptionToken) {
+    if (!window.confirm(say(locale, '轮换后旧订阅地址立即失效，确定继续？', 'Rotating invalidates the old subscription URL immediately. Continue?'))) return
+    setBusy(token.id); setError('')
+    try { setCreated(await api.rotateSubscription(token.id)); await load() } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
+  }
+  async function revoke(token: SubscriptionToken) {
+    if (!window.confirm(say(locale, '撤销后该订阅地址立即失效，确定继续？', 'Revoking invalidates this subscription URL immediately. Continue?'))) return
+    setBusy(token.id); setError('')
+    try { await api.revokeSubscription(token.id); await load() } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
+  }
+  async function showPreview(token: SubscriptionToken) {
+    setBusy('preview-' + token.id); setError('')
+    try {
+      const result = await api.previewSubscription(token.id, previewFormat)
+      setPreview({ id: token.id, format: previewFormat, text: result.text, warnings: result.warnings })
+    } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
+  }
+  async function copy(value: string) {
+    try { await navigator.clipboard.writeText(value) } catch { fail(say(locale, '无法写入剪贴板，请手动复制。', 'Clipboard access failed; copy manually.')) }
+  }
+  const status = (token: SubscriptionToken) => token.revoked_at_ms ? 'REVOKED' : token.expires_at_ms && token.expires_at_ms <= Date.now() ? 'EXPIRED' : 'ACTIVE'
+  return <div className="modal-backdrop"><div className="modal wide">
+    <header><h2>{say(locale, '订阅管理', 'Subscription management')} · {user.display_name}</h2><button type="button" onClick={close}><X /></button></header>
+    <div className="modal-body">
+      {error && <div className="form-error" role="alert">{error}</div>}
+      <div className="subscription-create">
+        <label>{say(locale, '标签', 'Label')}<input value={label} maxLength={128} placeholder={say(locale, '例如 laptop', 'e.g. laptop')} onChange={(event) => setLabel(event.target.value)} /></label>
+        <label>{say(locale, '到期时间（可选）', 'Expiry (optional)')}<input type="datetime-local" value={expires} onChange={(event) => setExpires(event.target.value)} /></label>
+        <button className="primary" disabled={!!busy} onClick={() => { void create() }}><Plus size={16} />{busy === 'create' ? say(locale, '创建中…', 'Creating…') : say(locale, '创建订阅', 'Create subscription')}</button>
+      </div>
+      {created && <div className="secret-once">
+        <strong>{say(locale, '订阅地址仅显示一次', 'The subscription URL is shown once')}</strong>
+        <p>{say(locale, '请立即复制并安全保存。明文 token 不存储、不再返回。', 'Copy it now. The plaintext token is not stored and will not be shown again.')}</p>
+        <div className="secret-row"><code>{created.url}</code><button onClick={() => { void copy(created.url) }}><Copy size={15} />{say(locale, '复制', 'Copy')}</button></div>
+        {!created.url_complete && <p className="warn-text">{say(locale, '未配置 public_base_url，返回的是相对路径。', 'public_base_url is not configured, so this URL is relative.')}</p>}
+      </div>}
+      <div className="subscription-toolbar">
+        <span>{say(locale, '已有订阅', 'Existing subscriptions')}</span>
+        <button className="table-button" onClick={load} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>
+      </div>
+      {loading ? <div className="inline-loading"><RefreshCw className="spin" size={15} />{say(locale, '加载中…', 'Loading…')}</div> : tokens.length === 0 ? <div className="empty compact">{say(locale, '暂无订阅 token。', 'No subscription token yet.')}</div> : <div className="table-wrap"><table>
+        <thead><tr><th>{say(locale, '标签', 'Label')}</th><th>{say(locale, '状态', 'Status')}</th><th>{say(locale, '创建', 'Created')}</th><th>{say(locale, '到期', 'Expires')}</th><th>{say(locale, '最近使用', 'Last used')}</th><th /></tr></thead>
+        <tbody>{tokens.map((token) => <tr key={token.id}>
+          <td><strong>{token.label || '—'}</strong><small className="mono">{token.id}</small></td>
+          <td><Badge value={status(token)} /></td>
+          <td>{new Date(token.created_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td>
+          <td>{token.expires_at_ms ? new Date(token.expires_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en') : '—'}</td>
+          <td>{token.last_used_at_ms ? new Date(token.last_used_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en') : '—'}</td>
+          <td className="row-actions">{status(token) === 'ACTIVE' && <>
+            <button disabled={!!busy} onClick={() => { void rotate(token) }}><RotateCcw size={14} />{say(locale, '轮换', 'Rotate')}</button>
+            <button disabled={!!busy} onClick={() => { void showPreview(token) }}>{say(locale, '预览', 'Preview')}</button>
+            <button className="danger" disabled={!!busy} onClick={() => { void revoke(token) }}>{say(locale, '撤销', 'Revoke')}</button>
+          </>}</td>
+        </tr>)}</tbody>
+      </table></div>}
+      <div className="preview-controls">
+        <label>{say(locale, '预览格式', 'Preview format')}<select value={previewFormat} onChange={(event) => setPreviewFormat(event.target.value)}><option value="links">links</option><option value="netdock">netdock</option><option value="singbox">singbox</option><option value="clash">clash</option></select></label>
+        {preview && <span>{say(locale, `预览：${preview.format} · 警告 ${preview.warnings}`, `Preview: ${preview.format} · ${preview.warnings} warnings`)}</span>}
+      </div>
+      {preview && <pre className="subscription-preview">{preview.text || say(locale, '（空订阅：缺少已发布的公网端点或用户不可用）', '(empty: no published endpoint or inactive user)')}</pre>}
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '关闭', 'Close')}</button></footer>
+  </div></div>
 }
 
 function Header({ title, sub, action }: { title: string; sub: string; action?: React.ReactNode }) {
