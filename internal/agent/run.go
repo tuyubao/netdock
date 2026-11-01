@@ -2,18 +2,27 @@ package agent
 
 import (
 	"context"
-	"errors"
+	"fmt"
+	"strings"
 )
 
-// Run starts the Agent process. The concrete local executor is wired by the
-// Phase 4C composition; until then this method fails closed instead of
-// pretending to manage a core.
+// Run starts the Agent process with the real fixed local executor.
 func Run(ctx context.Context, cfg Config) error {
+	if strings.TrimSpace(cfg.XrayBinaryPath) == "" {
+		return fmt.Errorf("agent: xray_binary_path is required")
+	}
 	store, err := OpenStore(cfg.DataDir)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	_ = ctx
-	return errors.New("agent: local executor is not configured in this build")
+	executor, sampler, err := NewProductionExecutor(store, cfg.DataDir, cfg.TLSDir, cfg.XrayBinaryPath, cfg.NodeID)
+	if err != nil {
+		return err
+	}
+	runner, err := NewRunner(RunnerConfig{Config: cfg, Store: store, Executor: executor, Traffic: sampler})
+	if err != nil {
+		return err
+	}
+	return runner.Run(ctx)
 }

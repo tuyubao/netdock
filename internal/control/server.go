@@ -28,6 +28,7 @@ type AgentServerConfig struct {
 	Enrollment *EnrollmentService
 	Commands   *CommandService
 	Nodes      *NodeService
+	Traffic    *TrafficIngest
 	Audits     *audit.Repository
 	Logger     *slog.Logger
 	Now        func() time.Time
@@ -220,10 +221,43 @@ func (s *AgentServer) poll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *AgentServer) traffic(w http.ResponseWriter, r *http.Request) {
-	// Implemented by the traffic synchronization phase; fail closed until the
-	// ingest service is wired rather than acknowledging unpersisted batches.
-	writeAgentError(w, http.StatusServiceUnavailable, "TRAFFIC_UNAVAILABLE",
-		"traffic ingestion is not configured")
+	if r.Method != http.MethodPost {
+		writeAgentError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "the method is not allowed")
+		return
+	}
+	if s.cfg.Traffic == nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "TRAFFIC_UNAVAILABLE",
+			"traffic ingestion is not configured")
+		return
+	}
+	identity, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var request agentproto.TrafficUploadRequest
+	if err := decodeAgentBody(w, r, agentproto.MaxTrafficBatchBytes, &request); err != nil {
+		writeAgentError(w, http.StatusBadRequest, "INVALID_BODY", "the request body is invalid")
+		return
+	}
+	if request.NodeID != identity.NodeID {
+		writeAgentError(w, http.StatusForbidden, "NODE_MISMATCH", "the request node does not match the client certificate")
+		return
+	}
+	response, err := s.cfg.Traffic.Ingest(r.Context(), identity.NodeID, request.Batches)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrStaleTrafficBatch):
+			writeAgentError(w, http.StatusConflict, "STALE_BATCH", "the traffic batch is stale or out of order")
+		case errors.Is(err, ErrTrafficDigest):
+			writeAgentError(w, http.StatusBadRequest, "BATCH_DIGEST_MISMATCH", "the traffic batch digest is invalid")
+		case errors.Is(err, ErrTrafficBatchSize):
+			writeAgentError(w, http.StatusBadRequest, "INVALID_BATCH", "the traffic batch is invalid")
+		default:
+			writeAgentError(w, http.StatusInternalServerError, "INTERNAL", "the traffic batch could not be applied")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *AgentServer) authenticate(w http.ResponseWriter, r *http.Request) (*AgentIdentity, *x509.Certificate, bool) {

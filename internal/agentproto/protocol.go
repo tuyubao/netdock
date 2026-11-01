@@ -188,17 +188,38 @@ type UserSpec struct {
 	Protocol   string `json:"protocol"`
 	Secret     string `json:"secret"`
 	Present    bool   `json:"present"`
+	// Replace asks the Agent to remove and re-add an existing runtime key
+	// because its secret changed. Without it a present key is left alone.
+	Replace bool `json:"replace,omitempty"`
+}
+
+// InboundSpec is the controlled node-local metadata of one inbound. It is
+// used for recovery rendering and fixed diagnostics; it never carries TLS
+// private material.
+type InboundSpec struct {
+	InboundID      string   `json:"inbound_id"`
+	Tag            string   `json:"tag"`
+	Protocol       string   `json:"protocol"`
+	ListenAddress  string   `json:"listen_address"`
+	ListenPort     uint32   `json:"listen_port"`
+	AdvertisedHost string   `json:"advertised_host,omitempty"`
+	AdvertisedPort uint32   `json:"advertised_port,omitempty"`
+	ServerName     string   `json:"server_name,omitempty"`
+	ALPN           []string `json:"alpn,omitempty"`
+	Enabled        bool     `json:"enabled"`
 }
 
 // ReconcileUsersPayload carries a complete desired user set. Control computes
 // the set; the Agent applies the diff and reports an authoritative post
 // observation.
 type ReconcileUsersPayload struct {
-	Generation   int64           `json:"generation"`
-	ConfigSHA256 string          `json:"config_sha256"`
-	Config       json.RawMessage `json:"config"`
-	Users        []UserSpec      `json:"users"`
-	Observe      bool            `json:"observe"`
+	Generation         int64           `json:"generation"`
+	ConfigSHA256       string          `json:"config_sha256"`
+	Config             json.RawMessage `json:"config"`
+	Users              []UserSpec      `json:"users"`
+	Inbounds           []InboundSpec   `json:"inbounds,omitempty"`
+	NodeAdvertisedHost string          `json:"node_advertised_host,omitempty"`
+	Observe            bool            `json:"observe"`
 }
 
 // ApplyConfigPayload carries a rendered, node-independent configuration.
@@ -208,6 +229,8 @@ type ApplyConfigPayload struct {
 	Config               json.RawMessage `json:"config"`
 	ExpectedActiveSHA256 string          `json:"expected_active_sha256"`
 	Reason               string          `json:"reason"`
+	Inbounds             []InboundSpec   `json:"inbounds,omitempty"`
+	NodeAdvertisedHost   string          `json:"node_advertised_host,omitempty"`
 }
 
 // RestartCorePayload requests a fixed controlled restart.
@@ -342,6 +365,15 @@ type TrafficBatch struct {
 	Counters     []Counter         `json:"counters"`
 	Gap          *TrafficGapMarker `json:"gap,omitempty"`
 	SHA256       string            `json:"sha256"`
+}
+
+// TrafficBatchDigest computes the canonical digest of a batch excluding the
+// SHA256 field.
+func TrafficBatchDigest(batch TrafficBatch) string {
+	copy := batch
+	copy.SHA256 = ""
+	encoded, _ := json.Marshal(copy)
+	return Digest(encoded)
 }
 
 // TrafficUploadRequest uploads a bounded, ordered batch set.

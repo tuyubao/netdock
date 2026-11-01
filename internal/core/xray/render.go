@@ -117,7 +117,7 @@ func normalizeDesired(desired core.DesiredConfig) ([]xrayInbound, map[string]xra
 
 	rendered := make([]xrayInbound, 0, len(sorted))
 	for _, inbound := range sorted {
-		if err := validateInbound(&inbound, seenTags, seenKeys, seenListeners); err != nil {
+		if err := validateInbound(&inbound, desired.Portable, seenTags, seenKeys, seenListeners); err != nil {
 			return nil, nil, err
 		}
 		if !inbound.Enabled {
@@ -136,7 +136,7 @@ func normalizeDesired(desired core.DesiredConfig) ([]xrayInbound, map[string]xra
 			enabledLevels[user.Level] = true
 			clients = append(clients, renderClient(inbound.Protocol, user))
 		}
-		rendered = append(rendered, renderInbound(inbound, clients))
+		rendered = append(rendered, renderInbound(inbound, clients, desired.Portable))
 	}
 
 	levels := map[string]xrayLevelPolicy{"0": {StatsUserUplink: true, StatsUserDownlink: true}}
@@ -152,7 +152,7 @@ func normalizeDesired(desired core.DesiredConfig) ([]xrayInbound, map[string]xra
 // validateInbound performs the NetDock semantic checks of the architecture:
 // tag and runtime key uniqueness across the whole node, listener conflicts,
 // protocol support, and protocol/credential agreement.
-func validateInbound(inbound *core.DesiredInbound, seenTags, seenKeys, seenListeners map[string]bool) error {
+func validateInbound(inbound *core.DesiredInbound, portable bool, seenTags, seenKeys, seenListeners map[string]bool) error {
 	if strings.TrimSpace(inbound.Tag) == "" {
 		return errors.New("inbound tag is required")
 	}
@@ -188,11 +188,17 @@ func validateInbound(inbound *core.DesiredInbound, seenTags, seenKeys, seenListe
 	if !inbound.TLS.Enabled {
 		return fmt.Errorf("inbound %q must enable TLS", inbound.Tag)
 	}
-	if strings.TrimSpace(inbound.TLS.CertificatePath) == "" {
-		return fmt.Errorf("inbound %q has no TLS certificate path", inbound.Tag)
-	}
-	if strings.TrimSpace(inbound.TLS.KeyPath) == "" {
-		return fmt.Errorf("inbound %q has no TLS key path", inbound.Tag)
+	if portable {
+		if strings.TrimSpace(inbound.TLS.CertificateRef) == "" || strings.TrimSpace(inbound.TLS.KeyRef) == "" {
+			return fmt.Errorf("inbound %q has no controlled TLS reference", inbound.Tag)
+		}
+	} else {
+		if strings.TrimSpace(inbound.TLS.CertificatePath) == "" {
+			return fmt.Errorf("inbound %q has no TLS certificate path", inbound.Tag)
+		}
+		if strings.TrimSpace(inbound.TLS.KeyPath) == "" {
+			return fmt.Errorf("inbound %q has no TLS key path", inbound.Tag)
+		}
 	}
 
 	for _, user := range inbound.Users {
@@ -233,7 +239,7 @@ func renderClient(protocol core.Protocol, user core.DesiredUser) xrayClient {
 
 // renderInbound builds one business inbound. Settings and stream settings are
 // shaped by the protocol; no arbitrary JSON from desired state is copied in.
-func renderInbound(inbound core.DesiredInbound, clients []xrayClient) xrayInbound {
+func renderInbound(inbound core.DesiredInbound, clients []xrayClient, portable bool) xrayInbound {
 	settings := &xrayInboundSettings{Clients: clients}
 	if inbound.Protocol == core.ProtocolVLESS {
 		settings.Decryption = "none"
@@ -242,6 +248,10 @@ func renderInbound(inbound core.DesiredInbound, clients []xrayClient) xrayInboun
 	alpn := make([]string, len(inbound.TLS.ALPN))
 	copy(alpn, inbound.TLS.ALPN)
 	sort.Strings(alpn)
+	certificateFile, keyFile := inbound.TLS.CertificatePath, inbound.TLS.KeyPath
+	if portable {
+		certificateFile, keyFile = inbound.TLS.CertificateRef, inbound.TLS.KeyRef
+	}
 
 	return xrayInbound{
 		Tag:      inbound.Tag,
@@ -255,8 +265,8 @@ func renderInbound(inbound core.DesiredInbound, clients []xrayClient) xrayInboun
 			TLS: &xrayTLSSettings{
 				ServerName: inbound.TLS.ServerName,
 				Certificates: []xrayCertificate{{
-					CertificateFile: inbound.TLS.CertificatePath,
-					KeyFile:         inbound.TLS.KeyPath,
+					CertificateFile: certificateFile,
+					KeyFile:         keyFile,
 				}},
 				ALPN: alpn,
 			},

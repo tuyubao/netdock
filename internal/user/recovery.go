@@ -31,6 +31,8 @@ import (
 type tlsJSON struct {
 	Enabled         *bool    `json:"enabled"`
 	ServerName      string   `json:"serverName"`
+	CertificateRef  string   `json:"certificateRef"`
+	KeyRef          string   `json:"keyRef"`
 	CertificateFile string   `json:"certificateFile"`
 	KeyFile         string   `json:"keyFile"`
 	ALPN            []string `json:"alpn"`
@@ -184,8 +186,9 @@ func parseTLSConfig(raw []byte) (core.TLSConfig, error) {
 	if !*parsed.Enabled {
 		return core.TLSConfig{}, errors.New("TLS must be enabled")
 	}
-	if parsed.CertificateFile == "" || parsed.KeyFile == "" {
-		return core.TLSConfig{}, errors.New("tls_json must name a certificate and a key file")
+	if (parsed.CertificateFile == "" || parsed.KeyFile == "") &&
+		(parsed.CertificateRef == "" || parsed.KeyRef == "") {
+		return core.TLSConfig{}, errors.New("tls_json must name controlled TLS references or local files")
 	}
 	alpn := append([]string(nil), parsed.ALPN...)
 	sort.Strings(alpn)
@@ -194,6 +197,8 @@ func parseTLSConfig(raw []byte) (core.TLSConfig, error) {
 		ServerName:      parsed.ServerName,
 		CertificatePath: parsed.CertificateFile,
 		KeyPath:         parsed.KeyFile,
+		CertificateRef:  parsed.CertificateRef,
+		KeyRef:          parsed.KeyRef,
 		ALPN:            alpn,
 	}, nil
 }

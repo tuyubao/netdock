@@ -22,17 +22,19 @@ type RunnerConfig struct {
 	Config   Config
 	Store    *Store
 	Executor Executor
+	Traffic  *TrafficSampler
 	Logger   *slog.Logger
 	Now      func() time.Time
 }
 
 // Runner owns polling, journaling and certificate renewal.
 type Runner struct {
-	cfg    Config
-	store  *Store
-	exec   Executor
-	logger *slog.Logger
-	now    func() time.Time
+	cfg     Config
+	store   *Store
+	exec    Executor
+	traffic *TrafficSampler
+	logger  *slog.Logger
+	now     func() time.Time
 
 	mu     sync.Mutex
 	client *Client
@@ -59,7 +61,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, err
 	}
 	return &Runner{cfg: cfg.Config, store: cfg.Store, exec: cfg.Executor,
-		logger: logger, now: now, client: client}, nil
+		traffic: cfg.Traffic, logger: logger, now: now, client: client}, nil
 }
 
 // Capabilities returns the fixed local capability declaration.
@@ -84,6 +86,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.logger.Warn("agent recovered interrupted commands as UNKNOWN", slog.Int64("count", recovered))
 	}
 	go r.renewalLoop(ctx)
+	if r.traffic != nil {
+		go r.trafficLoop(ctx)
+	}
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
@@ -121,9 +126,13 @@ func (r *Runner) pollOnce(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	backlog := 0
+	if r.traffic != nil {
+		backlog, _ = r.traffic.Backlog(ctx)
+	}
 	request := agentproto.PollRequest{
 		NodeID: r.cfg.NodeID, AgentVersion: r.cfg.AgentVersion,
-		Capabilities: Capabilities(), TrafficBacklog: 0,
+		Capabilities: Capabilities(), TrafficBacklog: backlog,
 	}
 	if last != nil {
 		request.LastResult = &agentproto.CommandResult{
@@ -137,7 +146,7 @@ func (r *Runner) pollOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	request.LastFencingToken = fencing
-	pollCtx, cancel := context.WithTimeout(ctx, r.cfg.PollWaitDuration()+8*time.Second)
+	pollCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	client, err := r.currentClient()
 	if err != nil {
@@ -242,6 +251,28 @@ func (r *Runner) currentClient() (*Client, error) {
 		r.client = client
 	}
 	return r.client, nil
+}
+
+func (r *Runner) trafficLoop(ctx context.Context) {
+	ticker := time.NewTicker(r.cfg.TrafficIntervalDuration())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := r.traffic.Sample(ctx); err != nil {
+				r.logger.Warn("agent traffic sample failed", slog.String("error", err.Error()))
+			}
+			client, err := r.currentClient()
+			if err != nil {
+				continue
+			}
+			if _, err := r.traffic.UploadPending(ctx, client); err != nil {
+				r.logger.Warn("agent traffic upload failed", slog.String("error", err.Error()))
+			}
+		}
+	}
 }
 
 func (r *Runner) renewalLoop(ctx context.Context) {

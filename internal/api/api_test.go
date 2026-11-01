@@ -30,6 +30,7 @@ import (
 	"netdock/internal/control"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
+	"netdock/internal/core/xray"
 	"netdock/internal/database"
 	"netdock/internal/deployment"
 	"netdock/internal/diagnostic"
@@ -226,6 +227,14 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	if err != nil {
 		t.Fatalf("control.NewCommandService: %v", err)
 	}
+	remoteService, err := control.NewRemoteService(control.RemoteConfig{
+		DB: db, Nodes: controlNodes, Commands: agentCommands, Users: userRepo,
+		Renderer: xray.NewRenderer(), Coordinator: coordination.NewCoordinator(db),
+		Dir: filepath.Join(t.TempDir(), "remote"), Now: time.Now,
+	})
+	if err != nil {
+		t.Fatalf("control.NewRemoteService: %v", err)
+	}
 	diagnosticService, err := diagnostic.NewService(diagnostic.ServiceConfig{
 		DB: db, Stats: apiStatsProbe{},
 	})
@@ -258,6 +267,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		Subscriptions: subscriptionService, Policies: policyService,
 		Monitor: monitorService, Webhooks: webhookStore, Diagnostics: diagnosticService,
 		ControlNodes: controlNodes, ControlEnrollment: enrollment, Commands: agentCommands,
+		Remote:   remoteService,
 		Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,

@@ -162,6 +162,7 @@ var AllowedDetailKeys = map[string]bool{
 	"previous_serial":         true,
 	"enrollment_id":           true,
 	"command_type":            true,
+	"command_id":              true,
 
 	// Results.
 	"status":     true,

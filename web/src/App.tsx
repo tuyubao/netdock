@@ -1,9 +1,9 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react'
-import { Activity, AlertTriangle, Bell, CheckCircle2, Code2, Crosshair, FileClock, HeartPulse, Languages, LogOut, RefreshCw, Server, ShieldCheck, Users, WifiOff } from 'lucide-react'
+import { Activity, AlertTriangle, Bell, CheckCircle2, Code2, Crosshair, FileClock, HeartPulse, Languages, LogOut, Network, RefreshCw, Server, ShieldCheck, Users, WifiOff } from 'lucide-react'
 import { api, APIError, setUnauthorizedHandler } from './api'
 import { errorText, say, t } from './i18n'
 import type { Admin, Locale, Page } from './types'
-import { AdminsPage, DiagnosticsPage, EventsPage, OverviewPage, RevisionPanel, TrafficPage, UsersPage } from './PhasePages'
+import { AdminsPage, DiagnosticsPage, EventsPage, NodesPage, OverviewPage, RevisionPanel, TrafficPage, UsersPage } from './PhasePages'
 
 type BootState = 'checking' | 'ready' | 'offline'
 
@@ -16,6 +16,8 @@ export function App() {
   const [page, setPage] = useState<Page>('overview')
   const [status, setStatus] = useState<import('./types').SystemStatus | null>(null)
   const [statusError, setStatusError] = useState('')
+  const [nodes, setNodes] = useState<import('./types').Node[]>([])
+  const [selectedNode, setSelectedNode] = useState('')
   const [toast, setToast] = useState('')
   const c = t(locale)
 
@@ -58,14 +60,24 @@ export function App() {
     }
   }, [locale])
 
+  const refreshNodes = useCallback(async () => {
+    try {
+      const result = await api.controlNodes()
+      setNodes(result.nodes)
+      setSelectedNode((current) => current || result.nodes.find((node) => node.id === status?.node_id)?.id || result.nodes[0]?.id || '')
+    } catch (error) {
+      if (!(error instanceof APIError && error.status === 401)) setStatusError(errorText(locale, error))
+    }
+  }, [locale, status?.node_id])
+
   useEffect(() => {
     if (!admin) return
     let cancelled = false
-    const load = () => { if (!cancelled) void refreshStatus() }
+    const load = () => { if (!cancelled) { void refreshStatus(); void refreshNodes() } }
     load()
     const timer = window.setInterval(load, 15000)
     return () => { cancelled = true; window.clearInterval(timer) }
-  }, [admin, refreshStatus])
+  }, [admin, refreshStatus, refreshNodes])
 
   useEffect(() => {
     if (admin && admin.role !== 'OWNER' && page === 'admins') setPage('overview')
@@ -85,9 +97,11 @@ export function App() {
   }
 
   const healthy = !!status?.readiness.ready && !!status.core.running
-  const node = status?.node_id ?? ''
+  const node = selectedNode || status?.node_id || ''
+  const nodeInfo = nodes.find((item) => item.id === node)
   const nav: [Page, string, typeof Server][] = [
     ['overview', c.overview, Activity],
+    ['nodes', c.nodes, Network],
     ['inbounds', c.inbounds, Server],
     ['users', c.users, Users],
     ['traffic', c.traffic, Activity],
@@ -110,8 +124,11 @@ export function App() {
     <header className="topbar">
       <div className="brand"><span className="brand-mark"><Server size={18} /></span><strong>NetDock</strong></div>
       <div className="node-picker" title={statusError || undefined}>
-        <Dot ok={healthy} />
-        <div><strong>{node || say(locale, '等待节点状态', 'Waiting for node state')}</strong><small>{c.singleNode} · {status?.core.version || 'Xray-core'}</small></div>
+        <Dot ok={nodeInfo?.agent_managed ? nodeInfo.agent_status === 'ONLINE' : healthy} />
+        <select aria-label={say(locale, '选择节点', 'Select node')} value={node} onChange={(event) => setSelectedNode(event.target.value)}>
+          {nodes.length === 0 && <option value="">{say(locale, '等待节点', 'Waiting for nodes')}</option>}
+          {nodes.map((item) => <option key={item.id} value={item.id}>{item.name}{item.agent_managed ? ` · ${item.agent_status || 'UNKNOWN'}` : ''}</option>)}
+        </select>
       </div>
       <div className="top-actions">
         <span className={`role-chip role-${admin.role.toLowerCase()}`}>{admin.role}</span>
@@ -124,7 +141,7 @@ export function App() {
     <aside className="sidebar">
       <div className="node-summary">
         <Dot ok={healthy} />
-        <div><strong>{c.node}</strong><small>{node || 'netdock.local'}</small></div>
+        <div><strong>{nodeInfo?.name || c.node}</strong><small>{nodeInfo?.advertised_host || node || 'netdock.local'}</small></div>
         <span className={healthy ? 'healthy-label' : 'danger-label'}>{healthy ? say(locale, '健康', 'Healthy') : say(locale, '需处理', 'Degraded')}</span>
       </div>
       <nav>{nav.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => setPage(id)}>
@@ -136,11 +153,12 @@ export function App() {
       {toast && <Toast message={toast} close={() => setToast('')} />}
       {statusError && <div className="inline-warning status-banner"><AlertTriangle size={16} /><span>{statusError}</span><button onClick={() => { void refreshStatus() }}>{c.retry}</button></div>}
       {page === 'overview' && <OverviewPage locale={locale} status={status} node={node} fail={setToast} onOpenEvents={() => setPage('events')} />}
+      {page === 'nodes' && <NodesPage locale={locale} role={admin.role} selected={node} onSelect={setSelectedNode} onChanged={() => { void refreshNodes() }} fail={setToast} />}
       {page === 'inbounds' && <Inbounds locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'users' && <UsersPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'traffic' && <TrafficPage locale={locale} node={node} fail={setToast} />}
-      {page === 'config' && <ConfigWithRevisions locale={locale} node={node} role={admin.role} fail={setToast} />}
-      {page === 'health' && <Health locale={locale} status={status} role={admin.role} refresh={() => { void refreshStatus() }} fail={setToast} />}
+      {page === 'config' && <ConfigWithRevisions locale={locale} node={node} role={admin.role} agentManaged={!!nodeInfo?.agent_managed} fail={setToast} />}
+      {page === 'health' && <Health locale={locale} status={status} role={admin.role} agentManaged={!!nodeInfo?.agent_managed} refresh={() => { void refreshStatus() }} fail={setToast} />}
       {page === 'events' && <EventsPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'diagnostics' && <DiagnosticsPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'audit' && <Audit locale={locale} fail={setToast} />}
@@ -194,10 +212,10 @@ function Inbounds({ locale, node, role, fail }: { locale: Locale; node: string; 
   const load = useCallback(() => {
     setBusy(true)
     setError('')
-    api.inbounds().then((result) => setItems(result.inbounds))
+    api.inbounds(node).then((result) => setItems(result.inbounds))
       .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
       .finally(() => setBusy(false))
-  }, [fail, locale])
+  }, [node, fail, locale])
   useEffect(load, [load])
 
   const rows = items.filter((item) => `${item.tag} ${item.protocol} ${item.listen_address}:${item.listen_port} ${item.tls.server_name ?? ''}`.toLowerCase().includes(query.toLowerCase()))
@@ -287,13 +305,13 @@ function InboundForm({ locale, node, value, close, saved, fail }: { locale: Loca
   </form></div>
 }
 
-function ConfigWithRevisions({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
-  return <><Config locale={locale} node={node} role={role} fail={fail} /><RevisionPanel locale={locale} node={node} role={role} fail={fail} /></>
+function ConfigWithRevisions({ locale, node, role, agentManaged, fail }: { locale: Locale; node: string; role: Admin['role']; agentManaged: boolean; fail: (message: string) => void }) {
+  return <><Config locale={locale} node={node} role={role} agentManaged={agentManaged} fail={fail} /><RevisionPanel locale={locale} node={node} role={role} agentManaged={agentManaged} fail={fail} /></>
 }
 
-function Config({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
+function Config({ locale, node, role, agentManaged, fail }: { locale: Locale; node: string; role: Admin['role']; agentManaged: boolean; fail: (message: string) => void }) {
   const c = t(locale)
-  const canWrite = role !== 'VIEWER'
+  const canWrite = role !== 'VIEWER' && !agentManaged
   const [content, setContent] = useState('')
   const [draft, setDraft] = useState<import('./types').Draft | null>(null)
   const [message, setMessage] = useState('')
@@ -352,7 +370,8 @@ function Config({ locale, node, role, fail }: { locale: Locale; node: string; ro
   return <>
     <Header eyebrow={`${c.node} / ${c.config}`} title={say(locale, '原始 Xray JSON 草稿', 'Raw Xray JSON draft')}
       subtitle={say(locale, '草稿加密保存并通过语义与 pinned Xray 校验；正式发布仍通过受控 desired-state 流程。', 'Drafts are encrypted and checked semantically and with the pinned Xray binary; publishing still uses the controlled desired-state path.')} />
-    {!canWrite && <div className="read-only-note">{say(locale, '原始配置草稿仅 OWNER / ADMIN 可读；你仍可查看下方不可变 Revision 与发布记录。', 'Raw drafts are readable by OWNER / ADMIN only; immutable revisions and deployment history remain visible below.')}</div>}
+    {agentManaged && <div className="read-only-note">{say(locale, 'Agent 节点的原始配置由 Control 以节点无关模板生成；TLS 私钥只存在于 Agent。请通过入站/用户期望状态与远程发布管理，不使用 Control 本地文件草稿。', 'For Agent nodes, Control renders node-independent templates and TLS private keys stay on the Agent. Manage desired state and use remote publishing instead of a local file draft.')}</div>}
+    {!agentManaged && !canWrite && <div className="read-only-note">{say(locale, '原始配置草稿仅 OWNER / ADMIN 可读；你仍可查看下方不可变 Revision 与发布记录。', 'Raw drafts are readable by OWNER / ADMIN only; immutable revisions and deployment history remain visible below.')}</div>}
     {canWrite && <>
       {!node && <div className="inline-warning">{say(locale, '正在等待节点标识…', 'Waiting for the node identifier…')}</div>}
       {node && <section className="editor-panel">
@@ -371,7 +390,7 @@ function Config({ locale, node, role, fail }: { locale: Locale; node: string; ro
   </>
 }
 
-function Health({ locale, status, role, refresh, fail }: { locale: Locale; status: import('./types').SystemStatus | null; role: Admin['role']; refresh: () => void; fail: (message: string) => void }) {
+function Health({ locale, status, role, agentManaged, refresh, fail }: { locale: Locale; status: import('./types').SystemStatus | null; role: Admin['role']; agentManaged: boolean; refresh: () => void; fail: (message: string) => void }) {
   const c = t(locale)
   const [busy, setBusy] = useState('')
   const [nodeSettings, setNodeSettings] = useState(false)
@@ -381,7 +400,16 @@ function Health({ locale, status, role, refresh, fail }: { locale: Locale; statu
     if (name === 'restart' && !window.confirm(say(locale, '重启 Xray 会影响该节点全部连接，确定继续？', 'Restarting Xray affects every connection on this node. Continue?'))) return
     if (name === 'reconcile' && !window.confirm(say(locale, '执行全量用户对账？', 'Run a full user reconciliation?'))) return
     setBusy(name)
-    try { name === 'restart' ? await api.restart(status.node_id) : await api.reconcile(status.node_id); refresh() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+    try {
+      if (agentManaged) {
+        if (name === 'restart') await api.remoteRestart(status.node_id)
+        else await api.remoteReconcile(status.node_id)
+      } else {
+        if (name === 'restart') await api.restart(status.node_id)
+        else await api.reconcile(status.node_id)
+      }
+      refresh()
+    } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
   }
   const healthy = !!status?.readiness.ready && !!status.core.running
   return <>

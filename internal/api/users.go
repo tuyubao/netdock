@@ -47,6 +47,9 @@ func (s *server) listUsers(c *gin.Context) {
 		return
 	}
 	ready, reason := s.cfg.Readiness.Ready(c.Request.Context())
+	if s.cfg.AgentRuntime != nil && nodeID != "" {
+		ready, reason = s.cfg.AgentRuntime.Ready(c.Request.Context(), nodeID)
+	}
 	users := make([]userDTO, 0, len(view))
 	for _, item := range view {
 		dto := userDTO{

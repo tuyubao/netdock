@@ -186,6 +186,9 @@ type CounterSnapshot struct {
 type DesiredConfig struct {
 	// Revision is the identifier of the desired revision.
 	Revision string
+	// Portable renders controlled TLS references (bare file names) instead
+	// of local absolute paths. An Agent resolves them inside its tls_dir.
+	Portable bool
 	// Inbounds are the inbounds the core should expose.
 	Inbounds []DesiredInbound
 }
@@ -223,6 +226,10 @@ type TLSConfig struct {
 	CertificatePath string
 	// KeyPath is the private key file path on the node.
 	KeyPath string
+	// CertificateRef and KeyRef are controlled bare file names inside the
+	// node's tls_dir. They are rendered in portable mode.
+	CertificateRef string
+	KeyRef         string
 	// ALPN lists the ALPN protocols to advertise.
 	ALPN []string
 }

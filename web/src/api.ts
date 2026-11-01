@@ -1,4 +1,4 @@
-import type { Admin, AuditEntry, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, PolicyAction, PolicyStatus, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
+import type { Admin, AgentCertificate, AgentCommand, AuditEntry, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EnrollmentToken, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, PolicyAction, PolicyStatus, RemoteAccepted, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -73,12 +73,30 @@ export const api = {
   async logout() {
     try { await request<void>('/api/v1/auth/logout', { method: 'POST' }) } finally { clearCSRF() }
   },
-  inbounds: () => request<{ inbounds: Inbound[] }>('/api/v1/inbounds'),
+  inbounds: (node = '') => request<{ inbounds: Inbound[] }>(`/api/v1/inbounds${node ? `?node_id=${encodeURIComponent(node)}` : ''}`),
   createInbound: (value: unknown) => request<Inbound>('/api/v1/inbounds', { method: 'POST', body: JSON.stringify(value) }),
   updateInbound: (id: string, value: unknown) => request<Inbound>(`/api/v1/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteInbound: (id: string, revision: number) => request<void>(`/api/v1/inbounds/${encodeURIComponent(id)}?expected_revision=${revision}`, { method: 'DELETE' }),
   status: () => request<SystemStatus>('/api/v1/system/status'),
   nodes: () => request<{ nodes: Node[] }>('/api/v1/nodes'),
+  controlNodes: () => request<{ nodes: Node[] }>('/api/v2/nodes'),
+  createControlNode: (name: string, advertisedHost: string) => request<Node>('/api/v2/nodes', { method: 'POST', body: JSON.stringify({ name, advertised_host: advertisedHost }) }),
+  updateControlNode: (id: string, value: unknown) => request<Node>(`/api/v2/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
+  deleteControlNode: (id: string) => request<void>(`/api/v2/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  nodeStatus: (id: string) => request<{ node: Node; traffic: { open_gaps: number }; deployment?: Deployment }>(`/api/v2/nodes/${encodeURIComponent(id)}/status`),
+  enrollmentTokens: (nodeID: string) => request<{ enrollments: EnrollmentToken[] }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/enrollment-tokens`),
+  createEnrollmentToken: (nodeID: string, label: string, ttlSeconds: number) => request<{ enrollment: EnrollmentToken; token: string; expires_at_ms: number }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/enrollment-tokens`, { method: 'POST', body: JSON.stringify({ label, ttl_seconds: ttlSeconds }) }),
+  revokeEnrollmentToken: (nodeID: string, tokenID: string) => request<void>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/enrollment-tokens/${encodeURIComponent(tokenID)}`, { method: 'DELETE' }),
+  certificates: (nodeID: string) => request<{ certificates: AgentCertificate[] }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/certificates`),
+  revokeCertificate: (nodeID: string, serial: string) => request<void>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/certificates/${encodeURIComponent(serial)}/revoke`, { method: 'POST' }),
+  commands: (nodeID: string, state = '') => request<{ commands: AgentCommand[] }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/commands?limit=50${state ? `&state=${encodeURIComponent(state)}` : ''}`),
+  remoteDeploy: (nodeID: string, expectedActiveHash: string) => request<RemoteAccepted>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/config/deploy`, { method: 'POST', body: JSON.stringify({ expected_active_hash: expectedActiveHash }) }),
+  remoteRollback: (nodeID: string, revisionID: string, expectedActiveHash: string) => request<RemoteAccepted>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/config/rollback`, { method: 'POST', body: JSON.stringify({ revision_id: revisionID, expected_active_hash: expectedActiveHash }) }),
+  remoteRestart: (nodeID: string) => request<RemoteAccepted>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/runtime/restart`, { method: 'POST', body: '{}' }),
+  remoteReconcile: (nodeID: string) => request<RemoteAccepted>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/runtime/reconcile`, { method: 'POST', body: '{}' }),
+  remoteObserve: (nodeID: string) => request<RemoteAccepted>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/runtime/observe`, { method: 'POST', body: '{}' }),
+  remoteDiagnostic: (nodeID: string, kind: string, inboundID: string) => request<RemoteAccepted>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/diagnostics`, { method: 'POST', body: JSON.stringify({ kind, ...(inboundID ? { inbound_id: inboundID } : {}) }) }),
+  remoteDeployments: (nodeID: string) => request<{ deployments: Deployment[] }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/deployments`),
   updateNode: (id: string, advertisedHost: string) => request<Node>(`/api/v1/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ advertised_host: advertisedHost }) }),
   subscriptions: (userID: string) => request<{ subscriptions: SubscriptionToken[] }>(`/api/v1/subscriptions?user_id=${encodeURIComponent(userID)}`),
   policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),

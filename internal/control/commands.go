@@ -124,6 +124,11 @@ func (s *CommandService) Enqueue(ctx context.Context, req EnqueueRequest) (*Comm
 	if len(idempotencyKey) > 128 {
 		return nil, core.NewError(core.ErrInvalidArgument, op, "idempotency key is too long")
 	}
+	if existing, err := s.findByIdempotencyKey(ctx, idempotencyKey); err != nil {
+		return nil, err
+	} else if existing != nil {
+		return existing, nil
+	}
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
 		var managed, revoked int
 		if err := tx.QueryRowContext(ctx, `
@@ -176,11 +181,35 @@ func (s *CommandService) Enqueue(ctx context.Context, req EnqueueRequest) (*Comm
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrCommandState) {
+			if existing, lookupErr := s.findByIdempotencyKey(ctx, idempotencyKey); lookupErr == nil && existing != nil {
+				return existing, nil
+			}
+		}
 		if errors.Is(err, ErrNodeNotFound) || errors.Is(err, ErrAgentUnauthorized) ||
 			errors.Is(err, ErrCommandState) {
 			return nil, err
 		}
 		return nil, core.NewErrorf(core.ErrUnavailable, op, "enqueue command: %v", err)
+	}
+	return command, nil
+}
+
+func (s *CommandService) findByIdempotencyKey(ctx context.Context, key string) (*Command, error) {
+	const op = "control.CommandService.findByIdempotencyKey"
+	command, err := scanCommand(s.db.QueryRowContext(ctx, commandColumns+` WHERE idempotency_key = ?`, key))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read command: %v", err)
+	}
+	if len(command.Payload) == 0 {
+		payload, err := s.decrypt(command.ID, command.PayloadSHA256, "payload")
+		if err != nil {
+			return nil, err
+		}
+		command.Payload = payload
 	}
 	return command, nil
 }

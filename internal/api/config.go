@@ -150,6 +150,10 @@ func (s *server) getRevision(c *gin.Context) {
 		mapError(c, err)
 		return
 	}
+	s.respondRevision(c, revision)
+}
+
+func (s *server) respondRevision(c *gin.Context, revision *config.Revision) {
 	dto := revisionDTO{
 		ID: revision.ID, NodeID: revision.NodeID, Generation: revision.Generation,
 		Kind: string(revision.Kind), State: string(revision.State),

@@ -76,8 +76,9 @@ type ServiceConfig struct {
 	Coordinator *coordination.Coordinator
 	// Gate refuses writes on a DEGRADED node. It is required.
 	Gate MutationGate
-	// TLS maps controlled references to existing TLS material.
-	TLS *TLSResolver
+	// TLS maps controlled references to existing TLS material. Control mode
+	// uses a reference-only provider because the files live on the Agent.
+	TLS TLSProvider
 	// Logger receives identifier-only events.
 	Logger *slog.Logger
 }
@@ -88,7 +89,7 @@ type Service struct {
 	repo   *Repository
 	coord  *coordination.Coordinator
 	gate   MutationGate
-	tls    *TLSResolver
+	tls    TLSProvider
 	logger *slog.Logger
 }
 

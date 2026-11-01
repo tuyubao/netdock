@@ -1,8 +1,8 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, AlertTriangle, ArrowDown, ArrowUp, Bell, Copy, Download, KeyRound, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, Bell, Copy, Download, KeyRound, Network, Pencil, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import { api } from './api'
 import { errorText, say } from './i18n'
-import type { Admin, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Inbound, Locale, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint, WebhookView } from './types'
+import type { Admin, AgentCertificate, AgentCommand, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, EnrollmentToken, Inbound, Locale, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint, WebhookView } from './types'
 
 const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(2)} GiB`
 
@@ -16,7 +16,7 @@ export function OverviewPage({ locale, status, node, fail, onOpenEvents }: { loc
   const load = useCallback(() => {
     if (!node) { setBusy(false); return }
     setBusy(true); setError('')
-    Promise.all([api.inbounds(), api.users(node), api.revisions(node), api.monitorSummary()])
+    Promise.all([api.inbounds(node), api.users(node), api.revisions(node), api.monitorSummary()])
       .then(([a, b, c, s]) => { setInbounds(a.inbounds); setUsers(b.users); setRevisions(c.revisions); setSummary(s) })
       .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
       .finally(() => setBusy(false))
@@ -334,6 +334,190 @@ function WebhookModal({ locale, close, fail }: { locale: Locale; close: () => vo
 }
 
 
+
+export function NodesPage({ locale, role, selected, onSelect, onChanged, fail }: { locale: Locale; role: Admin['role']; selected: string; onSelect: (id: string) => void; onChanged: () => void; fail: (message: string) => void }) {
+  const [nodes, setNodes] = useState<Node[]>([])
+  const [status, setStatus] = useState<{ node: Node; traffic: { open_gaps: number }; deployment?: Deployment } | null>(null)
+  const [certificates, setCertificates] = useState<AgentCertificate[]>([])
+  const [enrollments, setEnrollments] = useState<EnrollmentToken[]>([])
+  const [commands, setCommands] = useState<AgentCommand[]>([])
+  const [busy, setBusy] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [form, setForm] = useState<Node | null | undefined>(undefined)
+  const [enrollFor, setEnrollFor] = useState<Node | null>(null)
+  const [notice, setNotice] = useState('')
+  const canIdentity = role === 'OWNER'
+  const canOperate = role !== 'VIEWER'
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    api.controlNodes().then((result) => {
+      setNodes(result.nodes)
+      const target = selected || result.nodes[0]?.id || ''
+      if (!selected && target) onSelect(target)
+      if (target) {
+        Promise.all([
+          api.nodeStatus(target), api.certificates(target),
+          canIdentity ? api.enrollmentTokens(target) : Promise.resolve({ enrollments: [] }),
+          api.commands(target),
+        ]).then(([nodeStatus, certs, enroll, cmds]) => {
+          setStatus(nodeStatus); setCertificates(certs.certificates)
+          setEnrollments(enroll.enrollments); setCommands(cmds.commands)
+        }).catch((cause) => setError(errorText(locale, cause)))
+      }
+    }).catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [selected, onSelect, canIdentity, fail, locale])
+  useEffect(load, [load])
+
+  async function remove(node: Node) {
+    if (!window.confirm(say(locale, `删除节点 ${node.name}？`, `Delete node ${node.name}?`))) return
+    setBusy(node.id)
+    try { await api.deleteControlNode(node.id); onChanged(); load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  async function revoke(cert: AgentCertificate) {
+    if (!window.confirm(say(locale, `吊销证书 ${cert.serial}？`, `Revoke certificate ${cert.serial}?`))) return
+    setBusy(cert.serial)
+    try { await api.revokeCertificate(cert.node_id, cert.serial); load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  async function operate(kind: 'observe' | 'reconcile' | 'restart') {
+    if (!selected) return
+    setBusy(kind); setNotice('')
+    try {
+      const accepted = kind === 'observe' ? await api.remoteObserve(selected)
+        : kind === 'reconcile' ? await api.remoteReconcile(selected) : await api.remoteRestart(selected)
+      setNotice(say(locale, `已接受命令 ${accepted.command_id}（202），状态将在命令历史中收敛。`, `Command ${accepted.command_id} accepted (202); state converges in the command history.`))
+      load()
+    } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  return <>
+    <Header title={say(locale, '节点与 Agent', 'Nodes & Agents')} sub={say(locale, '节点身份、Agent 心跳、证书、命令与流量完整性。所有资源显示明确的节点范围。', 'Node identity, Agent heartbeat, certificates, commands and traffic integrity. Every resource is explicitly node-scoped.')}
+      action={<div className="head-actions"><button className="table-button" onClick={load} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>{canIdentity && <button className="primary" onClick={() => setForm(null)}><Plus size={16} />{say(locale, '添加节点', 'Add node')}</button>}</div>} />
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    {notice && <div className="save-note">{notice}</div>}
+    <section className="panel">
+      <div className="table-wrap"><table>
+        <thead><tr><th>{say(locale, '节点', 'Node')}</th><th>{say(locale, '公网地址', 'Public endpoint')}</th><th>{say(locale, 'Agent', 'Agent')}</th><th>Generation</th><th>{say(locale, '最近心跳', 'Last heartbeat')}</th><th /></tr></thead>
+        <tbody>{loading ? <LoadingRow colSpan={6} locale={locale} /> : nodes.map((node) => <tr key={node.id} className={node.id === selected ? 'selected-row' : ''} onClick={() => onSelect(node.id)}>
+          <td><strong>{node.name}</strong><small className="mono">{node.id}</small></td>
+          <td><span>{node.advertised_host || '—'}</span></td>
+          <td><Badge value={node.agent_status || 'UNKNOWN'} /><small>{node.agent_version || ''}</small></td>
+          <td>{node.desired_generation} / {node.observed_generation}</td>
+          <td>{node.last_seen_at_ms ? new Date(node.last_seen_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en') : '—'}</td>
+          <td className="row-actions">{canIdentity && <><button disabled={!!busy} onClick={(event) => { event.stopPropagation(); setForm(node) }}><Pencil size={14} /></button><button className="danger" disabled={!!busy} onClick={(event) => { event.stopPropagation(); void remove(node) }}><Trash2 size={15} /></button><button disabled={!!busy} onClick={(event) => { event.stopPropagation(); setEnrollFor(node) }}><KeyRound size={14} />{say(locale, '注册', 'Enroll')}</button></>}</td>
+        </tr>)}</tbody>
+      </table>{!loading && !nodes.length && <div className="empty">{say(locale, '暂无节点。', 'No nodes yet.')}</div>}</div>
+    </section>
+    {selected && status && <div className="overview-grid">
+      <section className="panel summary-panel">
+        <h2>{status.node.name} · {say(locale, 'Agent 状态', 'Agent status')}</h2>
+        <div className="policy-status">
+          <span>Agent<Badge value={status.node.agent_status || 'UNKNOWN'} /></span>
+          <span>{say(locale, '版本', 'Version')}<strong>{status.node.agent_version || '—'}</strong></span>
+          <span>{say(locale, '流量缺口', 'Traffic gaps')}<strong>{status.traffic.open_gaps}</strong></span>
+          <span>{say(locale, '最近发布', 'Latest delivery')}<strong>{status.deployment?.state || '—'}</strong></span>
+        </div>
+        {canOperate ? <div className="head-actions">
+          <button className="table-button" disabled={!!busy} onClick={() => { void operate('observe') }}>{busy === 'observe' ? <RefreshCw className="spin" size={15} /> : <Activity size={15} />}Observe</button>
+          <button className="table-button" disabled={!!busy} onClick={() => { void operate('reconcile') }}><RefreshCw size={15} />{say(locale, '对账', 'Reconcile')}</button>
+          <button className="danger-button" disabled={!!busy} onClick={() => { void operate('restart') }}><RotateCcw size={15} />{say(locale, '重启核心', 'Restart core')}</button>
+        </div> : <div className="read-only-note inline">{say(locale, '只读角色不能执行 Agent 操作。', 'A viewer cannot run Agent operations.')}</div>}
+      </section>
+      <section className="panel summary-panel">
+        <h2>{say(locale, '证书', 'Certificates')}</h2>
+        {certificates.length === 0 ? <div className="empty compact">{say(locale, '尚无 Agent 证书。', 'No Agent certificate yet.')}</div> : <div className="cred-list">{certificates.map((cert) => <div key={cert.id} className="summary-row node-cert-row">
+          <span className={`status-dot ${cert.revoked_at_ms ? 'bad' : ''}`} />
+          <strong className="mono">{cert.serial}</strong>
+          <span>{cert.revoked_at_ms ? 'REVOKED' : cert.not_after_ms < Date.now() ? 'EXPIRED' : 'ACTIVE'}</span>
+          <small>{new Date(cert.not_after_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</small>
+          {canIdentity && !cert.revoked_at_ms && <button className="table-button" onClick={() => { void revoke(cert) }}>{say(locale, '吊销', 'Revoke')}</button>}
+        </div>)}</div>}
+      </section>
+    </div>}
+    {selected && <section className="panel">
+      <div className="section-title"><h2>{say(locale, '命令历史', 'Command history')}</h2><p>{say(locale, '载荷与结果不在列表中返回；202 只表示命令已入队。', 'Payloads and results are not returned in the list; 202 only means the command was enqueued.')}</p></div>
+      <div className="table-wrap"><table>
+        <thead><tr><th>Type</th><th>{say(locale, '状态', 'State')}</th><th>Generation</th><th>Fencing</th><th>{say(locale, '尝试', 'Attempts')}</th><th>{say(locale, '创建', 'Created')}</th><th>{say(locale, '错误', 'Error')}</th></tr></thead>
+        <tbody>{commands.length === 0 ? <tr><td colSpan={7}><div className="empty compact">{say(locale, '暂无命令。', 'No command yet.')}</div></td></tr> : commands.map((command) => <tr key={command.id}>
+          <td><strong>{command.type}</strong><small className="mono">{command.id}</small></td>
+          <td><Badge value={command.state} /></td><td>{command.generation}</td><td>{command.fencing_token}</td><td>{command.attempts}</td>
+          <td>{new Date(command.created_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td><td>{command.error_code || '—'}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </section>}
+    {form !== undefined && <NodeForm locale={locale} value={form} close={() => setForm(undefined)} saved={() => { setForm(undefined); onChanged(); load() }} fail={fail} />}
+    {enrollFor && <EnrollmentModal locale={locale} node={enrollFor} tokens={enrollFor.id === selected ? enrollments : []} close={() => setEnrollFor(null)} changed={load} fail={fail} />}
+  </>
+}
+
+function NodeForm({ locale, value, close, saved, fail }: { locale: Locale; value: Node | null; close: () => void; saved: () => void; fail: (message: string) => void }) {
+  const [name, setName] = useState(value?.name ?? '')
+  const [host, setHost] = useState(value?.advertised_host ?? '')
+  const [busy, setBusy] = useState(false)
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setBusy(true)
+    try {
+      if (value) await api.updateControlNode(value.id, { name, advertised_host: host })
+      else await api.createControlNode(name, host)
+      saved()
+    } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy(false) }
+  }
+  return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}>
+    <header><h2>{value ? say(locale, '编辑节点', 'Edit node') : say(locale, '添加节点', 'Add node')}</h2><button type="button" onClick={close}><X /></button></header>
+    <div className="form-stack">
+      <label>{say(locale, '节点名称', 'Node name')}<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
+      <label>{say(locale, '公网主机名（订阅/诊断）', 'Public host (subscriptions/diagnostics)')}<input value={host} onChange={(event) => setHost(event.target.value)} placeholder="edge.example.com" /></label>
+      <p className="form-help">{say(locale, '节点 ID 在创建后保持稳定；原地升级与重新 enrollment 不会改变它。', 'Node identity is stable after creation; in-place upgrades and re-enrollment do not change it.')}</p>
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存', 'Save')}</button></footer>
+  </form></div>
+}
+
+function EnrollmentModal({ locale, node, tokens, close, changed, fail }: { locale: Locale; node: Node; tokens: EnrollmentToken[]; close: () => void; changed: () => void; fail: (message: string) => void }) {
+  const [label, setLabel] = useState('')
+  const [ttl, setTtl] = useState(3600)
+  const [token, setToken] = useState('')
+  const [busy, setBusy] = useState('')
+  const [items, setItems] = useState<EnrollmentToken[]>(tokens)
+  const load = useCallback(() => { api.enrollmentTokens(node.id).then((result) => setItems(result.enrollments)).catch((cause) => fail(errorText(locale, cause))) }, [node.id, fail, locale])
+  useEffect(() => { if (items.length === 0) load() }, [load, items.length])
+  async function create() {
+    setBusy('create'); setToken('')
+    try { const result = await api.createEnrollmentToken(node.id, label.trim(), ttl); setToken(result.token); setLabel(''); load(); changed() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  async function revoke(token: EnrollmentToken) {
+    if (!window.confirm(say(locale, '撤销该一次性注册 token？', 'Revoke this one-time enrollment token?'))) return
+    setBusy(token.id)
+    try { await api.revokeEnrollmentToken(node.id, token.id); load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  async function copy(value: string) {
+    try { await navigator.clipboard.writeText(value) } catch { fail(say(locale, '无法写入剪贴板，请手动复制。', 'Clipboard access failed; copy manually.')) }
+  }
+  return <div className="modal-backdrop"><div className="modal wide">
+    <header><h2>{say(locale, 'Agent 注册', 'Agent enrollment')} · {node.name}</h2><button type="button" onClick={close}><X /></button></header>
+    <div className="modal-body">
+      <div className="subscription-create">
+        <label>{say(locale, '标签', 'Label')}<input value={label} maxLength={128} onChange={(event) => setLabel(event.target.value)} /></label>
+        <label>{say(locale, '有效期（秒）', 'TTL (seconds)')}<input type="number" min="60" max="86400" value={ttl} onChange={(event) => setTtl(Number(event.target.value))} /></label>
+        <button className="primary" disabled={!!busy} onClick={() => { void create() }}><KeyRound size={16} />{busy === 'create' ? say(locale, '生成中…', 'Issuing…') : say(locale, '生成 token', 'Issue token')}</button>
+      </div>
+      {token && <div className="secret-once"><strong>{say(locale, '一次性注册 token', 'One-time enrollment token')}</strong><p>{say(locale, '只显示一次。Agent 使用它生成 CSR 并换取短期客户端证书；私钥永不离开 Agent。', 'Shown once. The Agent exchanges it for a short-lived client certificate after generating a local key and CSR.')}</p>
+        <div className="secret-row"><code>{token}</code><button onClick={() => { void copy(token) }}><Copy size={15} />{say(locale, '复制', 'Copy')}</button></div></div>}
+      <div className="subscription-toolbar"><span>{say(locale, '注册 token 历史', 'Enrollment token history')}</span><button className="table-button" onClick={load}>{say(locale, '刷新', 'Refresh')}</button></div>
+      {items.length === 0 ? <div className="empty compact">{say(locale, '暂无注册 token。', 'No enrollment token.')}</div> : <div className="table-wrap"><table>
+        <thead><tr><th>{say(locale, '标签', 'Label')}</th><th>{say(locale, '状态', 'Status')}</th><th>{say(locale, '到期', 'Expires')}</th><th /></tr></thead>
+        <tbody>{items.map((item) => <tr key={item.id}>
+          <td><strong>{item.label || '—'}</strong><small className="mono">{item.id}</small></td>
+          <td><Badge value={item.revoked_at_ms ? 'REVOKED' : item.used_at_ms ? 'USED' : item.expires_at_ms <= Date.now() ? 'EXPIRED' : 'ACTIVE'} /></td>
+          <td>{new Date(item.expires_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td>
+          <td>{!item.used_at_ms && !item.revoked_at_ms && <button className="table-button" onClick={() => { void revoke(item) }}>{say(locale, '撤销', 'Revoke')}</button>}</td>
+        </tr>)}</tbody>
+      </table></div>}
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '关闭', 'Close')}</button></footer>
+  </div></div>
+}
+
 export function DiagnosticsPage({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
   const canRun = role !== 'VIEWER'
   const [targets, setTargets] = useState<DiagnosticTarget[]>([])
@@ -406,7 +590,7 @@ export function DiagnosticsPage({ locale, node, role, fail }: { locale: Locale; 
   </>
 }
 
-export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
+export function RevisionPanel({ locale, node, role, agentManaged, fail }: { locale: Locale; node: string; role: Admin['role']; agentManaged: boolean; fail: (message: string) => void }) {
   const [items, setItems] = useState<Revision[]>([])
   const [deployments, setDeployments] = useState<Deployment[]>([])
   const [busy, setBusy] = useState('')
@@ -429,8 +613,13 @@ export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; no
     if (!window.confirm(say(locale, '发布当前期望状态？该操作会校验配置、受控重启 Xray 并执行健康检查。', 'Publish the current desired state? This validates the configuration, restarts Xray in a controlled way and runs health checks.'))) return
     setBusy('deploy'); setResult('')
     try {
-      const deployment = await api.deploy(node, active?.content_sha256 ?? '')
-      setResult(say(locale, `发布结果：${deployment.state}`, `Deployment result: ${deployment.state}`))
+      if (agentManaged) {
+        const accepted = await api.remoteDeploy(node, active?.content_sha256 ?? '')
+        setResult(say(locale, `已接受远程发布：${accepted.state} · command ${accepted.command_id}`, `Remote deployment accepted: ${accepted.state} · command ${accepted.command_id}`))
+      } else {
+        const deployment = await api.deploy(node, active?.content_sha256 ?? '')
+        setResult(say(locale, `发布结果：${deployment.state}`, `Deployment result: ${deployment.state}`))
+      }
       load()
     } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
   }
@@ -439,8 +628,13 @@ export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; no
     if (!window.confirm(say(locale, `回滚到 Generation ${revision.generation}？这会创建一个新的受控发布。`, `Roll back to generation ${revision.generation}? This creates a new controlled deployment.`))) return
     setBusy(revision.id); setResult('')
     try {
-      const deployment = await api.rollback(node, revision.id, active?.content_sha256 ?? '')
-      setResult(say(locale, `回滚结果：${deployment.state}`, `Rollback result: ${deployment.state}`))
+      if (agentManaged) {
+        const accepted = await api.remoteRollback(node, revision.id, active?.content_sha256 ?? '')
+        setResult(say(locale, `已接受远程回滚：${accepted.state} · command ${accepted.command_id}`, `Remote rollback accepted: ${accepted.state} · command ${accepted.command_id}`))
+      } else {
+        const deployment = await api.rollback(node, revision.id, active?.content_sha256 ?? '')
+        setResult(say(locale, `回滚结果：${deployment.state}`, `Rollback result: ${deployment.state}`))
+      }
       load()
     } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
   }
@@ -449,7 +643,7 @@ export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; no
     {error && <ErrorBlock message={error} retry={load} locale={locale} />}
     <section className="panel">
       <div className="section-title">
-        <div><h2>{say(locale, '配置版本', 'Configuration revisions')}</h2><p>{say(locale, '不可变 Revision、受控发布与回滚。发布从当前 desired state 渲染，不使用原始草稿。', 'Immutable revisions, controlled deployments and rollback. Publishing renders the current desired state, not the raw draft.')}</p></div>
+        <div><h2>{say(locale, '配置版本', 'Configuration revisions')}</h2><p>{agentManaged ? say(locale, 'Agent 节点远程发布返回 202，只有在 Control 收到权威观察后才变为 ACTIVE。', 'Agent deployments return 202 and become ACTIVE only after Control receives an authoritative observation.') : say(locale, '不可变 Revision、受控发布与回滚。发布从当前 desired state 渲染，不使用原始草稿。', 'Immutable revisions, controlled deployments and rollback. Publishing renders the current desired state, not the raw draft.')}</p></div>
         {canWrite && <div className="head-actions"><button className="table-button" onClick={load} disabled={!!busy}><RefreshCw size={15} className={busy === 'load' ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>
           <button className="primary" disabled={!!busy || !node} onClick={() => { void deploy() }}>{busy === 'deploy' ? <RefreshCw className="spin" size={16} /> : <RotateCcw size={16} />}{say(locale, '发布', 'Publish')}</button></div>}
       </div>

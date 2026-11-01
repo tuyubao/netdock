@@ -95,6 +95,14 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the administrator already exists"
 	case errors.Is(err, audit.ErrInvalidQuery), errors.Is(err, traffic.ErrInvalidReportQuery):
 		status, code, message = http.StatusBadRequest, "INVALID_QUERY", "the query violates the reviewed bounds"
+	case errors.Is(err, control.ErrRemoteNodeUnavailable), errors.Is(err, control.ErrAgentUnauthorized):
+		status, code, message = http.StatusConflict, "NODE_NOT_AGENT_MANAGED", "the node is not an active Agent-managed node"
+	case errors.Is(err, control.ErrRemoteDeploymentLive):
+		status, code, message = http.StatusConflict, "DEPLOYMENT_IN_PROGRESS", "another remote deployment is in progress"
+	case errors.Is(err, control.ErrRemoteActiveMismatch):
+		status, code, message = http.StatusConflict, "ACTIVE_HASH_MISMATCH", "the active configuration changed"
+	case errors.Is(err, control.ErrRemoteRevisionInvalid):
+		status, code, message = http.StatusConflict, "INVALID_ROLLBACK_REVISION", "the selected revision is not a release of this node"
 	case errors.Is(err, control.ErrNodeNotFound), errors.Is(err, control.ErrCertificateNotFound),
 		errors.Is(err, control.ErrCommandNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "the requested control resource does not exist"

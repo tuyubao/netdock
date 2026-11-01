@@ -26,6 +26,12 @@ type migration struct {
 	SQL     string
 }
 
+// MigrateFS applies the migrations in fsys to db. The Agent uses its own
+// embedded, versioned migration set with the same forward-only semantics.
+func MigrateFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
+	return migrateFromFS(ctx, db, fsys)
+}
+
 // Migrate applies every pending migration in version order. It is forward
 // only: applied migrations are never downgraded or re-applied, and a database
 // carrying a schema version unknown to this build refuses to start.

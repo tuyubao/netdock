@@ -76,6 +76,7 @@ type RouterConfig struct {
 	ControlNodes      *control.NodeService
 	ControlEnrollment *control.EnrollmentService
 	Commands          *control.CommandService
+	Remote            *control.RemoteService
 	Deployer          Deployer
 	Rollbacker        Rollbacker
 	DeploymentQuery   *deployment.Repository
@@ -88,6 +89,7 @@ type RouterConfig struct {
 	Sessions          *auth.SessionManager
 	Limiter           *auth.LoginLimiter
 	Readiness         ReadinessProvider
+	AgentRuntime      AgentRuntimeReadiness
 	Audits            *audit.Repository
 	Logger            *slog.Logger
 	// SubscriptionIPLimiter and SubscriptionTokenLimiter bound the public
@@ -98,6 +100,11 @@ type RouterConfig struct {
 	// only for local development and automated tests; production
 	// composition must leave it false.
 	AllowInsecureCookies bool
+}
+
+// AgentRuntimeReadiness reports whether a node has a fresh Agent observation.
+type AgentRuntimeReadiness interface {
+	Ready(ctx context.Context, nodeID string) (bool, string)
 }
 
 type server struct {
@@ -137,6 +144,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: enrollment service is required")
 	case cfg.Commands == nil:
 		return nil, errors.New("api: command service is required")
+	case cfg.Remote == nil:
+		return nil, errors.New("api: remote service is required")
 	case cfg.Deployer == nil:
 		return nil, errors.New("api: deployment service is required")
 	case cfg.Rollbacker == nil:
@@ -258,6 +267,29 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly(), idempotencyMiddleware(cfg.DB))
 	v2.GET("/nodes", s.listControlNodes)
 	v2.GET("/nodes/:node_id/commands", s.listAgentCommands)
+	v2.GET("/nodes/:node_id/status", s.nodeStatus)
+	v2.GET("/nodes/:node_id/inbounds", scopeNodeQuery(), s.listInbounds)
+	v2.GET("/nodes/:node_id/inbounds/:id", s.getScopedInbound)
+	v2.GET("/nodes/:node_id/users", scopeNodeQuery(), s.listUsers)
+	v2.POST("/nodes/:node_id/users", s.createNodeScopedUser)
+	v2.POST("/nodes/:node_id/users/:id/suspend", s.suspendNodeScopedUser)
+	v2.POST("/nodes/:node_id/users/:id/resume", s.resumeNodeScopedUser)
+	v2.POST("/nodes/:node_id/users/:id/revoke", s.revokeNodeScopedUser)
+	v2.POST("/nodes/:node_id/users/:id/rotate", s.rotateNodeScopedUser)
+	v2.GET("/nodes/:node_id/config/revisions", scopeNodeQuery(), s.listRevisions)
+	v2.GET("/nodes/:node_id/config/revisions/:id", s.getScopedRevision)
+	v2.GET("/nodes/:node_id/traffic/series", scopeNodeQuery(), s.trafficSeries)
+	v2.GET("/nodes/:node_id/traffic/ranking", scopeNodeQuery(), s.trafficRanking)
+	v2.GET("/nodes/:node_id/traffic/export.csv", scopeNodeQuery(), s.trafficExportCSV)
+	v2.GET("/nodes/:node_id/events", scopeNodeQuery(), s.listMonitorEvents)
+	v2.GET("/nodes/:node_id/diagnostics", scopeNodeQuery(), s.listDiagnostics)
+	v2.GET("/nodes/:node_id/deployments", s.listRemoteDeployments)
+	v2.POST("/nodes/:node_id/runtime/restart", s.remoteRestart)
+	v2.POST("/nodes/:node_id/runtime/observe", s.remoteObserve)
+	v2.POST("/nodes/:node_id/runtime/reconcile", s.remoteReconcile)
+	v2.POST("/nodes/:node_id/config/deploy", s.remoteDeploy)
+	v2.POST("/nodes/:node_id/config/rollback", s.remoteRollback)
+	v2.POST("/nodes/:node_id/diagnostics", s.remoteDiagnostic)
 	ownerV2 := v2.Group("")
 	ownerV2.Use(auth.RequireRoles(auth.RoleOwner))
 	ownerV2.POST("/nodes", s.createControlNode)

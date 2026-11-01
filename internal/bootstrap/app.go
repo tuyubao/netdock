@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -73,6 +74,7 @@ type App struct {
 	identity      traffic.ProcessIdentityProbe
 	epochs        *traffic.EpochManager
 	trafficDB     *traffic.Repository
+	trafficIngest *control.TrafficIngest
 	collector     *traffic.Collector
 	worker        *user.OperationWorker
 	reconciler    *user.Reconciler
@@ -89,6 +91,8 @@ type App struct {
 	controlNodes  *control.NodeService
 	enrollment    *control.EnrollmentService
 	agentCommands *control.CommandService
+	remote        *control.RemoteService
+	resultWorker  *control.ResultWorker
 	operations    *operations.Service
 	adapter       *xray.Adapter
 	supervisor    *Supervisor
@@ -210,6 +214,20 @@ func (a *App) composeStep(ctx context.Context) error {
 		return err
 	}
 	a.controlMode = a.cfg.Mode == ModeControl
+	if !a.controlMode {
+		var frozenValue sql.NullString
+		if err := a.db.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'standalone_frozen'`).Scan(&frozenValue); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if frozenValue.Valid {
+			var frozen struct {
+				Frozen bool `json:"frozen"`
+			}
+			if json.Unmarshal([]byte(frozenValue.String), &frozen) == nil && frozen.Frozen {
+				return errors.New("standalone mode is frozen after an in-place upgrade; start control mode instead")
+			}
+		}
+	}
 	masterKey, err := secret.LoadMasterKey(filepath.Join(a.cfg.KeysDir, secret.KeyFileName(keyring.ActiveVersion())))
 	if err != nil {
 		return err
@@ -229,13 +247,20 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tlsResolver, err := inbound.NewTLSResolver(a.cfg.TLSDir)
-	if err != nil {
-		return err
+	var tlsProvider inbound.TLSProvider
+	var tlsResolver *inbound.TLSResolver
+	if a.controlMode {
+		tlsProvider = inbound.NewReferenceTLSResolver()
+	} else {
+		tlsResolver, err = inbound.NewTLSResolver(a.cfg.TLSDir)
+		if err != nil {
+			return err
+		}
+		tlsProvider = tlsResolver
 	}
 	a.inbounds, err = inbound.NewService(inbound.ServiceConfig{
 		DB: a.db, Repo: inbound.NewRepository(a.db), Coordinator: a.coord,
-		Gate: a.deployRepo, TLS: tlsResolver, Logger: a.logger,
+		Gate: a.deployRepo, TLS: tlsProvider, Logger: a.logger,
 	})
 	if err != nil {
 		return err
@@ -313,8 +338,14 @@ func (a *App) composeStep(ctx context.Context) error {
 	if validator != nil {
 		draftValidator = validator
 	}
+	var draftTLS config.TLSPathValidator
+	if tlsResolver != nil {
+		draftTLS = tlsResolver
+	} else {
+		draftTLS = controlReferenceTLSPair{}
+	}
 	a.drafts, err = config.NewDraftService(config.DraftServiceConfig{
-		DB: a.db, Validator: draftValidator, TLS: tlsResolver, Keyring: keyring,
+		DB: a.db, Validator: draftValidator, TLS: draftTLS, Keyring: keyring,
 	})
 	if err != nil {
 		return err
@@ -335,11 +366,27 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.remote, err = control.NewRemoteService(control.RemoteConfig{
+		DB: a.db, Nodes: a.controlNodes, Commands: a.agentCommands, Users: a.users,
+		Renderer: renderer, Coordinator: a.coord,
+		Dir: filepath.Join(a.cfg.DataDir, "remote"), Now: time.Now,
+	})
+	if err != nil {
+		return err
+	}
+	a.resultWorker, err = control.NewResultWorker(a.db, a.agentCommands, time.Now)
+	if err != nil {
+		return err
+	}
 	if a.controlMode {
+		a.trafficIngest, err = control.NewTrafficIngest(a.db, a.trafficDB, a.epochs, time.Now)
+		if err != nil {
+			return err
+		}
 		a.agentServer, err = control.NewAgentServer(control.AgentServerConfig{
 			CertFile: a.cfg.AgentTLSCertFile, KeyFile: a.cfg.AgentTLSKeyFile,
 			Enrollment: a.enrollment, Commands: a.agentCommands, Nodes: a.controlNodes,
-			Audits: audits, Logger: a.logger, Now: time.Now,
+			Traffic: a.trafficIngest, Audits: audits, Logger: a.logger, Now: time.Now,
 		})
 		if err != nil {
 			return err
@@ -523,11 +570,12 @@ func (a *App) composeStep(ctx context.Context) error {
 		Subscriptions: a.subscriptions, Policies: a.policy,
 		Monitor: a.monitor, Webhooks: a.webhooks, Diagnostics: a.diagnostics,
 		ControlNodes: a.controlNodes, ControlEnrollment: a.enrollment, Commands: a.agentCommands,
+		Remote:   a.remote,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
 		Operations: operatorActions, System: systemStatus,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
-		Readiness: gate, Audits: audits, Logger: a.logger,
+		Readiness: gate, AgentRuntime: a.agentRuntimeReadiness(), Audits: audits, Logger: a.logger,
 	})
 	if err != nil {
 		return err
@@ -634,6 +682,40 @@ func (a *App) buildSupervisor() *Supervisor {
 					if err := a.delivery.RunOnce(ctx); err != nil {
 						a.logger.Warn("webhook delivery error", slog.String("error", err.Error()))
 					}
+				})
+			},
+		})
+	}
+	if a.resultWorker != nil {
+		workers = append(workers, Worker{
+			Name: "remote_result_worker",
+			Run: func(ctx context.Context) error {
+				return every(ctx, 2*time.Second, func(ctx context.Context) {
+					if err := a.resultWorker.RunOnce(ctx); err != nil {
+						a.logger.Warn("remote result worker error", slog.String("error", err.Error()))
+					}
+				})
+			},
+		})
+	}
+	if a.controlMode && a.remote != nil {
+		workers = append(workers, Worker{
+			Name: "remote_user_sync",
+			Run: func(ctx context.Context) error {
+				return every(ctx, 2*time.Second, func(ctx context.Context) {
+					if err := a.remote.SyncUsersOnce(ctx); err != nil {
+						a.logger.Warn("remote user sync error", slog.String("error", err.Error()))
+					}
+				})
+			},
+		})
+	}
+	if a.controlMode && a.monitor != nil && a.controlNodes != nil {
+		workers = append(workers, Worker{
+			Name: "agent_monitor",
+			Run: func(ctx context.Context) error {
+				return every(ctx, monitorLoopInterval, func(ctx context.Context) {
+					a.collectAgentSignals(ctx)
 				})
 			},
 		})
@@ -976,4 +1058,84 @@ func (s *controlSystemStatus) workers() []operations.WorkerState {
 		return nil
 	}
 	return s.WorkerSnapshot()
+}
+
+// controlReferenceTLSPair rejects raw TLS paths in control mode; draft
+// validation is therefore semantic/pinned only and the Agent performs the
+// final controlled-reference and key-pair check.
+type controlReferenceTLSPair struct{}
+
+func (controlReferenceTLSPair) ValidatePair(string, string) error {
+	return core.NewError(core.ErrInvalidArgument, "bootstrap.controlReferenceTLSPair",
+		"raw TLS paths are not available on the Control server; use controlled TLS references")
+}
+
+// agentRuntimeReadiness reports a fresh online Agent for a node. It is used
+// by the v1 compatibility read layer in control mode to avoid claiming a
+// stored IN_SYNC value while the node's runtime is unobservable.
+type agentRuntimeReadiness struct {
+	nodes *control.NodeService
+	now   func() time.Time
+}
+
+func (a *App) agentRuntimeReadiness() api.AgentRuntimeReadiness {
+	if !a.controlMode || a.controlNodes == nil {
+		return nil
+	}
+	return &agentRuntimeReadiness{nodes: a.controlNodes, now: time.Now}
+}
+
+func (r *agentRuntimeReadiness) Ready(ctx context.Context, nodeID string) (bool, string) {
+	node, err := r.nodes.Find(ctx, nodeID)
+	if err != nil {
+		return false, "the node does not exist"
+	}
+	if !node.AgentManaged {
+		return false, "the node is not Agent managed"
+	}
+	if node.AgentStatus != "ONLINE" {
+		return false, "the Agent is not online"
+	}
+	if node.LastSeenAtMs == nil || r.now().Add(-90*time.Second).UnixMilli() > *node.LastSeenAtMs {
+		return false, "the Agent heartbeat is stale"
+	}
+	return true, ""
+}
+
+// collectAgentSignals turns Agent heartbeat state into deduplicated monitor
+// events. It never treats the Control HTTP listener as node health.
+func (a *App) collectAgentSignals(ctx context.Context) {
+	if a.monitor == nil || a.controlNodes == nil {
+		return
+	}
+	nodes, err := a.controlNodes.List(ctx)
+	if err != nil {
+		return
+	}
+	for _, node := range nodes {
+		if !node.AgentManaged {
+			continue
+		}
+		var signals []monitoring.Signal
+		stale := node.LastSeenAtMs == nil || time.Now().Add(-90*time.Second).UnixMilli() > *node.LastSeenAtMs
+		switch {
+		case node.AgentStatus == "REVOKED":
+			signals = append(signals, monitoring.Signal{
+				Fingerprint: "agent:" + node.ID + ":heartbeat", Kind: "AGENT",
+				Severity: monitoring.SeverityWarning, Title: "Agent certificate is revoked",
+				NodeID: node.ID, ResourceType: "node", ResourceID: node.ID,
+				Details: map[string]any{"agent_status": node.AgentStatus},
+			})
+		case node.AgentStatus != "ONLINE" || stale:
+			signals = append(signals, monitoring.Signal{
+				Fingerprint: "agent:" + node.ID + ":heartbeat", Kind: "AGENT",
+				Severity: monitoring.SeverityCritical, Title: "Agent heartbeat is stale or offline",
+				NodeID: node.ID, ResourceType: "node", ResourceID: node.ID,
+				Details: map[string]any{"agent_status": node.AgentStatus, "stale": stale},
+			})
+		}
+		if err := a.monitor.Reconcile(ctx, "AGENT", node.ID, signals); err != nil {
+			a.logger.Warn("agent monitor reconcile failed", slog.String("node_id", node.ID))
+		}
+	}
 }

@@ -39,6 +39,35 @@ type ResolvedTLS struct {
 	Ref TLSRef
 }
 
+// TLSProvider maps controlled TLS references. Control mode uses a
+// reference-only provider; standalone and Agent mode use TLSResolver.
+type TLSProvider interface {
+	Resolve(ref TLSRef) (ResolvedTLS, error)
+	ValidatePair(certificatePath, keyPath string) error
+}
+
+// ReferenceTLSResolver validates reference syntax without reading local TLS
+// files. The Agent performs the file existence and key-pair checks.
+type ReferenceTLSResolver struct{}
+
+// NewReferenceTLSResolver returns a reference-only resolver.
+func NewReferenceTLSResolver() *ReferenceTLSResolver { return &ReferenceTLSResolver{} }
+
+// Resolve normalizes a reference and returns it without local paths.
+func (*ReferenceTLSResolver) Resolve(ref TLSRef) (ResolvedTLS, error) {
+	normalized, err := normalizeTLSRef(ref)
+	if err != nil {
+		return ResolvedTLS{}, err
+	}
+	return ResolvedTLS{Ref: normalized}, nil
+}
+
+// ValidatePair refuses raw absolute paths in control mode.
+func (*ReferenceTLSResolver) ValidatePair(string, string) error {
+	return core.NewError(core.ErrInvalidArgument, "inbound.ReferenceTLSResolver.ValidatePair",
+		"raw TLS paths are not available on the Control server; use controlled TLS references")
+}
+
 // TLSResolver maps a controlled TLS reference to an existing certificate and
 // private key inside one server-configured directory.
 //

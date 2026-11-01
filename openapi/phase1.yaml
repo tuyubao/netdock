@@ -1298,6 +1298,331 @@ paths:
                   commands:
                     type: array
                     items: { $ref: "#/components/schemas/AgentCommand" }
+  /api/v2/nodes/{node_id}/status:
+    get:
+      summary: Node-scoped Agent and traffic status
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Node metadata, latest deployment and open traffic gaps
+          content:
+            application/json:
+              schema: { type: object }
+  /api/v2/nodes/{node_id}/inbounds:
+    get:
+      summary: List inbounds in this node scope
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Only inbounds of the selected node }
+  /api/v2/nodes/{node_id}/inbounds/{id}:
+    get:
+      summary: Read one inbound inside the node scope
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Inbound }
+        "404": { description: NOT_FOUND (missing or belongs to another node) }
+  /api/v2/nodes/{node_id}/users:
+    get:
+      summary: List users with credentials in this node scope
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Redacted users for the selected node }
+  /api/v2/nodes/{node_id}/users:
+    post:
+      summary: Create a user through the node scope (202 operation)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [inbound_id, display_name, protocol, secret]
+              additionalProperties: false
+              properties:
+                inbound_id: { type: string }
+                display_name: { type: string }
+                protocol: { type: string, enum: [TROJAN, VLESS] }
+                secret: { type: string }
+                node_id: { type: string, description: optional; if present must equal the path }
+      responses:
+        "202":
+          description: Desired operation queued for the Agent
+          content:
+            application/json:
+              schema: { type: object }
+        "403": { description: READ_ONLY }
+  /api/v2/nodes/{node_id}/users/{id}/suspend:
+    post:
+      summary: Suspend a user through the node scope (202)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "202": { description: Desired operations queued }
+        "404": { description: user has no credential on this node }
+  /api/v2/nodes/{node_id}/users/{id}/resume:
+    post:
+      summary: Resume a user through the node scope (202)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "202": { description: Desired operations queued }
+  /api/v2/nodes/{node_id}/users/{id}/revoke:
+    post:
+      summary: Revoke a user through the node scope (202)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode: { type: string, enum: [REJECT_NEW, RESTART_CORE_DROP_ALL] }
+      responses:
+        "202": { description: Desired operations queued }
+  /api/v2/nodes/{node_id}/users/{id}/rotate:
+    post:
+      summary: Rotate a user credential through the node scope (202)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [secret]
+              additionalProperties: false
+              properties:
+                secret: { type: string }
+      responses:
+        "202": { description: Desired operations queued }
+  /api/v2/nodes/{node_id}/config/revisions:
+    get:
+      summary: List revisions in this node scope
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Revisions excluding content_path }
+  /api/v2/nodes/{node_id}/config/revisions/{id}:
+    get:
+      summary: Read revision metadata inside the node scope
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Revision metadata and summary }
+        "404": { description: NOT_FOUND }
+  /api/v2/nodes/{node_id}/traffic/series:
+    get:
+      summary: Node-scoped traffic series
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: since_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: bucket_ms, in: query, schema: { type: integer, format: int64 } }
+      responses:
+        "200": { description: Ledger series with integrity and gaps }
+  /api/v2/nodes/{node_id}/traffic/ranking:
+    get:
+      summary: Node-scoped traffic ranking
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: since_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: Ledger ranking with integrity and gaps }
+  /api/v2/nodes/{node_id}/traffic/export.csv:
+    get:
+      summary: Node-scoped traffic CSV export
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: since_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, schema: { type: integer, format: int64 } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: CSV with integrity and gap columns }
+  /api/v2/nodes/{node_id}/events:
+    get:
+      summary: Node-scoped monitor events
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: severity, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: Bounded event page for the selected node }
+  /api/v2/nodes/{node_id}/diagnostics:
+    get:
+      summary: Node-scoped diagnostic history
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: Diagnostic runs for the selected node }
+  /api/v2/nodes/{node_id}/deployments:
+    get:
+      summary: Node-scoped deployment history
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Deployments for this node only
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deployments:
+                    type: array
+                    items: { $ref: "#/components/schemas/RemoteDeployment" }
+  /api/v2/nodes/{node_id}/runtime/restart:
+    post:
+      summary: Queue a controlled Agent core restart
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "202":
+          description: Command accepted; poll the command state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RemoteAccepted" }
+        "403": { description: READ_ONLY }
+        "409": { description: NODE_NOT_AGENT_MANAGED }
+  /api/v2/nodes/{node_id}/runtime/observe:
+    post:
+      summary: Queue an authoritative Agent status observation
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "202":
+          description: Command accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RemoteAccepted" }
+  /api/v2/nodes/{node_id}/runtime/reconcile:
+    post:
+      summary: Queue a full Agent user reconciliation
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "202":
+          description: Command accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RemoteAccepted" }
+  /api/v2/nodes/{node_id}/config/deploy:
+    post:
+      summary: Queue a remote configuration release
+      description: >-
+        Control renders a node-independent template, bumps the desired
+        generation under the node lease, stores a RELEASE revision, and queues
+        APPLY_CONFIG. It returns 202 immediately; the deployment only becomes
+        ACTIVE after the Agent reports a healthy post-restart observation and
+        the expected template digest.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expected_active_hash: { type: string }
+      responses:
+        "202":
+          description: Deployment and command accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RemoteAccepted" }
+        "409": { description: REMOTE conflict (live deployment, active hash, node state) }
+  /api/v2/nodes/{node_id}/config/rollback:
+    post:
+      summary: Queue a remote rollback to a selected RELEASE
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision_id]
+              additionalProperties: false
+              properties:
+                revision_id: { type: string }
+                expected_active_hash: { type: string }
+      responses:
+        "202":
+          description: Rollback deployment accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RemoteAccepted" }
+        "409": { description: INVALID_ROLLBACK_REVISION or REMOTE conflict }
+  /api/v2/nodes/{node_id}/diagnostics:
+    post:
+      summary: Queue a fixed diagnostic on the Agent
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              additionalProperties: false
+              properties:
+                kind:
+                  type: string
+                  enum: [DNS_RESOLVE, TCP_CONNECT, TLS_HANDSHAKE, XRAY_API_PROBE, PROTOCOL_CANARY]
+                inbound_id: { type: string }
+      responses:
+        "202":
+          description: Diagnostic command accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RemoteAccepted" }
+        "400": { description: INVALID_REQUEST or INVALID_KIND }
 components:
   parameters:
     Id:
@@ -1371,6 +1696,25 @@ components:
               duration_ms: { type: integer }
               code: { type: string }
               detail: { type: string }
+    RemoteAccepted:
+      type: object
+      properties:
+        deployment_id: { type: string }
+        command_id: { type: string }
+        generation: { type: integer, format: int64 }
+        state: { type: string }
+    RemoteDeployment:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        candidate_revision_id: { type: string }
+        previous_revision_id: { type: string }
+        state: { type: string }
+        fencing_token: { type: integer, format: int64 }
+        started_at_ms: { type: integer, format: int64 }
+        finished_at_ms: { type: integer, format: int64 }
+        error_code: { type: string }
     ControlNode:
       type: object
       properties:

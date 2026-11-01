@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"netdock/internal/agent"
@@ -17,6 +19,14 @@ func main() {
 	args := os.Args[1:]
 	if len(args) > 0 && args[0] == "admin" {
 		runAdminCommand(args[1:])
+		return
+	}
+	if len(args) > 0 && args[0] == "upgrade" {
+		if len(args) < 2 || args[1] != "prepare" {
+			fmt.Fprintln(os.Stderr, "usage: netdock upgrade prepare --config <path> --token-out <path>")
+			os.Exit(2)
+		}
+		runUpgradePrepare(args[2:])
 		return
 	}
 	mode := bootstrap.ModeStandalone
@@ -94,7 +104,9 @@ func runAgentCommand(args []string) {
 		fmt.Fprintf(os.Stdout, "node %s enrolled; certificate serial %s expires %s\n",
 			bundle.NodeID, bundle.Serial, time.UnixMilli(bundle.NotAfterMs).UTC().Format(time.RFC3339))
 	case "run":
-		if err := agent.Run(ctxForAgent(), cfg); err != nil {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := agent.Run(ctx, cfg); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -103,5 +115,3 @@ func runAgentCommand(args []string) {
 		os.Exit(2)
 	}
 }
-
-func ctxForAgent() context.Context { return context.Background() }
