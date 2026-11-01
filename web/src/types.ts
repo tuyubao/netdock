@@ -1,0 +1,16 @@
+export type Locale = 'zh-CN' | 'en'
+export type Page = 'overview'|'inbounds'|'users'|'traffic'|'config'|'health'|'audit'|'admins'
+export type Admin = { id: string; username: string; role: 'OWNER' | 'ADMIN' | 'VIEWER' }
+export type Inbound = { id:string; node_id:string; tag:string; protocol:'TROJAN'|'VLESS'; enabled:boolean; listen_address:string; listen_port:number; revision:number; desired_generation?:number; tls:{server_name?:string; certificate_ref?:string; key_ref?:string; alpn?:string[]} }
+export type Worker = { name:string; running:boolean; healthy:boolean; restarts:number; last_exit?:string; last_error?:string }
+export type SystemStatus = { node_id:string; desired_generation:number; observed_generation:number; readiness:{ready:boolean;reason?:string}; database:{available:boolean;schema_version:number}; core:{running:boolean;pid?:number;version?:string;version_verified?:boolean;version_reason?:string}; traffic:{collector_running:boolean;collector_healthy:boolean;open_gaps:number}; workers:Worker[] }
+export type Draft = { node_id:string; content:unknown; content_sha256:string; updated_at_ms:number }
+export type AuditEntry = { id:string; actor_type:string; actor_id?:string; action:string; resource_type:string; resource_id?:string; outcome:string; created_at_ms:number }
+export type Credential = { id:string; inbound_id:string; protocol:string; runtime_key:string; desired_present:boolean; sync_state:string; stored_sync_state?:string; credential_verified:string; observed_present?:boolean; generation:number }
+export type ManagedUser = { id:string; display_name:string; status:string; created_at_ms:number; updated_at_ms:number; credentials:Credential[] }
+export type Revision = { id:string; node_id:string; generation:number; kind:string; state:string; content_sha256:string; created_at_ms:number; content_verified?:boolean; summary?:{total_users:number;inbounds:{tag:string;protocol:string;listen_address?:string;port:number;users:number}[]} }
+export type Deployment = { id:string;node_id:string;candidate_revision_id:string;previous_revision_id?:string;state:string;fencing_token:number;started_at_ms:number;finished_at_ms?:number;error_code?:string }
+export type TrafficPoint = { bucket_start_ms:number;uplink_bytes:number;downlink_bytes:number }
+export type TrafficEntry = { user_id:string;display_name:string;uplink_bytes:number;downlink_bytes:number;total_bytes:number }
+export type TrafficReport = { node_id:string;since_ms:number;until_ms:number;integrity:string;gaps:unknown[];points?:TrafficPoint[];entries?:TrafficEntry[] }
+export type ManagedAdmin = Admin & { disabled:boolean;created_at_ms:number;updated_at_ms:number }
