@@ -23,7 +23,7 @@ func TestAdminRolesMigrationPromotesExistingAdministrators(t *testing.T) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == "0006_admin_roles.sql" {
+		if name >= "0006_" {
 			continue
 		}
 		content, err := fs.ReadFile(migrations.FS, name)

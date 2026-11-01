@@ -17,6 +17,7 @@ import (
 
 	"netdock/internal/core"
 	"netdock/internal/database"
+	"netdock/internal/secret"
 )
 
 // MaxDraftBytes bounds a raw Xray JSON draft. The limit is deliberately well
@@ -58,6 +59,8 @@ type DraftServiceConfig struct {
 	// TLS validates the certificate/key references of a draft. It is
 	// required.
 	TLS TLSPathValidator
+	// Keyring encrypts drafts and keeps old drafts readable across key rotation.
+	Keyring *secret.Keyring
 }
 
 // DraftService owns raw Xray JSON drafts. Saving enforces the size limit and
@@ -67,6 +70,7 @@ type DraftService struct {
 	db        *sql.DB
 	validator Validator
 	tls       TLSPathValidator
+	keyring   *secret.Keyring
 }
 
 // NewDraftService returns a DraftService.
@@ -77,7 +81,14 @@ func NewDraftService(cfg DraftServiceConfig) (*DraftService, error) {
 	if cfg.TLS == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, "config.NewDraftService", "TLS validator is required")
 	}
-	return &DraftService{db: cfg.DB, validator: cfg.Validator, tls: cfg.TLS}, nil
+	if cfg.Keyring == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "config.NewDraftService", "keyring is required")
+	}
+	service := &DraftService{db: cfg.DB, validator: cfg.Validator, tls: cfg.TLS, keyring: cfg.Keyring}
+	if err := service.migratePlaintext(context.Background()); err != nil {
+		return nil, err
+	}
+	return service, nil
 }
 
 // Save stores the exact draft bytes after checking the size and the strict
@@ -103,21 +114,32 @@ func (s *DraftService) Save(ctx context.Context, nodeID string, content []byte, 
 	}
 	sum := sha256.Sum256(content)
 	digest := hex.EncodeToString(sum[:])
+	active, err := s.keyring.Active()
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "load the active draft key: %v", err)
+	}
+	ciphertext, nonce, err := active.Seal(content, draftAAD(nodeID))
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrInternal, op, "encrypt the draft: %v", err)
+	}
 	var updatedBy any
 	if strings.TrimSpace(adminID) != "" {
 		updatedBy = adminID
 	}
-	err := database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
+	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO config_drafts
-				(node_id, content, content_sha256, updated_by_admin_id, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, `+dbNow+`, `+dbNow+`)
+				(node_id, content, content_ciphertext, content_nonce, key_version, content_sha256, updated_by_admin_id, created_at_ms, updated_at_ms)
+			VALUES (?, NULL, ?, ?, ?, ?, ?, `+dbNow+`, `+dbNow+`)
 			ON CONFLICT(node_id) DO UPDATE SET
-				content = excluded.content,
+				content = NULL,
+				content_ciphertext = excluded.content_ciphertext,
+				content_nonce = excluded.content_nonce,
+				key_version = excluded.key_version,
 				content_sha256 = excluded.content_sha256,
 				updated_by_admin_id = excluded.updated_by_admin_id,
 				updated_at_ms = `+dbNow,
-			nodeID, string(content), digest, updatedBy)
+			nodeID, ciphertext, nonce, active.KeyVersion(), digest, updatedBy)
 		return err
 	})
 	if err != nil {
@@ -140,25 +162,84 @@ func (s *DraftService) Get(ctx context.Context, nodeID string) (*Draft, bool, er
 		return nil, false, core.NewErrorf(core.ErrInvalidArgument, op, "%v", err)
 	}
 	var (
-		draft   Draft
-		content string
-		admin   sql.NullString
+		draft             Draft
+		plaintext         sql.NullString
+		ciphertext, nonce []byte
+		keyVersion        sql.NullInt64
+		admin             sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT node_id, content, content_sha256, updated_by_admin_id, updated_at_ms
+		SELECT node_id, content, content_ciphertext, content_nonce, key_version,
+		       content_sha256, updated_by_admin_id, updated_at_ms
 		FROM config_drafts WHERE node_id = ?`, nodeID).Scan(
-		&draft.NodeID, &content, &draft.SHA256, &admin, &draft.UpdatedAtMs)
+		&draft.NodeID, &plaintext, &ciphertext, &nonce, &keyVersion,
+		&draft.SHA256, &admin, &draft.UpdatedAtMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, core.NewErrorf(core.ErrUnavailable, op, "read the draft: %v", err)
 	}
-	draft.Content = []byte(content)
+	if plaintext.Valid {
+		return nil, false, core.NewError(core.ErrInternal, op, "plaintext draft remained after startup migration")
+	}
+	if !keyVersion.Valid {
+		return nil, false, core.NewError(core.ErrUnavailable, op, "the draft encryption key version is unavailable")
+	}
+	cipher, err := s.keyring.For(int(keyVersion.Int64))
+	if err != nil {
+		return nil, false, core.NewErrorf(core.ErrUnavailable, op, "load the draft key: %v", err)
+	}
+	draft.Content, err = cipher.Open(ciphertext, nonce, draftAAD(nodeID))
+	if err != nil {
+		return nil, false, core.NewErrorf(core.ErrUnavailable, op, "decrypt the draft: %v", err)
+	}
 	if admin.Valid {
 		draft.UpdatedByAdminID = admin.String
 	}
 	return &draft, true, nil
+}
+
+func draftAAD(nodeID string) []byte { return []byte("netdock/config-draft/" + nodeID) }
+
+// migratePlaintext seals rows created before encrypted draft storage was
+// introduced. It runs before the API becomes reachable and is idempotent.
+func (s *DraftService) migratePlaintext(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id, content FROM config_drafts WHERE content IS NOT NULL`)
+	if err != nil {
+		return core.NewErrorf(core.ErrUnavailable, "config.DraftService.migratePlaintext", "list plaintext drafts: %v", err)
+	}
+	type row struct{ nodeID, content string }
+	var pending []row
+	for rows.Next() {
+		var item row
+		if err := rows.Scan(&item.nodeID, &item.content); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, item)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range pending {
+		active, err := s.keyring.Active()
+		if err != nil {
+			return err
+		}
+		ciphertext, nonce, err := active.Seal([]byte(item.content), draftAAD(item.nodeID))
+		if err != nil {
+			return err
+		}
+		result, err := s.db.ExecContext(ctx, `UPDATE config_drafts SET content=NULL, content_ciphertext=?, content_nonce=?, key_version=? WHERE node_id=? AND content IS NOT NULL`, ciphertext, nonce, active.KeyVersion(), item.nodeID)
+		if err != nil {
+			return core.NewErrorf(core.ErrUnavailable, "config.DraftService.migratePlaintext", "encrypt draft: %v", err)
+		}
+		if changed, _ := result.RowsAffected(); changed != 1 {
+			return core.NewError(core.ErrUnavailable, "config.DraftService.migratePlaintext", "draft changed during encryption migration")
+		}
+	}
+	return nil
 }
 
 // DraftValidationReport is the truthful result of validating a draft.

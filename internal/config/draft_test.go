@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"netdock/internal/core"
+	"netdock/internal/secret"
 )
 
 type fakeDraftValidator struct {
@@ -59,13 +60,41 @@ func newDraftService(t *testing.T, validator Validator) (*DraftService, *fakeTLS
 	db := testDB(t)
 	insertNode(t, db, "node-1")
 	pair := &fakeTLSPair{}
+	cipher, err := secret.NewCipher(make([]byte, secret.MasterKeySize), 1)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	keyring, err := secret.NewKeyring(1, cipher)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
 	service, err := NewDraftService(DraftServiceConfig{
-		DB: db, Validator: validator, TLS: pair,
+		DB: db, Validator: validator, TLS: pair, Keyring: keyring,
 	})
 	if err != nil {
 		t.Fatalf("NewDraftService: %v", err)
 	}
 	return service, pair
+}
+
+func TestDraftSaveEncryptsCredentialBearingContentAtRest(t *testing.T) {
+	service, _ := newDraftService(t, &fakeDraftValidator{valid: true})
+	if _, err := service.Save(context.Background(), "node-1", []byte(validDraft), ""); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	var plaintext *string
+	var ciphertext, nonce []byte
+	var keyVersion int
+	if err := service.db.QueryRow(`SELECT content, content_ciphertext, content_nonce, key_version FROM config_drafts WHERE node_id='node-1'`).Scan(
+		&plaintext, &ciphertext, &nonce, &keyVersion); err != nil {
+		t.Fatalf("read stored draft: %v", err)
+	}
+	if plaintext != nil {
+		t.Fatal("draft plaintext remains stored")
+	}
+	if len(ciphertext) == 0 || len(nonce) != secret.NonceSize || keyVersion != 1 {
+		t.Fatalf("encrypted fields = ciphertext:%d nonce:%d version:%d", len(ciphertext), len(nonce), keyVersion)
+	}
 }
 
 func TestDraftSaveRequiresStrictBoundedJSON(t *testing.T) {
@@ -209,7 +238,15 @@ func TestDraftValidateRejectsUnsafeSemantics(t *testing.T) {
 func TestDraftValidateRefusesAnUnwiredValidator(t *testing.T) {
 	db := testDB(t)
 	insertNode(t, db, "node-1")
-	service, err := NewDraftService(DraftServiceConfig{DB: db, TLS: &fakeTLSPair{}})
+	cipher, err := secret.NewCipher(make([]byte, secret.MasterKeySize), 1)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	keyring, err := secret.NewKeyring(1, cipher)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+	service, err := NewDraftService(DraftServiceConfig{DB: db, TLS: &fakeTLSPair{}, Keyring: keyring})
 	if err != nil {
 		t.Fatalf("NewDraftService: %v", err)
 	}

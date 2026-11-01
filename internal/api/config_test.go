@@ -134,7 +134,7 @@ func TestDraftValidateReturnsSemanticAndPinnedResults(t *testing.T) {
 	if !report.Valid || report.Validator != "fake-xray" || report.ContentSHA == "" {
 		t.Fatalf("report = %+v", report)
 	}
-	if _, err := e.db.Exec(`UPDATE config_drafts SET content = '{"stats":{},"inbounds":[]}' WHERE node_id='node-1'`); err != nil {
+	if _, err := e.drafts.Save(context.Background(), "node-1", []byte(`{"stats":{},"inbounds":[]}`), ""); err != nil {
 		t.Fatal(err)
 	}
 	response = e.do(t, http.MethodPost, "/api/v1/config/validate",

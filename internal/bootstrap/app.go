@@ -275,7 +275,7 @@ func (a *App) composeStep(ctx context.Context) error {
 		draftValidator = validator
 	}
 	a.drafts, err = config.NewDraftService(config.DraftServiceConfig{
-		DB: a.db, Validator: draftValidator, TLS: tlsResolver,
+		DB: a.db, Validator: draftValidator, TLS: tlsResolver, Keyring: keyring,
 	})
 	if err != nil {
 		return err
@@ -384,6 +384,7 @@ func (a *App) composeStep(ctx context.Context) error {
 		rollbacker = a.deployments
 	}
 	engine, err := api.NewRouter(api.RouterConfig{
+		DB:    a.db,
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,

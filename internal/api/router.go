@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -54,6 +55,7 @@ type SystemStatusProvider interface {
 // required; a missing one would silently disable a security or truthfulness
 // control.
 type RouterConfig struct {
+	DB              *sql.DB
 	Users           UserMutations
 	UserQuery       *user.Repository
 	Traffic         *traffic.Repository
@@ -85,6 +87,8 @@ type server struct {
 // NewRouter returns the Gin engine of the Phase 1 API.
 func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	switch {
+	case cfg.DB == nil:
+		return nil, errors.New("api: database is required")
 	case cfg.Users == nil:
 		return nil, errors.New("api: user service is required")
 	case cfg.UserQuery == nil:

@@ -124,6 +124,10 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	if err != nil {
 		t.Fatalf("NewCipher: %v", err)
 	}
+	keyring, err := secret.NewKeyring(1, cipher)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
 	userRepo := user.NewRepository(db, cipher, user.HMACFingerprinter{MasterKey: key})
 	userService, err := user.NewService(user.ServiceConfig{
 		DB: db, Repo: userRepo, Coordinator: coordination.NewCoordinator(db),
@@ -173,7 +177,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		t.Fatalf("inbound.NewService: %v", err)
 	}
 	drafts, err := config.NewDraftService(config.DraftServiceConfig{
-		DB: db, Validator: &apiDraftValidator{valid: true}, TLS: apiTLSPair{},
+		DB: db, Validator: &apiDraftValidator{valid: true}, TLS: apiTLSPair{}, Keyring: keyring,
 	})
 	if err != nil {
 		t.Fatalf("config.NewDraftService: %v", err)
@@ -184,6 +188,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	operator := &fakeOperator{}
 	system := &fakeSystem{status: &operations.SystemStatus{NodeID: "node-1"}}
 	engine, err := NewRouter(RouterConfig{
+		DB:    db,
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
 		Store: store, Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
