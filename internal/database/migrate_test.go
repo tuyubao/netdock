@@ -20,6 +20,11 @@ import (
 // admin_sessions table and the Phase 1.1 config_drafts table.
 var expectedTables = []string{
 	"admin_sessions",
+	"agent_ca",
+	"agent_commands",
+	"agent_certificates",
+	"agent_enrollment_tokens",
+	"agent_state",
 	"admins",
 	"api_idempotency",
 	"audit_logs",
@@ -50,6 +55,10 @@ var expectedTables = []string{
 
 // expectedIndexes lists the explicit indexes of the reviewed schema.
 var expectedIndexes = []string{
+	"idx_agent_certificates_node",
+	"idx_agent_commands_queue",
+	"idx_agent_commands_state",
+	"idx_agent_enrollment_node",
 	"idx_api_idempotency_created",
 	"idx_config_revisions_hash",
 	"idx_diagnostic_runs_node",
@@ -60,6 +69,7 @@ var expectedIndexes = []string{
 	"idx_policy_actions_user",
 	"idx_subscription_tokens_hmac",
 	"idx_subscription_tokens_user",
+	"one_active_agent_command_per_node",
 	"one_live_deployment_per_node",
 	"one_open_monitor_event",
 	"usage_ledger_user_time",

@@ -1127,6 +1127,177 @@ paths:
         "403": { description: Not OWNER }
         "404": { description: Not found }
         "409": { description: LAST_OWNER }
+  /api/v2/nodes:
+    get:
+      summary: List control nodes and Agent status
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Node metadata and Agent heartbeat/capability state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nodes:
+                    type: array
+                    items: { $ref: "#/components/schemas/ControlNode" }
+    post:
+      summary: Create a node (OWNER)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                advertised_host: { type: string }
+      responses:
+        "201":
+          description: Created node
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlNode" }
+        "400": { description: INVALID_REQUEST or INVALID_HOST }
+        "403": { description: FORBIDDEN (OWNER only) }
+        "409": { description: NODE_EXISTS }
+  /api/v2/nodes/{node_id}:
+    patch:
+      summary: Update node name or advertised host (OWNER)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                advertised_host: { type: string }
+                clear_advertised_host: { type: boolean }
+      responses:
+        "200":
+          description: Updated node
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlNode" }
+        "403": { description: FORBIDDEN }
+        "404": { description: NOT_FOUND }
+    delete:
+      summary: Delete a node that owns no resources (OWNER)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+        "409": { description: NODE_IN_USE }
+  /api/v2/nodes/{node_id}/enrollment-tokens:
+    get:
+      summary: List redacted enrollment tokens (OWNER)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Token metadata; never the plaintext token or HMAC
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enrollments:
+                    type: array
+                    items: { $ref: "#/components/schemas/EnrollmentToken" }
+    post:
+      summary: Issue a one-time enrollment token (OWNER)
+      description: The plaintext token is returned exactly once and only its HMAC is stored.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                label: { type: string }
+                ttl_seconds: { type: integer, minimum: 1, maximum: 86400 }
+      responses:
+        "201":
+          description: One-time enrollment token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enrollment: { $ref: "#/components/schemas/EnrollmentToken" }
+                  token: { type: string, description: returned exactly once }
+                  expires_at_ms: { type: integer, format: int64 }
+  /api/v2/nodes/{node_id}/enrollment-tokens/{token_id}:
+    delete:
+      summary: Revoke an unused enrollment token (OWNER)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: token_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Revoked }
+        "404": { description: ENROLLMENT_NOT_FOUND }
+  /api/v2/nodes/{node_id}/certificates:
+    get:
+      summary: List Agent certificate metadata (OWNER)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Serial, URI binding, validity and revocation metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  certificates:
+                    type: array
+                    items: { $ref: "#/components/schemas/AgentCertificate" }
+  /api/v2/nodes/{node_id}/certificates/{serial}/revoke:
+    post:
+      summary: Revoke one Agent certificate (OWNER)
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: serial, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Revoked }
+        "404": { description: NOT_FOUND }
+  /api/v2/nodes/{node_id}/commands:
+    get:
+      summary: Bounded command history (no payload/result content)
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
+      responses:
+        "200":
+          description: Command metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  commands:
+                    type: array
+                    items: { $ref: "#/components/schemas/AgentCommand" }
 components:
   parameters:
     Id:
@@ -1200,6 +1371,61 @@ components:
               duration_ms: { type: integer }
               code: { type: string }
               detail: { type: string }
+    ControlNode:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        core_type: { type: string }
+        advertised_host: { type: string }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        status: { type: string }
+        agent_managed: { type: boolean }
+        agent_status: { type: string, enum: [UNKNOWN, ONLINE, OFFLINE, REVOKED, DEGRADED] }
+        agent_version: { type: string }
+        capabilities: { type: object }
+        last_seen_at_ms: { type: integer, format: int64 }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+    EnrollmentToken:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        label: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        expires_at_ms: { type: integer, format: int64 }
+        used_at_ms: { type: integer, format: int64 }
+        revoked_at_ms: { type: integer, format: int64 }
+    AgentCertificate:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        serial: { type: string }
+        subject_uri: { type: string }
+        not_before_ms: { type: integer, format: int64 }
+        not_after_ms: { type: integer, format: int64 }
+        issued_at_ms: { type: integer, format: int64 }
+        revoked_at_ms: { type: integer, format: int64 }
+        revoke_reason: { type: string }
+        superseded_by: { type: string }
+    AgentCommand:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        type: { type: string }
+        generation: { type: integer, format: int64 }
+        fencing_token: { type: integer, format: int64 }
+        deadline_ms: { type: integer, format: int64 }
+        state: { type: string }
+        attempts: { type: integer }
+        error_code: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+        finished_at_ms: { type: integer, format: int64 }
     MonitorEvent:
       type: object
       properties:

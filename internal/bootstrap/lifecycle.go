@@ -25,6 +25,7 @@ const finalSampleTimeout = 3 * time.Second
 // shutdownHooks is the testable shutdown sequence. Nil hooks are skipped.
 type shutdownHooks struct {
 	StopHTTP      func(ctx context.Context) error
+	StopAgentHTTP func(ctx context.Context) error
 	StopWorkers   func(ctx context.Context) error
 	FinalSample   func(ctx context.Context) error
 	CloseOrderly  func(ctx context.Context) error
@@ -48,6 +49,11 @@ func runShutdown(ctx context.Context, hooks shutdownHooks, logger *slog.Logger) 
 		}
 	}
 	workersStopped := true
+	if hooks.StopAgentHTTP != nil {
+		if err := hooks.StopAgentHTTP(ctx); err != nil {
+			logger.Warn("Agent HTTP shutdown failed", slog.String("error", err.Error()))
+		}
+	}
 	if hooks.StopWorkers != nil {
 		if err := hooks.StopWorkers(ctx); err != nil {
 			workersStopped = false

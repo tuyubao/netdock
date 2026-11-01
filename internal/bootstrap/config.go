@@ -14,6 +14,15 @@ import (
 	"strings"
 )
 
+// Process modes.
+const (
+	// ModeStandalone keeps the complete single-node write path.
+	ModeStandalone = "standalone"
+	// ModeControl runs the management API and Agent listener without a local
+	// Xray write path.
+	ModeControl = "control"
+)
+
 const (
 	// XrayAPIEndpoint is the fixed Xray gRPC management endpoint required by
 	// the approved architecture. It binds loopback only and is never
@@ -54,6 +63,17 @@ type Config struct {
 	// subscription URLs. It is optional; without it the API returns relative
 	// URLs marked incomplete.
 	PublicBaseURL string
+	// Mode is standalone or control. The CLI selects it explicitly; the
+	// config file may also declare it.
+	Mode string
+	// AgentListen is the dedicated Agent mTLS listener address used in
+	// control mode.
+	AgentListen string
+	// AgentTLSCertFile and AgentTLSKeyFile are the Control server certificate
+	// presented to Agents. They are separate from the Agent client CA and
+	// from inbound TLS material.
+	AgentTLSCertFile string
+	AgentTLSKeyFile  string
 
 	xrayAPIEndpoint string
 }
@@ -66,14 +86,18 @@ func (c Config) DBPath() string { return filepath.Join(c.DataDir, "netdock.db") 
 
 // configFile is the on-disk representation of Config.
 type configFile struct {
-	DataDir         string `json:"data_dir"`
-	SessionSecret   string `json:"session_secret"`
-	XrayAPIEndpoint string `json:"xray_api_endpoint"`
-	HTTPListen      string `json:"http_listen"`
-	XrayBinaryPath  string `json:"xray_binary_path"`
-	KeysDir         string `json:"keys_dir"`
-	TLSDir          string `json:"tls_dir"`
-	PublicBaseURL   string `json:"public_base_url"`
+	DataDir          string `json:"data_dir"`
+	SessionSecret    string `json:"session_secret"`
+	XrayAPIEndpoint  string `json:"xray_api_endpoint"`
+	HTTPListen       string `json:"http_listen"`
+	XrayBinaryPath   string `json:"xray_binary_path"`
+	KeysDir          string `json:"keys_dir"`
+	TLSDir           string `json:"tls_dir"`
+	PublicBaseURL    string `json:"public_base_url"`
+	Mode             string `json:"mode"`
+	AgentListen      string `json:"agent_listen"`
+	AgentTLSCertFile string `json:"agent_tls_cert_file"`
+	AgentTLSKeyFile  string `json:"agent_tls_key_file"`
 }
 
 // LoadConfig loads configuration from the path in ConfigEnvVar, or
@@ -100,14 +124,18 @@ func LoadConfigFrom(path string) (Config, error) {
 		return Config{}, fmt.Errorf("bootstrap: parse config %s: %w", path, err)
 	}
 	cfg := Config{
-		DataDir:         cf.DataDir,
-		SessionSecret:   cf.SessionSecret,
-		HTTPListen:      cf.HTTPListen,
-		XrayBinaryPath:  cf.XrayBinaryPath,
-		KeysDir:         cf.KeysDir,
-		TLSDir:          cf.TLSDir,
-		PublicBaseURL:   cf.PublicBaseURL,
-		xrayAPIEndpoint: cf.XrayAPIEndpoint,
+		DataDir:          cf.DataDir,
+		SessionSecret:    cf.SessionSecret,
+		HTTPListen:       cf.HTTPListen,
+		XrayBinaryPath:   cf.XrayBinaryPath,
+		KeysDir:          cf.KeysDir,
+		TLSDir:           cf.TLSDir,
+		PublicBaseURL:    cf.PublicBaseURL,
+		Mode:             cf.Mode,
+		AgentListen:      cf.AgentListen,
+		AgentTLSCertFile: cf.AgentTLSCertFile,
+		AgentTLSKeyFile:  cf.AgentTLSKeyFile,
+		xrayAPIEndpoint:  cf.XrayAPIEndpoint,
 	}
 	if err := cfg.normalizeAndValidate(); err != nil {
 		return Config{}, fmt.Errorf("bootstrap: invalid config %s: %w", path, err)
@@ -160,6 +188,31 @@ func (c *Config) normalizeAndValidate() error {
 	}
 	if !filepath.IsAbs(c.TLSDir) {
 		return fmt.Errorf("tls_dir must be an absolute path, got %q", c.TLSDir)
+	}
+	if c.Mode == "" {
+		c.Mode = ModeStandalone
+	}
+	if c.Mode != ModeStandalone && c.Mode != ModeControl {
+		return fmt.Errorf("mode must be %s or %s", ModeStandalone, ModeControl)
+	}
+	if c.Mode == ModeControl {
+		if strings.TrimSpace(c.AgentListen) == "" {
+			return fmt.Errorf("agent_listen is required in control mode")
+		}
+		host, portText, err := net.SplitHostPort(c.AgentListen)
+		if err != nil {
+			return fmt.Errorf("agent_listen must be host:port: %w", err)
+		}
+		if _, err := strconv.Atoi(portText); err != nil {
+			return fmt.Errorf("agent_listen has an invalid port")
+		}
+		_ = host
+		if c.AgentTLSCertFile == "" || c.AgentTLSKeyFile == "" {
+			return fmt.Errorf("agent_tls_cert_file and agent_tls_key_file are required in control mode")
+		}
+		if !filepath.IsAbs(c.AgentTLSCertFile) || !filepath.IsAbs(c.AgentTLSKeyFile) {
+			return fmt.Errorf("Agent TLS certificate paths must be absolute")
+		}
 	}
 	if strings.TrimSpace(c.PublicBaseURL) != "" {
 		parsed, err := url.Parse(c.PublicBaseURL)

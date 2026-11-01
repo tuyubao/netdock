@@ -27,6 +27,7 @@ import (
 	"netdock/internal/audit"
 	"netdock/internal/auth"
 	"netdock/internal/config"
+	"netdock/internal/control"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/database"
@@ -91,24 +92,27 @@ func (f *fakeDeployer) Publish(_ context.Context, req deployment.Request) (*depl
 }
 
 type apiEnv struct {
-	db          *sql.DB
-	engine      *gin.Engine
-	userRepo    *user.Repository
-	readiness   *fakeReadiness
-	deployer    *fakeDeployer
-	inboundSvc  *inbound.Service
-	tlsDir      string
-	store       *config.Store
-	drafts      *config.DraftService
-	rollbacker  *fakeRollbacker
-	operator    *fakeOperator
-	system      *fakeSystem
-	monitor     *monitoring.Service
-	webhooks    *monitoring.WebhookStore
-	diagnostics *diagnostic.Service
-	adminRepo   *auth.AdminRepository
-	adminName   string
-	password    string
+	db           *sql.DB
+	engine       *gin.Engine
+	userRepo     *user.Repository
+	readiness    *fakeReadiness
+	deployer     *fakeDeployer
+	inboundSvc   *inbound.Service
+	tlsDir       string
+	store        *config.Store
+	drafts       *config.DraftService
+	rollbacker   *fakeRollbacker
+	operator     *fakeOperator
+	system       *fakeSystem
+	monitor      *monitoring.Service
+	webhooks     *monitoring.WebhookStore
+	diagnostics  *diagnostic.Service
+	controlNodes *control.NodeService
+	enrollment   *control.EnrollmentService
+	commands     *control.CommandService
+	adminRepo    *auth.AdminRepository
+	adminName    string
+	password     string
 }
 
 func newAPIEnv(t *testing.T) *apiEnv {
@@ -206,6 +210,22 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	}}
 	operator := &fakeOperator{reconcile: &user.ReconcileReport{NodeID: "node-1"}}
 	auditsRepo := audit.NewRepository(db, secret.NewRedactor())
+	agentCA, err := control.LoadOrCreateCA(context.Background(), db, keyring, time.Now)
+	if err != nil {
+		t.Fatalf("control.LoadOrCreateCA: %v", err)
+	}
+	controlNodes, err := control.NewNodeService(db, time.Now)
+	if err != nil {
+		t.Fatalf("control.NewNodeService: %v", err)
+	}
+	enrollment, err := control.NewEnrollmentService(db, agentCA, key, time.Now)
+	if err != nil {
+		t.Fatalf("control.NewEnrollmentService: %v", err)
+	}
+	agentCommands, err := control.NewCommandService(db, keyring, nil, time.Now)
+	if err != nil {
+		t.Fatalf("control.NewCommandService: %v", err)
+	}
 	diagnosticService, err := diagnostic.NewService(diagnostic.ServiceConfig{
 		DB: db, Stats: apiStatsProbe{},
 	})
@@ -237,6 +257,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		Store: store, Nodes: nodes.NewRepository(db), NodeMutations: nodes.NewRepository(db),
 		Subscriptions: subscriptionService, Policies: policyService,
 		Monitor: monitorService, Webhooks: webhookStore, Diagnostics: diagnosticService,
+		ControlNodes: controlNodes, ControlEnrollment: enrollment, Commands: agentCommands,
 		Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,
@@ -252,6 +273,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir, store: store,
 		drafts: drafts, rollbacker: rollbacker, operator: operator, system: system,
 		monitor: monitorService, webhooks: webhookStore, diagnostics: diagnosticService,
+		controlNodes: controlNodes, enrollment: enrollment, commands: agentCommands,
 		adminRepo: adminRepo, adminName: username, password: password}
 }
 

@@ -16,6 +16,7 @@ import (
 	"netdock/internal/audit"
 	"netdock/internal/auth"
 	"netdock/internal/config"
+	"netdock/internal/control"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/deployment"
@@ -94,6 +95,25 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the administrator already exists"
 	case errors.Is(err, audit.ErrInvalidQuery), errors.Is(err, traffic.ErrInvalidReportQuery):
 		status, code, message = http.StatusBadRequest, "INVALID_QUERY", "the query violates the reviewed bounds"
+	case errors.Is(err, control.ErrNodeNotFound), errors.Is(err, control.ErrCertificateNotFound),
+		errors.Is(err, control.ErrCommandNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "the requested control resource does not exist"
+	case errors.Is(err, control.ErrNodeExists):
+		status, code, message = http.StatusConflict, "NODE_EXISTS", "a node with this name already exists"
+	case errors.Is(err, control.ErrNodeInUse):
+		status, code, message = http.StatusConflict, "NODE_IN_USE", "the node still owns inbounds or revisions"
+	case errors.Is(err, control.ErrEnrollmentNotFound):
+		status, code, message = http.StatusNotFound, "ENROLLMENT_NOT_FOUND", "the enrollment token is not available"
+	case errors.Is(err, control.ErrInvalidCSR):
+		status, code, message = http.StatusBadRequest, "INVALID_CSR", "the certificate request is invalid or not bound to the node"
+	case errors.Is(err, control.ErrAgentUnauthorized):
+		status, code, message = http.StatusForbidden, "AGENT_UNAUTHORIZED", "the agent identity is not authorized"
+	case errors.Is(err, control.ErrCommandNodeMismatch):
+		status, code, message = http.StatusForbidden, "NODE_MISMATCH", "the command belongs to another node"
+	case errors.Is(err, control.ErrCommandTerminal):
+		status, code, message = http.StatusConflict, "COMMAND_TERMINAL", "a different terminal result is already recorded"
+	case errors.Is(err, control.ErrCommandState), errors.Is(err, control.ErrCommandPayload):
+		status, code, message = http.StatusConflict, "COMMAND_STATE", "the command does not accept this request"
 	case errors.Is(err, diagnostic.ErrBusy):
 		status, code, message = http.StatusConflict, "DIAGNOSTIC_BUSY", "too many diagnostics are running"
 	case errors.Is(err, diagnostic.ErrInvalidKind):

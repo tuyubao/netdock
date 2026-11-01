@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"netdock/internal/audit"
 	"netdock/internal/auth"
 	"netdock/internal/config"
+	"netdock/internal/control"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/core/xray"
@@ -84,12 +86,19 @@ type App struct {
 	monitorWorker *monitoring.Collector
 	delivery      *monitoring.DeliveryWorker
 	diagnostics   *diagnostic.Service
+	controlNodes  *control.NodeService
+	enrollment    *control.EnrollmentService
+	agentCommands *control.CommandService
 	operations    *operations.Service
 	adapter       *xray.Adapter
 	supervisor    *Supervisor
 	engine        *gin.Engine
 	httpServer    *http.Server
 	listener      net.Listener
+	agentServer   *control.AgentServer
+	agentHTTP     *http.Server
+	agentListener net.Listener
+	controlMode   bool
 	nodeID        string
 	deps          RuntimeDeps
 }
@@ -200,6 +209,7 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.controlMode = a.cfg.Mode == ModeControl
 	masterKey, err := secret.LoadMasterKey(filepath.Join(a.cfg.KeysDir, secret.KeyFileName(keyring.ActiveVersion())))
 	if err != nil {
 		return err
@@ -230,27 +240,32 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	a.controller = a.deps.Controller
-	if a.controller == nil {
-		a.controller, err = process.NewSystemdController(process.ControllerConfig{})
-		if err != nil {
-			return err
+	var identity traffic.ProcessIdentityProbe
+	if !a.controlMode {
+		a.controller = a.deps.Controller
+		if a.controller == nil {
+			a.controller, err = process.NewSystemdController(process.ControllerConfig{})
+			if err != nil {
+				return err
+			}
 		}
-	}
-	identity := a.deps.Identity
-	if identity == nil {
-		identity, err = process.NewSystemdIdentityReader(process.IdentityReaderConfig{})
-		if err != nil {
-			return err
+		identity = a.deps.Identity
+		if identity == nil {
+			identity, err = process.NewSystemdIdentityReader(process.IdentityReaderConfig{})
+			if err != nil {
+				return err
+			}
 		}
+		a.identity = identity
 	}
-	a.identity = identity
 	a.trafficDB = traffic.NewRepository(a.db)
 	a.epochs, err = traffic.NewEpochManager(a.trafficDB, a.logger)
 	if err != nil {
 		return err
 	}
-	a.nodeID = singleNodeID(ctx, a.db)
+	if !a.controlMode {
+		a.nodeID = singleNodeID(ctx, a.db)
+	}
 
 	renderer := xray.NewRenderer()
 	var validator *xray.CommandValidator
@@ -267,7 +282,7 @@ func (a *App) composeStep(ctx context.Context) error {
 			versionProbe = nil
 		}
 	}
-	if versionProbe != nil {
+	if versionProbe != nil && !a.controlMode {
 		adapter, err := xray.New(xray.Config{VersionProbe: versionProbe, Logger: a.logger})
 		if err != nil {
 			a.logger.Warn("xray adapter unavailable", slog.String("error", err.Error()))
@@ -304,6 +319,32 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	agentCA, err := control.LoadOrCreateCA(ctx, a.db, keyring, time.Now)
+	if err != nil {
+		return err
+	}
+	a.controlNodes, err = control.NewNodeService(a.db, time.Now)
+	if err != nil {
+		return err
+	}
+	a.enrollment, err = control.NewEnrollmentService(a.db, agentCA, masterKey, time.Now)
+	if err != nil {
+		return err
+	}
+	a.agentCommands, err = control.NewCommandService(a.db, keyring, a.logger, time.Now)
+	if err != nil {
+		return err
+	}
+	if a.controlMode {
+		a.agentServer, err = control.NewAgentServer(control.AgentServerConfig{
+			CertFile: a.cfg.AgentTLSCertFile, KeyFile: a.cfg.AgentTLSKeyFile,
+			Enrollment: a.enrollment, Commands: a.agentCommands, Nodes: a.controlNodes,
+			Audits: audits, Logger: a.logger, Now: time.Now,
+		})
+		if err != nil {
+			return err
+		}
+	}
 	subscriptionTokens, err := subscription.NewTokenService(a.db, masterKey, time.Now)
 	if err != nil {
 		return err
@@ -323,7 +364,7 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if a.adapter != nil && a.checkpoint != nil {
+	if !a.controlMode && a.adapter != nil && a.checkpoint != nil {
 		a.worker, err = user.NewOperationWorker(user.WorkerConfig{
 			DB: a.db, Repo: a.users, Coordinator: a.coord, Gate: a.deployRepo,
 			Checkpointer: a.checkpoint,
@@ -433,30 +474,41 @@ func (a *App) composeStep(ctx context.Context) error {
 	if a.reconciler != nil {
 		reconciler = a.reconciler
 	}
-	a.operations, err = operations.NewService(operations.ServiceConfig{
-		DB: a.db, NodeID: a.nodeID, Coordinator: a.coord, Gate: a.deployRepo,
-		Deployments: a.deployRepo, Controller: a.controller, Version: versionReader,
-		Stats: statsReader, Identity: identity, Traffic: a.trafficDB,
-		Reconciler: reconciler, Retrier: a.userSvc, Readiness: gate,
-		AllowedVersions: xray.SupportedCoreVersions,
-		Workers: func() []operations.WorkerState {
-			if a.supervisor == nil {
-				return nil
-			}
-			snapshot := a.supervisor.Snapshot()
-			out := make([]operations.WorkerState, 0, len(snapshot))
-			for _, worker := range snapshot {
-				out = append(out, operations.WorkerState{
-					Name: worker.Name, Running: worker.Running, Healthy: worker.Healthy,
-					Restarts: worker.Restarts, LastExit: worker.LastExit, LastError: worker.LastError,
-				})
-			}
-			return out
-		},
-		Audits: audits, Logger: a.logger,
-	})
-	if err != nil {
-		return err
+	workerSnapshot := func() []operations.WorkerState {
+		if a.supervisor == nil {
+			return nil
+		}
+		snapshot := a.supervisor.Snapshot()
+		out := make([]operations.WorkerState, 0, len(snapshot))
+		for _, worker := range snapshot {
+			out = append(out, operations.WorkerState{
+				Name: worker.Name, Running: worker.Running, Healthy: worker.Healthy,
+				Restarts: worker.Restarts, LastExit: worker.LastExit, LastError: worker.LastError,
+			})
+		}
+		return out
+	}
+	var operatorActions api.OperatorActions
+	var systemStatus api.SystemStatusProvider
+	if a.controlMode {
+		operatorActions = unavailableOperatorActions{}
+		systemStatus = &controlSystemStatus{DB: a.db, Nodes: a.controlNodes,
+			Traffic: a.trafficDB, WorkerSnapshot: workerSnapshot}
+	} else {
+		a.operations, err = operations.NewService(operations.ServiceConfig{
+			DB: a.db, NodeID: a.nodeID, Coordinator: a.coord, Gate: a.deployRepo,
+			Deployments: a.deployRepo, Controller: a.controller, Version: versionReader,
+			Stats: statsReader, Identity: identity, Traffic: a.trafficDB,
+			Reconciler: reconciler, Retrier: a.userSvc, Readiness: gate,
+			AllowedVersions: xray.SupportedCoreVersions,
+			Workers:         workerSnapshot,
+			Audits:          audits, Logger: a.logger,
+		})
+		if err != nil {
+			return err
+		}
+		operatorActions = a.operations
+		systemStatus = a.operations
 	}
 	var deployer api.Deployer = unavailableDeployer{}
 	var rollbacker api.Rollbacker = unavailableRollbacker{}
@@ -470,9 +522,10 @@ func (a *App) composeStep(ctx context.Context) error {
 		Nodes: nodes.NewRepository(a.db), NodeMutations: nodes.NewRepository(a.db),
 		Subscriptions: a.subscriptions, Policies: a.policy,
 		Monitor: a.monitor, Webhooks: a.webhooks, Diagnostics: a.diagnostics,
+		ControlNodes: a.controlNodes, ControlEnrollment: a.enrollment, Commands: a.agentCommands,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
-		Operations: a.operations, System: a.operations,
+		Operations: operatorActions, System: systemStatus,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, Audits: audits, Logger: a.logger,
 	})
@@ -580,6 +633,20 @@ func (a *App) buildSupervisor() *Supervisor {
 				return every(ctx, monitorLoopInterval, func(ctx context.Context) {
 					if err := a.delivery.RunOnce(ctx); err != nil {
 						a.logger.Warn("webhook delivery error", slog.String("error", err.Error()))
+					}
+				})
+			},
+		})
+	}
+	if a.controlMode && a.controlNodes != nil {
+		workers = append(workers, Worker{
+			Name: "agent_liveness",
+			Run: func(ctx context.Context) error {
+				return every(ctx, reconcileLoopInterval, func(ctx context.Context) {
+					if changed, err := a.controlNodes.MarkOffline(ctx, 90*time.Second); err != nil {
+						a.logger.Warn("agent liveness update failed", slog.String("error", err.Error()))
+					} else if changed > 0 {
+						a.logger.Info("nodes marked offline", slog.Int64("count", changed))
 					}
 				})
 			},
@@ -736,6 +803,26 @@ func (a *App) startHTTP() error {
 		}
 	}()
 	a.logger.Info("management API listening", slog.String("address", listener.Addr().String()))
+	if a.agentServer != nil {
+		agentListener, err := tls.Listen("tcp", a.cfg.AgentListen, a.agentServer.TLSConfig())
+		if err != nil {
+			return fmt.Errorf("bootstrap: listen for Agents on %s: %w", a.cfg.AgentListen, err)
+		}
+		a.agentListener = agentListener
+		a.agentHTTP = &http.Server{
+			Handler:           a.agentServer.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      45 * time.Second,
+			IdleTimeout:       90 * time.Second,
+		}
+		go func() {
+			if serveErr := a.agentHTTP.Serve(agentListener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				a.logger.Error("Agent listener stopped", slog.String("error", serveErr.Error()))
+			}
+		}()
+		a.logger.Info("Agent mTLS listener started", slog.String("address", agentListener.Addr().String()))
+	}
 	return nil
 }
 
@@ -762,6 +849,9 @@ func (a *App) cleanup(ctx context.Context) {
 	}
 	if a.httpServer != nil {
 		hooks.StopHTTP = a.httpServer.Shutdown
+	}
+	if a.agentHTTP != nil {
+		hooks.StopAgentHTTP = a.agentHTTP.Shutdown
 	}
 	if a.supervisor != nil {
 		hooks.StopWorkers = a.supervisor.Stop
@@ -822,4 +912,68 @@ func (p xrayStatsProbe) Probe(ctx context.Context) error {
 	}
 	_, err := p.adapter.ReadUserCounters(ctx)
 	return err
+}
+
+// unavailableOperatorActions keeps the v1 recovery routes composed in control
+// mode without a local Xray write path. The v2 node-scoped API is the remote
+// interface.
+type unavailableOperatorActions struct{}
+
+func (unavailableOperatorActions) Restart(context.Context, string) (*operations.RestartResult, error) {
+	return nil, core.NewError(core.ErrUnavailable, "bootstrap.unavailableOperatorActions",
+		"local core actions are unavailable in control mode")
+}
+
+func (unavailableOperatorActions) Reconcile(context.Context, string) (*user.ReconcileReport, error) {
+	return nil, core.NewError(core.ErrUnavailable, "bootstrap.unavailableOperatorActions",
+		"local reconciliation is unavailable in control mode")
+}
+
+func (unavailableOperatorActions) RetryOperation(context.Context, string) (*user.Operation, error) {
+	return nil, core.NewError(core.ErrUnavailable, "bootstrap.unavailableOperatorActions",
+		"local operation retry is unavailable in control mode")
+}
+
+// controlSystemStatus reports the truthful control-side state without
+// pretending a local core exists. Node health is reported by /api/v2/nodes.
+type controlSystemStatus struct {
+	DB             *sql.DB
+	Nodes          *control.NodeService
+	Traffic        *traffic.Repository
+	WorkerSnapshot func() []operations.WorkerState
+}
+
+func (s *controlSystemStatus) Status(ctx context.Context) (*operations.SystemStatus, error) {
+	status := &operations.SystemStatus{
+		Readiness: operations.ReadyState{Ready: false,
+			Reason: "control mode: node runtime health is reported by /api/v2/nodes"},
+		Database: operations.DatabaseState{Available: s.DB.PingContext(ctx) == nil},
+		Core: operations.CoreState{Running: false, VersionVerified: false,
+			VersionReason: "control mode has no local core"},
+		Workers: s.workers(),
+	}
+	_ = s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&status.Database.SchemaVersion)
+	if s.Nodes != nil {
+		nodes, err := s.Nodes.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(nodes) == 1 {
+			status.NodeID = nodes[0].ID
+			status.DesiredGeneration = nodes[0].DesiredGeneration
+			status.ObservedGeneration = nodes[0].ObservedGeneration
+		}
+	}
+	return status, nil
+}
+
+func (s *controlSystemStatus) Workers(context.Context) ([]operations.WorkerState, error) {
+	return s.workers(), nil
+}
+
+func (s *controlSystemStatus) workers() []operations.WorkerState {
+	if s.WorkerSnapshot == nil {
+		return nil
+	}
+	return s.WorkerSnapshot()
 }

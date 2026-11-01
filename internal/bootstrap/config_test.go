@@ -195,3 +195,31 @@ func TestLoadConfig_PublicBaseURLMustBeHTTPSOrigin(t *testing.T) {
 		t.Fatalf("public base URL = %q", cfg.PublicBaseURL)
 	}
 }
+
+func TestLoadConfig_ControlModeRequiresAgentListenerAndTLS(t *testing.T) {
+	base := `{"data_dir":"/var/lib/netdock","session_secret":"` + testSecret + `"`
+	if _, err := bootstrap.LoadConfigFrom(writeConfigFile(t, base+`,"mode":"control"}`)); err == nil {
+		t.Fatal("control mode without an Agent listener was accepted")
+	}
+	certFile := filepath.Join(t.TempDir(), "agent-tls.crt")
+	keyFile := filepath.Join(t.TempDir(), "agent-tls.key")
+	if err := os.WriteFile(certFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	content := base + `,"mode":"control","agent_listen":"127.0.0.1:9443","agent_tls_cert_file":"` +
+		certFile + `","agent_tls_key_file":"` + keyFile + `"}`
+	cfg, err := bootstrap.LoadConfigFrom(writeConfigFile(t, content))
+	if err != nil {
+		t.Fatalf("valid control config rejected: %v", err)
+	}
+	if cfg.Mode != bootstrap.ModeControl || cfg.AgentListen != "127.0.0.1:9443" {
+		t.Fatalf("config = %+v", cfg)
+	}
+	bad := base + `,"mode":"other"}`
+	if _, err := bootstrap.LoadConfigFrom(writeConfigFile(t, bad)); err == nil {
+		t.Fatal("unknown mode was accepted")
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"netdock/internal/audit"
 	"netdock/internal/auth"
 	"netdock/internal/config"
+	"netdock/internal/control"
 	"netdock/internal/deployment"
 	"netdock/internal/diagnostic"
 	"netdock/internal/monitoring"
@@ -60,32 +61,35 @@ type SystemStatusProvider interface {
 // required; a missing one would silently disable a security or truthfulness
 // control.
 type RouterConfig struct {
-	DB              *sql.DB
-	Users           UserMutations
-	UserQuery       *user.Repository
-	Traffic         *traffic.Repository
-	Store           *config.Store
-	Nodes           NodeQueries
-	NodeMutations   NodeMutations
-	Subscriptions   *subscription.Service
-	Policies        *policy.Service
-	Monitor         *monitoring.Service
-	Webhooks        *monitoring.WebhookStore
-	Diagnostics     *diagnostic.Service
-	Deployer        Deployer
-	Rollbacker      Rollbacker
-	DeploymentQuery *deployment.Repository
-	Inbounds        InboundMutations
-	InboundQuery    InboundQueries
-	Drafts          *config.DraftService
-	Operations      OperatorActions
-	System          SystemStatusProvider
-	Admins          *auth.AdminRepository
-	Sessions        *auth.SessionManager
-	Limiter         *auth.LoginLimiter
-	Readiness       ReadinessProvider
-	Audits          *audit.Repository
-	Logger          *slog.Logger
+	DB                *sql.DB
+	Users             UserMutations
+	UserQuery         *user.Repository
+	Traffic           *traffic.Repository
+	Store             *config.Store
+	Nodes             NodeQueries
+	NodeMutations     NodeMutations
+	Subscriptions     *subscription.Service
+	Policies          *policy.Service
+	Monitor           *monitoring.Service
+	Webhooks          *monitoring.WebhookStore
+	Diagnostics       *diagnostic.Service
+	ControlNodes      *control.NodeService
+	ControlEnrollment *control.EnrollmentService
+	Commands          *control.CommandService
+	Deployer          Deployer
+	Rollbacker        Rollbacker
+	DeploymentQuery   *deployment.Repository
+	Inbounds          InboundMutations
+	InboundQuery      InboundQueries
+	Drafts            *config.DraftService
+	Operations        OperatorActions
+	System            SystemStatusProvider
+	Admins            *auth.AdminRepository
+	Sessions          *auth.SessionManager
+	Limiter           *auth.LoginLimiter
+	Readiness         ReadinessProvider
+	Audits            *audit.Repository
+	Logger            *slog.Logger
 	// SubscriptionIPLimiter and SubscriptionTokenLimiter bound the public
 	// subscription endpoint. Defaults are installed when nil.
 	SubscriptionIPLimiter    *subscription.RateLimiter
@@ -127,6 +131,12 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: webhook store is required")
 	case cfg.Diagnostics == nil:
 		return nil, errors.New("api: diagnostic service is required")
+	case cfg.ControlNodes == nil:
+		return nil, errors.New("api: control node service is required")
+	case cfg.ControlEnrollment == nil:
+		return nil, errors.New("api: enrollment service is required")
+	case cfg.Commands == nil:
+		return nil, errors.New("api: command service is required")
 	case cfg.Deployer == nil:
 		return nil, errors.New("api: deployment service is required")
 	case cfg.Rollbacker == nil:
@@ -242,6 +252,22 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.GET("/traffic/series", s.trafficSeries)
 	protected.GET("/traffic/ranking", s.trafficRanking)
 	protected.GET("/traffic/export.csv", s.trafficExportCSV)
+
+	v2 := engine.Group("/api/v2")
+	v2.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions),
+		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly(), idempotencyMiddleware(cfg.DB))
+	v2.GET("/nodes", s.listControlNodes)
+	v2.GET("/nodes/:node_id/commands", s.listAgentCommands)
+	ownerV2 := v2.Group("")
+	ownerV2.Use(auth.RequireRoles(auth.RoleOwner))
+	ownerV2.POST("/nodes", s.createControlNode)
+	ownerV2.PATCH("/nodes/:node_id", s.updateControlNode)
+	ownerV2.DELETE("/nodes/:node_id", s.deleteControlNode)
+	ownerV2.POST("/nodes/:node_id/enrollment-tokens", s.createEnrollmentToken)
+	ownerV2.GET("/nodes/:node_id/enrollment-tokens", s.listEnrollmentTokens)
+	ownerV2.DELETE("/nodes/:node_id/enrollment-tokens/:token_id", s.revokeEnrollmentToken)
+	ownerV2.GET("/nodes/:node_id/certificates", s.listAgentCertificates)
+	ownerV2.POST("/nodes/:node_id/certificates/:serial/revoke", s.revokeAgentCertificate)
 
 	adminRoutes := protected.Group("/admins")
 	adminRoutes.Use(auth.RequireRoles(auth.RoleOwner))
