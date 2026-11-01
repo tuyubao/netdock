@@ -2,7 +2,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
 import { Activity, AlertTriangle, ArrowDown, ArrowUp, Bell, Copy, Download, KeyRound, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import { api } from './api'
 import { errorText, say } from './i18n'
-import type { Admin, CreatedSubscription, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint, WebhookView } from './types'
+import type { Admin, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Inbound, Locale, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint, WebhookView } from './types'
 
 const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(2)} GiB`
 
@@ -331,6 +331,79 @@ function WebhookModal({ locale, close, fail }: { locale: Locale; close: () => vo
       {view?.configured && <button type="button" className="danger" disabled={!!busy} onClick={() => { void remove() }}><Trash2 size={15} />{say(locale, '删除', 'Delete')}</button>}
       <button className="primary" disabled={!!busy || loading}>{busy === 'save' ? say(locale, '保存中…', 'Saving…') : say(locale, '保存 Webhook', 'Save webhook')}</button></footer>
   </form></div>
+}
+
+
+export function DiagnosticsPage({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
+  const canRun = role !== 'VIEWER'
+  const [targets, setTargets] = useState<DiagnosticTarget[]>([])
+  const [history, setHistory] = useState<DiagnosticRun[]>([])
+  const [selectedNode, setSelectedNode] = useState(node)
+  const [selectedInbound, setSelectedInbound] = useState('')
+  const [kind, setKind] = useState('DNS_RESOLVE')
+  const [run, setRun] = useState<DiagnosticRun | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    Promise.all([api.diagnosticTargets(), api.diagnostics(node)])
+      .then(([targetResult, historyResult]) => {
+        setTargets(targetResult.targets)
+        setHistory(historyResult.diagnostics)
+        setSelectedNode((current) => current || targetResult.targets.find((item) => item.node_id)?.node_id || '')
+      })
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [node, fail, locale])
+  useEffect(load, [load])
+  const nodes = Array.from(new Map(targets.map((item) => [item.node_id, item])).values())
+  const inbounds = targets.filter((item) => item.node_id === selectedNode && item.inbound_id)
+  const needsInbound = ['TCP_CONNECT', 'TLS_HANDSHAKE', 'PROTOCOL_CANARY'].includes(kind)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedNode || (needsInbound && !selectedInbound)) return
+    setBusy(true); setError('')
+    try {
+      const result = await api.runDiagnostic(kind, selectedNode, needsInbound ? selectedInbound : undefined)
+      setRun(result); await load()
+    } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy(false) }
+  }
+  return <>
+    <Header title={say(locale, '网络诊断', 'Network diagnostics')} sub={say(locale, '仅执行固定动作；目标来自受控节点/入站配置。超时 10 秒，有并发上限，结果与审计不含凭据。', 'Fixed actions only. Targets come from controlled node/inbound configuration. Ten-second timeout, bounded concurrency, credential-free results and audits.')} action={<button className="table-button" onClick={load} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>} />
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    <section className="panel diagnostic-form-panel">
+      <form className="diagnostic-form" onSubmit={submit}>
+        <label>{say(locale, '节点', 'Node')}<select value={selectedNode} onChange={(event) => { setSelectedNode(event.target.value); setSelectedInbound('') }}>{nodes.map((item) => <option key={item.node_id} value={item.node_id}>{item.node_name} · {item.advertised_host || say(locale, '未发布', 'unpublished')}</option>)}</select></label>
+        <label>{say(locale, '动作', 'Action')}<select value={kind} onChange={(event) => setKind(event.target.value)}><option value="DNS_RESOLVE">DNS_RESOLVE</option><option value="TCP_CONNECT">TCP_CONNECT</option><option value="TLS_HANDSHAKE">TLS_HANDSHAKE</option><option value="XRAY_API_PROBE">XRAY_API_PROBE</option><option value="PROTOCOL_CANARY">PROTOCOL_CANARY</option></select></label>
+        <label>{say(locale, '入站', 'Inbound')}<select value={selectedInbound} disabled={!needsInbound} onChange={(event) => setSelectedInbound(event.target.value)}><option value="">{needsInbound ? say(locale, '请选择', 'Select') : say(locale, '不需要', 'Not required')}</option>{inbounds.map((item) => <option key={item.inbound_id} value={item.inbound_id}>{item.inbound_tag} · {item.advertised_host}:{item.advertised_port}</option>)}</select></label>
+        <button className="primary" disabled={!canRun || busy || !selectedNode || (needsInbound && !selectedInbound)}>{busy ? <RefreshCw className="spin" size={15} /> : <Activity size={15} />}{say(locale, '运行诊断', 'Run diagnostic')}</button>
+      </form>
+      <p className="form-help">{say(locale, 'TCP/TLS 使用显式 advertised_host + advertised_port；PROTOCOL_CANARY 只对本地监听做 TLS/ALPN 握手，不验证用户凭据；XRAY_API_PROBE 只访问固定 127.0.0.1:10085。', 'TCP/TLS use the explicit advertised_host + advertised_port. PROTOCOL_CANARY performs a local TLS/ALPN handshake only and does not authenticate credentials. XRAY_API_PROBE only reaches the fixed 127.0.0.1:10085.')}</p>
+      {!canRun && <div className="read-only-note inline">{say(locale, '只读角色可以查看目标与历史，不能运行诊断。', 'A viewer can inspect targets and history but cannot run diagnostics.')}</div>}
+    </section>
+    {run && <section className="panel">
+      <div className="section-title"><div><h2>{say(locale, '本次结果', 'Latest result')}</h2><p>{run.kind} · {run.id}</p></div><Badge value={run.state} /></div>
+      <div className="diagnostic-results">{run.results.map((result) => <div key={result.name} className={result.ok ? 'diag-ok' : 'diag-bad'}>
+        <span className={`status-dot ${result.ok ? '' : 'bad'}`} />
+        <strong>{result.name}</strong>
+        <span>{result.ok ? say(locale, '通过', 'Passed') : result.code || say(locale, '失败', 'Failed')}</span>
+        <small>{result.duration_ms} ms</small>
+        <p>{result.detail}</p>
+      </div>)}</div>
+    </section>}
+    <section className="panel">
+      <div className="section-title"><h2>{say(locale, '诊断历史', 'Diagnostic history')}</h2><p>{say(locale, '最多 50 条；结果已归一化并脱敏。', 'Up to 50 runs; normalized and credential-free.')}</p></div>
+      <div className="table-wrap"><table>
+        <thead><tr><th>{say(locale, '时间', 'Time')}</th><th>Kind</th><th>{say(locale, '状态', 'State')}</th><th>{say(locale, '耗时', 'Duration')}</th><th>{say(locale, '错误', 'Error')}</th></tr></thead>
+        <tbody>{loading ? <LoadingRow colSpan={5} locale={locale} /> : history.map((item) => <tr key={item.id}>
+          <td>{new Date(item.started_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td>
+          <td>{item.kind}</td><td><Badge value={item.state} /></td>
+          <td>{item.finished_at_ms - item.started_at_ms} ms</td><td>{item.error_code || '—'}</td>
+        </tr>)}</tbody>
+      </table>{!loading && !history.length && <div className="empty">{say(locale, '暂无诊断记录。', 'No diagnostic run yet.')}</div>}</div>
+    </section>
+  </>
 }
 
 export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {

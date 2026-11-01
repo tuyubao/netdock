@@ -15,6 +15,7 @@ import (
 	"netdock/internal/auth"
 	"netdock/internal/config"
 	"netdock/internal/deployment"
+	"netdock/internal/diagnostic"
 	"netdock/internal/monitoring"
 	"netdock/internal/operations"
 	"netdock/internal/policy"
@@ -70,6 +71,7 @@ type RouterConfig struct {
 	Policies        *policy.Service
 	Monitor         *monitoring.Service
 	Webhooks        *monitoring.WebhookStore
+	Diagnostics     *diagnostic.Service
 	Deployer        Deployer
 	Rollbacker      Rollbacker
 	DeploymentQuery *deployment.Repository
@@ -123,6 +125,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: monitor service is required")
 	case cfg.Webhooks == nil:
 		return nil, errors.New("api: webhook store is required")
+	case cfg.Diagnostics == nil:
+		return nil, errors.New("api: diagnostic service is required")
 	case cfg.Deployer == nil:
 		return nil, errors.New("api: deployment service is required")
 	case cfg.Rollbacker == nil:
@@ -206,6 +210,9 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.GET("/monitor/events", s.listMonitorEvents)
 	protected.POST("/monitor/events/:id/ack", s.acknowledgeMonitorEvent)
 	protected.GET("/monitor/summary", s.monitorSummary)
+	protected.GET("/diagnostics/targets", s.listDiagnosticTargets)
+	protected.POST("/diagnostics", s.runDiagnostic)
+	protected.GET("/diagnostics", s.listDiagnostics)
 	webhookRoutes := protected.Group("/monitor/webhook")
 	webhookRoutes.Use(auth.RequireRoles(auth.RoleOwner))
 	webhookRoutes.GET("", s.getWebhook)

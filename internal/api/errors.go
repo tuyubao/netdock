@@ -19,6 +19,7 @@ import (
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/deployment"
+	"netdock/internal/diagnostic"
 	"netdock/internal/inbound"
 	"netdock/internal/monitoring"
 	"netdock/internal/nodes"
@@ -93,6 +94,12 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the administrator already exists"
 	case errors.Is(err, audit.ErrInvalidQuery), errors.Is(err, traffic.ErrInvalidReportQuery):
 		status, code, message = http.StatusBadRequest, "INVALID_QUERY", "the query violates the reviewed bounds"
+	case errors.Is(err, diagnostic.ErrBusy):
+		status, code, message = http.StatusConflict, "DIAGNOSTIC_BUSY", "too many diagnostics are running"
+	case errors.Is(err, diagnostic.ErrInvalidKind):
+		status, code, message = http.StatusBadRequest, "INVALID_KIND", "the diagnostic kind is invalid"
+	case errors.Is(err, diagnostic.ErrTargetUnavailable), errors.Is(err, diagnostic.ErrInvalidTarget):
+		status, code, message = http.StatusBadRequest, "DIAGNOSTIC_TARGET", "the controlled diagnostic target is unavailable"
 	case errors.Is(err, monitoring.ErrEventNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "the event does not exist"
 	case errors.Is(err, monitoring.ErrEventResolved):

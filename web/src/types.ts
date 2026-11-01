@@ -1,5 +1,5 @@
 export type Locale = 'zh-CN' | 'en'
-export type Page = 'overview'|'inbounds'|'users'|'traffic'|'config'|'health'|'events'|'audit'|'admins'
+export type Page = 'overview'|'inbounds'|'users'|'traffic'|'config'|'health'|'events'|'diagnostics'|'audit'|'admins'
 export type Admin = { id: string; username: string; role: 'OWNER' | 'ADMIN' | 'VIEWER' }
 export type Inbound = { id:string; node_id:string; tag:string; protocol:'TROJAN'|'VLESS'; enabled:boolean; listen_address:string; listen_port:number; advertised_port?:number; revision:number; desired_generation?:number; tls:{server_name?:string; certificate_ref?:string; key_ref?:string; alpn?:string[]} }
 export type Worker = { name:string; running:boolean; healthy:boolean; restarts:number; last_exit?:string; last_error?:string }
@@ -24,3 +24,6 @@ export type PolicyStatus = { user_id:string;display_name:string;user_status:stri
 export type MonitorEvent = { id:string;fingerprint:string;kind:string;severity:string;state:string;node_id?:string;resource_type?:string;resource_id?:string;title:string;details?:Record<string, unknown>;occurrence_count:number;first_seen_at_ms:number;last_seen_at_ms:number;acknowledged_at_ms?:number;acknowledged_by?:string;resolved_at_ms?:number }
 export type MonitorSummary = { open:number;acknowledged:number;resolved:number;critical:number;warning:number;info:number;unresolved:number;last_seen_at_ms:number }
 export type WebhookView = { configured:boolean;url?:string;enabled:boolean;secret_set:boolean;updated_at_ms?:number }
+export type DiagnosticTarget = { node_id:string;node_name:string;advertised_host?:string;inbound_id?:string;inbound_tag?:string;protocol?:string;enabled?:boolean;advertised_port?:number;server_name?:string }
+export type DiagnosticResult = { name:string;ok:boolean;duration_ms:number;code?:string;detail?:string }
+export type DiagnosticRun = { id:string;node_id:string;inbound_id?:string;kind:string;state:string;started_at_ms:number;finished_at_ms:number;results:DiagnosticResult[];error_code?:string }

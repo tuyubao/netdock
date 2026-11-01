@@ -156,6 +156,71 @@ paths:
         "400": { description: INVALID_HOST }
         "403": { description: READ_ONLY or FORBIDDEN }
         "404": { description: NOT_FOUND }
+  /api/v1/diagnostics/targets:
+    get:
+      summary: List controlled diagnostic targets
+      description: Targets are derived from node/inbound configuration only.
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Nodes and inbounds with published endpoint metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  targets:
+                    type: array
+                    items: { $ref: "#/components/schemas/DiagnosticTarget" }
+  /api/v1/diagnostics:
+    get:
+      summary: Bounded diagnostic history
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
+      responses:
+        "200":
+          description: Diagnostic runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  diagnostics:
+                    type: array
+                    items: { $ref: "#/components/schemas/DiagnosticRun" }
+    post:
+      summary: Run one fixed diagnostic
+      description: >-
+        The body accepts only a fixed kind and node/inbound IDs. It cannot carry
+        a host, port, URL, path, command or shell. The target comes from the
+        controlled configuration. Total timeout is 10 seconds with a bounded
+        concurrency gate. Results are normalized and credential-free.
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, node_id]
+              additionalProperties: false
+              properties:
+                kind:
+                  type: string
+                  enum: [DNS_RESOLVE, TCP_CONNECT, TLS_HANDSHAKE, XRAY_API_PROBE, PROTOCOL_CANARY]
+                node_id: { type: string }
+                inbound_id: { type: string }
+      responses:
+        "200":
+          description: Completed run (state may be FAILED or TIMEOUT)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiagnosticRun" }
+        "400": { description: INVALID_REQUEST, INVALID_KIND or DIAGNOSTIC_TARGET }
+        "403": { description: READ_ONLY }
+        "409": { description: DIAGNOSTIC_BUSY }
   /api/v1/monitor/events:
     get:
       summary: List persistent monitor events
@@ -1102,6 +1167,39 @@ components:
         id: { type: string }
         username: { type: string }
         role: { $ref: "#/components/schemas/Role" }
+    DiagnosticTarget:
+      type: object
+      properties:
+        node_id: { type: string }
+        node_name: { type: string }
+        advertised_host: { type: string }
+        inbound_id: { type: string }
+        inbound_tag: { type: string }
+        protocol: { type: string }
+        enabled: { type: boolean }
+        advertised_port: { type: integer }
+        server_name: { type: string }
+    DiagnosticRun:
+      type: object
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        inbound_id: { type: string }
+        kind: { type: string, enum: [DNS_RESOLVE, TCP_CONNECT, TLS_HANDSHAKE, XRAY_API_PROBE, PROTOCOL_CANARY] }
+        state: { type: string, enum: [SUCCEEDED, FAILED, TIMEOUT, DENIED] }
+        started_at_ms: { type: integer, format: int64 }
+        finished_at_ms: { type: integer, format: int64 }
+        error_code: { type: string }
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              ok: { type: boolean }
+              duration_ms: { type: integer }
+              code: { type: string }
+              detail: { type: string }
     MonitorEvent:
       type: object
       properties:

@@ -1,9 +1,9 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react'
-import { Activity, AlertTriangle, Bell, CheckCircle2, Code2, FileClock, HeartPulse, Languages, LogOut, RefreshCw, Server, ShieldCheck, Users, WifiOff } from 'lucide-react'
+import { Activity, AlertTriangle, Bell, CheckCircle2, Code2, Crosshair, FileClock, HeartPulse, Languages, LogOut, RefreshCw, Server, ShieldCheck, Users, WifiOff } from 'lucide-react'
 import { api, APIError, setUnauthorizedHandler } from './api'
 import { errorText, say, t } from './i18n'
 import type { Admin, Locale, Page } from './types'
-import { AdminsPage, EventsPage, OverviewPage, RevisionPanel, TrafficPage, UsersPage } from './PhasePages'
+import { AdminsPage, DiagnosticsPage, EventsPage, OverviewPage, RevisionPanel, TrafficPage, UsersPage } from './PhasePages'
 
 type BootState = 'checking' | 'ready' | 'offline'
 
@@ -94,6 +94,7 @@ export function App() {
     ['config', c.config, Code2],
     ['health', c.health, HeartPulse],
     ['events', c.events, Bell],
+    ['diagnostics', c.diagnostics, Crosshair],
     ['audit', c.audit, FileClock],
   ]
   if (admin.role === 'OWNER') nav.push(['admins', c.admins, ShieldCheck])
@@ -141,6 +142,7 @@ export function App() {
       {page === 'config' && <ConfigWithRevisions locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'health' && <Health locale={locale} status={status} role={admin.role} refresh={() => { void refreshStatus() }} fail={setToast} />}
       {page === 'events' && <EventsPage locale={locale} node={node} role={admin.role} fail={setToast} />}
+      {page === 'diagnostics' && <DiagnosticsPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'audit' && <Audit locale={locale} fail={setToast} />}
       {page === 'admins' && admin.role === 'OWNER' && <AdminsPage locale={locale} current={admin} fail={setToast} />}
     </main>

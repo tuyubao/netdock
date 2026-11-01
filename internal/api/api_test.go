@@ -31,6 +31,7 @@ import (
 	"netdock/internal/core"
 	"netdock/internal/database"
 	"netdock/internal/deployment"
+	"netdock/internal/diagnostic"
 	"netdock/internal/inbound"
 	"netdock/internal/monitoring"
 	"netdock/internal/nodes"
@@ -90,23 +91,24 @@ func (f *fakeDeployer) Publish(_ context.Context, req deployment.Request) (*depl
 }
 
 type apiEnv struct {
-	db         *sql.DB
-	engine     *gin.Engine
-	userRepo   *user.Repository
-	readiness  *fakeReadiness
-	deployer   *fakeDeployer
-	inboundSvc *inbound.Service
-	tlsDir     string
-	store      *config.Store
-	drafts     *config.DraftService
-	rollbacker *fakeRollbacker
-	operator   *fakeOperator
-	system     *fakeSystem
-	monitor    *monitoring.Service
-	webhooks   *monitoring.WebhookStore
-	adminRepo  *auth.AdminRepository
-	adminName  string
-	password   string
+	db          *sql.DB
+	engine      *gin.Engine
+	userRepo    *user.Repository
+	readiness   *fakeReadiness
+	deployer    *fakeDeployer
+	inboundSvc  *inbound.Service
+	tlsDir      string
+	store       *config.Store
+	drafts      *config.DraftService
+	rollbacker  *fakeRollbacker
+	operator    *fakeOperator
+	system      *fakeSystem
+	monitor     *monitoring.Service
+	webhooks    *monitoring.WebhookStore
+	diagnostics *diagnostic.Service
+	adminRepo   *auth.AdminRepository
+	adminName   string
+	password    string
 }
 
 func newAPIEnv(t *testing.T) *apiEnv {
@@ -204,6 +206,12 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	}}
 	operator := &fakeOperator{reconcile: &user.ReconcileReport{NodeID: "node-1"}}
 	auditsRepo := audit.NewRepository(db, secret.NewRedactor())
+	diagnosticService, err := diagnostic.NewService(diagnostic.ServiceConfig{
+		DB: db, Stats: apiStatsProbe{},
+	})
+	if err != nil {
+		t.Fatalf("diagnostic.NewService: %v", err)
+	}
 	webhookStore, err := monitoring.NewWebhookStore(db, keyring)
 	if err != nil {
 		t.Fatalf("monitoring.NewWebhookStore: %v", err)
@@ -228,7 +236,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
 		Store: store, Nodes: nodes.NewRepository(db), NodeMutations: nodes.NewRepository(db),
 		Subscriptions: subscriptionService, Policies: policyService,
-		Monitor: monitorService, Webhooks: webhookStore,
+		Monitor: monitorService, Webhooks: webhookStore, Diagnostics: diagnosticService,
 		Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,
@@ -243,7 +251,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	return &apiEnv{db: db, engine: engine, userRepo: userRepo, readiness: readiness,
 		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir, store: store,
 		drafts: drafts, rollbacker: rollbacker, operator: operator, system: system,
-		monitor: monitorService, webhooks: webhookStore,
+		monitor: monitorService, webhooks: webhookStore, diagnostics: diagnosticService,
 		adminRepo: adminRepo, adminName: username, password: password}
 }
 
@@ -792,3 +800,8 @@ func (s apiUserSuspender) Suspend(ctx context.Context, userID string) error {
 	_, err := s.users.Suspend(ctx, userID)
 	return err
 }
+
+// apiStatsProbe is a successful fixed Xray API probe for tests.
+type apiStatsProbe struct{}
+
+func (apiStatsProbe) Probe(context.Context) error { return nil }

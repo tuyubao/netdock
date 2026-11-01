@@ -1,4 +1,4 @@
-import type { Admin, AuditEntry, CreatedSubscription, Deployment, Draft, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, PolicyAction, PolicyStatus, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
+import type { Admin, AuditEntry, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, PolicyAction, PolicyStatus, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -97,6 +97,9 @@ export const api = {
   webhook: () => request<WebhookView>('/api/v1/monitor/webhook'),
   putWebhook: (url: string, secret: string) => request<WebhookView>('/api/v1/monitor/webhook', { method: 'PUT', body: JSON.stringify({ url, secret }) }),
   deleteWebhook: () => request<void>('/api/v1/monitor/webhook', { method: 'DELETE' }),
+  diagnosticTargets: () => request<{ targets: DiagnosticTarget[] }>('/api/v1/diagnostics/targets'),
+  runDiagnostic: (kind: string, nodeID: string, inboundID?: string) => request<DiagnosticRun>('/api/v1/diagnostics', { method: 'POST', body: JSON.stringify({ kind, node_id: nodeID, ...(inboundID ? { inbound_id: inboundID } : {}) }) }),
+  diagnostics: (node = '') => request<{ diagnostics: DiagnosticRun[] }>(`/api/v1/diagnostics?limit=50${node ? `&node_id=${encodeURIComponent(node)}` : ''}`),
   createSubscription: (userID: string, label: string, expiresAtMs?: number) => request<CreatedSubscription>('/api/v1/subscriptions', { method: 'POST', body: JSON.stringify({ user_id: userID, label, ...(expiresAtMs ? { expires_at_ms: expiresAtMs } : {}) }) }),
   rotateSubscription: (id: string) => request<CreatedSubscription>(`/api/v1/subscriptions/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
   revokeSubscription: (id: string) => request<void>(`/api/v1/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),

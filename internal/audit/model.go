@@ -157,6 +157,7 @@ var AllowedDetailKeys = map[string]bool{
 	"kind":                    true,
 	"severity":                true,
 	"configured":              true,
+	"diagnostic_id":           true,
 
 	// Results.
 	"status":     true,

@@ -24,6 +24,7 @@ import (
 	"netdock/internal/core/xray"
 	"netdock/internal/database"
 	"netdock/internal/deployment"
+	"netdock/internal/diagnostic"
 	"netdock/internal/health"
 	"netdock/internal/inbound"
 	"netdock/internal/monitoring"
@@ -82,6 +83,7 @@ type App struct {
 	webhooks      *monitoring.WebhookStore
 	monitorWorker *monitoring.Collector
 	delivery      *monitoring.DeliveryWorker
+	diagnostics   *diagnostic.Service
 	operations    *operations.Service
 	adapter       *xray.Adapter
 	supervisor    *Supervisor
@@ -282,6 +284,16 @@ func (a *App) composeStep(ctx context.Context) error {
 			return err
 		}
 	}
+	var statsProbe diagnostic.StatsProbe
+	if a.adapter != nil {
+		statsProbe = xrayStatsProbe{adapter: a.adapter}
+	}
+	a.diagnostics, err = diagnostic.NewService(diagnostic.ServiceConfig{
+		DB: a.db, Stats: statsProbe,
+	})
+	if err != nil {
+		return err
+	}
 	var draftValidator config.Validator
 	if validator != nil {
 		draftValidator = validator
@@ -457,7 +469,7 @@ func (a *App) composeStep(ctx context.Context) error {
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
 		Nodes: nodes.NewRepository(a.db), NodeMutations: nodes.NewRepository(a.db),
 		Subscriptions: a.subscriptions, Policies: a.policy,
-		Monitor: a.monitor, Webhooks: a.webhooks,
+		Monitor: a.monitor, Webhooks: a.webhooks, Diagnostics: a.diagnostics,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
 		Operations: a.operations, System: a.operations,
@@ -795,5 +807,19 @@ type userSuspender struct {
 // the operation rows remain the durable record.
 func (s userSuspender) Suspend(ctx context.Context, userID string) error {
 	_, err := s.users.Suspend(ctx, userID)
+	return err
+}
+
+// xrayStatsProbe adapts the Xray adapter to the fixed diagnostic probe.
+type xrayStatsProbe struct {
+	adapter *xray.Adapter
+}
+
+// Probe reads the user counters through the fixed loopback client.
+func (p xrayStatsProbe) Probe(ctx context.Context) error {
+	if p.adapter == nil {
+		return core.NewError(core.ErrUnavailable, "bootstrap.xrayStatsProbe", "the adapter is unavailable")
+	}
+	_, err := p.adapter.ReadUserCounters(ctx)
 	return err
 }
