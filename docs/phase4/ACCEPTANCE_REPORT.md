@@ -2,7 +2,7 @@
 
 日期：2026-11-01（UTC）  
 环境：开发 VM（Ubuntu 24.04，Xray-core `v26.10.21` 隔离二进制）；未连接生产 VPS；未修改宿主 systemd、nftables、polkit、nginx、防火墙或生产证书。  
-代码提交：`71dbc31`（Phase 4 数据面与控制台）、`316bacd`（Phase 4A/4B）、`4e3a3ce`（3D）、`1b4887e`（3C）、`0254c91`（3B）、`654c8b6`（3A）、`ee4f4fc`（Phase 2 收尾）、`1a2c59c`（Phase 2 控制台）、`fa99e43`/`4a27875`/`c3b3f44`（Phase 1.1 安全加固）。
+代码提交：`71dbc31`（Phase 4 数据面与控制台）、`316bacd`（Phase 4A/4B）、`4e3a3ce`（3D）、`1b4887e`（3C）、`0254c91`（3B）、`654c8b6`（3A）、`ee4f4fc`（Phase 2 收尾）、`1a2c59c`（Phase 2 控制台）、`fa99e43`/`4a27875`/`c3b3f44`（Phase 1.1 安全加固）；后续修复提交 `4a4a7d0`（control v1 deprecation）与 `ae2a027`（最终模式/健康页/迁移测试修复）。
 
 ## 1. 状态总览
 
