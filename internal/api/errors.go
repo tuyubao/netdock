@@ -21,6 +21,7 @@ import (
 	"netdock/internal/deployment"
 	"netdock/internal/inbound"
 	"netdock/internal/nodes"
+	"netdock/internal/policy"
 	"netdock/internal/subscription"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
@@ -91,6 +92,10 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "ALREADY_EXISTS", "the administrator already exists"
 	case errors.Is(err, audit.ErrInvalidQuery), errors.Is(err, traffic.ErrInvalidReportQuery):
 		status, code, message = http.StatusBadRequest, "INVALID_QUERY", "the query violates the reviewed bounds"
+	case errors.Is(err, policy.ErrUserNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "the user does not exist"
+	case errors.Is(err, policy.ErrInvalidAction):
+		status, code, message = http.StatusBadRequest, "INVALID_ACTION", "the policy action is invalid"
 	case errors.Is(err, subscription.ErrTokenNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "the subscription does not exist"
 	case errors.Is(err, subscription.ErrInvalidFormat):

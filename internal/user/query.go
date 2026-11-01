@@ -39,6 +39,12 @@ type UserView struct {
 	DisplayName string
 	// Status is the business state.
 	Status string
+	// ExpiresAtMs is the optional expiry timestamp.
+	ExpiresAtMs *int64
+	// TrafficLimitBytes is the optional quota.
+	TrafficLimitBytes *int64
+	// ExpiryAction and QuotaAction are the configured policy actions.
+	ExpiryAction, QuotaAction string
 	// CreatedAtMs and UpdatedAtMs are database-clock timestamps.
 	CreatedAtMs, UpdatedAtMs int64
 	// Credentials are the user's credentials.
@@ -63,7 +69,8 @@ type InboundView struct {
 func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, error) {
 	const op = "user.Repository.ListUsers"
 	query := `
-		SELECT u.id, u.display_name, u.status, u.created_at_ms, u.updated_at_ms,
+		SELECT u.id, u.display_name, u.status, u.expires_at_ms, u.traffic_limit_bytes,
+		       u.expiry_action, u.quota_action, u.created_at_ms, u.updated_at_ms,
 		       c.id, c.inbound_id, c.protocol, c.runtime_key, c.desired_present,
 		       c.sync_state, c.credential_verified, c.observed_present, c.generation
 		FROM users u
@@ -89,6 +96,7 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 	for rows.Next() {
 		var (
 			user              UserView
+			expires, limit    sql.NullInt64
 			credID, inboundID sql.NullString
 			protocol          sql.NullString
 			runtimeKey        sql.NullString
@@ -98,10 +106,17 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 			observed          sql.NullInt64
 			generation        sql.NullInt64
 		)
-		if err := rows.Scan(&user.ID, &user.DisplayName, &user.Status, &user.CreatedAtMs, &user.UpdatedAtMs,
+		if err := rows.Scan(&user.ID, &user.DisplayName, &user.Status, &expires, &limit,
+			&user.ExpiryAction, &user.QuotaAction, &user.CreatedAtMs, &user.UpdatedAtMs,
 			&credID, &inboundID, &protocol, &runtimeKey, &desiredPresent,
 			&syncState, &verified, &observed, &generation); err != nil {
 			return nil, core.NewErrorf(core.ErrUnavailable, op, "scan user: %v", err)
+		}
+		if expires.Valid {
+			user.ExpiresAtMs = &expires.Int64
+		}
+		if limit.Valid {
+			user.TrafficLimitBytes = &limit.Int64
 		}
 		view, ok := byID[user.ID]
 		if !ok {

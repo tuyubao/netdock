@@ -28,6 +28,11 @@ var expectedTables = []string{
 	"core_epochs",
 	"deployment_checks",
 	"deployments",
+	"diagnostic_runs",
+	"monitor_deliveries",
+	"monitor_events",
+	"monitor_webhooks",
+	"policy_actions",
 	"inbounds",
 	"node_mutation_leases",
 	"nodes",
@@ -47,9 +52,16 @@ var expectedTables = []string{
 var expectedIndexes = []string{
 	"idx_api_idempotency_created",
 	"idx_config_revisions_hash",
+	"idx_diagnostic_runs_node",
+	"idx_monitor_deliveries_due",
+	"idx_monitor_events_node",
+	"idx_monitor_events_state",
+	"idx_policy_actions_state",
+	"idx_policy_actions_user",
 	"idx_subscription_tokens_hmac",
 	"idx_subscription_tokens_user",
 	"one_live_deployment_per_node",
+	"one_open_monitor_event",
 	"usage_ledger_user_time",
 }
 

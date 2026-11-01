@@ -34,6 +34,7 @@ import (
 	"netdock/internal/inbound"
 	"netdock/internal/nodes"
 	"netdock/internal/operations"
+	"netdock/internal/policy"
 	"netdock/internal/secret"
 	"netdock/internal/subscription"
 	"netdock/internal/traffic"
@@ -199,18 +200,27 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		ID: "rollback-1", NodeID: "node-1", CandidateRevisionID: "rev-1", State: deployment.StateActive,
 	}}
 	operator := &fakeOperator{reconcile: &user.ReconcileReport{NodeID: "node-1"}}
+	auditsRepo := audit.NewRepository(db, secret.NewRedactor())
+	policyService, err := policy.NewService(policy.ServiceConfig{
+		Repo:      policy.NewRepository(db, time.Now),
+		Cycles:    traffic.NewCycleService(traffic.NewRepository(db)),
+		Suspender: apiUserSuspender{users: userService}, Audits: auditsRepo,
+	})
+	if err != nil {
+		t.Fatalf("policy.NewService: %v", err)
+	}
 	system := &fakeSystem{status: &operations.SystemStatus{NodeID: "node-1"}}
 	engine, err := NewRouter(RouterConfig{
 		DB:    db,
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
 		Store: store, Nodes: nodes.NewRepository(db), NodeMutations: nodes.NewRepository(db),
-		Subscriptions: subscriptionService,
-		Deployer:      deployer, DeploymentQuery: deployment.NewRepository(db),
+		Subscriptions: subscriptionService, Policies: policyService,
+		Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,
 		Operations: operator, System: system,
 		Admins: adminRepo, Sessions: sessions, Limiter: auth.NewLoginLimiter(5, time.Minute),
-		Readiness: readiness, Audits: audit.NewRepository(db, secret.NewRedactor()),
+		Readiness: readiness, Audits: auditsRepo,
 		AllowInsecureCookies: true,
 	})
 	if err != nil {
@@ -756,4 +766,14 @@ func TestErrorResponsesDoNotLeakTokens(t *testing.T) {
 			t.Fatalf("the error response leaks a token: %s", responseBody)
 		}
 	}
+}
+
+// apiUserSuspender adapts the user service for policy tests.
+type apiUserSuspender struct {
+	users *user.Service
+}
+
+func (s apiUserSuspender) Suspend(ctx context.Context, userID string) error {
+	_, err := s.users.Suspend(ctx, userID)
+	return err
 }

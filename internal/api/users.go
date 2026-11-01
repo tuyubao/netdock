@@ -27,12 +27,16 @@ type credentialDTO struct {
 
 // userDTO is the redacted user representation.
 type userDTO struct {
-	ID          string          `json:"id"`
-	DisplayName string          `json:"display_name"`
-	Status      string          `json:"status"`
-	CreatedAtMs int64           `json:"created_at_ms"`
-	UpdatedAtMs int64           `json:"updated_at_ms"`
-	Credentials []credentialDTO `json:"credentials"`
+	ID                string          `json:"id"`
+	DisplayName       string          `json:"display_name"`
+	Status            string          `json:"status"`
+	ExpiresAtMs       *int64          `json:"expires_at_ms,omitempty"`
+	TrafficLimitBytes *int64          `json:"traffic_limit_bytes,omitempty"`
+	ExpiryAction      string          `json:"expiry_action"`
+	QuotaAction       string          `json:"quota_action"`
+	CreatedAtMs       int64           `json:"created_at_ms"`
+	UpdatedAtMs       int64           `json:"updated_at_ms"`
+	Credentials       []credentialDTO `json:"credentials"`
 }
 
 func (s *server) listUsers(c *gin.Context) {
@@ -47,6 +51,8 @@ func (s *server) listUsers(c *gin.Context) {
 	for _, item := range view {
 		dto := userDTO{
 			ID: item.ID, DisplayName: item.DisplayName, Status: item.Status,
+			ExpiresAtMs: item.ExpiresAtMs, TrafficLimitBytes: item.TrafficLimitBytes,
+			ExpiryAction: item.ExpiryAction, QuotaAction: item.QuotaAction,
 			CreatedAtMs: item.CreatedAtMs, UpdatedAtMs: item.UpdatedAtMs,
 		}
 		for _, cred := range item.Credentials {

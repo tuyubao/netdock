@@ -1,4 +1,4 @@
-import type { Admin, AuditEntry, CreatedSubscription, Deployment, Draft, Inbound, ManagedAdmin, ManagedUser, Node, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, Worker } from './types'
+import type { Admin, AuditEntry, CreatedSubscription, Deployment, Draft, Inbound, ManagedAdmin, ManagedUser, Node, PolicyAction, PolicyStatus, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -81,6 +81,9 @@ export const api = {
   nodes: () => request<{ nodes: Node[] }>('/api/v1/nodes'),
   updateNode: (id: string, advertisedHost: string) => request<Node>(`/api/v1/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ advertised_host: advertisedHost }) }),
   subscriptions: (userID: string) => request<{ subscriptions: SubscriptionToken[] }>(`/api/v1/subscriptions?user_id=${encodeURIComponent(userID)}`),
+  policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),
+  policyActions: (userID: string) => request<{ actions: PolicyAction[] }>(`/api/v1/policies/${encodeURIComponent(userID)}/actions?limit=50`),
+  updatePolicy: (userID: string, value: unknown) => request<PolicyStatus>(`/api/v1/users/${encodeURIComponent(userID)}/policy`, { method: 'PATCH', body: JSON.stringify(value) }),
   createSubscription: (userID: string, label: string, expiresAtMs?: number) => request<CreatedSubscription>('/api/v1/subscriptions', { method: 'POST', body: JSON.stringify({ user_id: userID, label, ...(expiresAtMs ? { expires_at_ms: expiresAtMs } : {}) }) }),
   rotateSubscription: (id: string) => request<CreatedSubscription>(`/api/v1/subscriptions/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
   revokeSubscription: (id: string) => request<void>(`/api/v1/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),

@@ -16,6 +16,7 @@ import (
 	"netdock/internal/config"
 	"netdock/internal/deployment"
 	"netdock/internal/operations"
+	"netdock/internal/policy"
 	"netdock/internal/subscription"
 	"netdock/internal/traffic"
 	"netdock/internal/user"
@@ -65,6 +66,7 @@ type RouterConfig struct {
 	Nodes           NodeQueries
 	NodeMutations   NodeMutations
 	Subscriptions   *subscription.Service
+	Policies        *policy.Service
 	Deployer        Deployer
 	Rollbacker      Rollbacker
 	DeploymentQuery *deployment.Repository
@@ -112,6 +114,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: node mutation service is required")
 	case cfg.Subscriptions == nil:
 		return nil, errors.New("api: subscription service is required")
+	case cfg.Policies == nil:
+		return nil, errors.New("api: policy service is required")
 	case cfg.Deployer == nil:
 		return nil, errors.New("api: deployment service is required")
 	case cfg.Rollbacker == nil:
@@ -189,6 +193,9 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.POST("/users/:id/resume", s.resumeUser)
 	protected.POST("/users/:id/revoke", s.revokeUser)
 	protected.POST("/users/:id/rotate", s.rotateUser)
+	protected.PATCH("/users/:id/policy", s.updateUserPolicy)
+	protected.GET("/policies", s.listPolicies)
+	protected.GET("/policies/:user_id/actions", s.listPolicyActions)
 	protected.GET("/inbounds", s.listInbounds)
 	protected.GET("/inbounds/:id", s.getInbound)
 	protected.POST("/inbounds", s.createInbound)

@@ -2,7 +2,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
 import { Activity, ArrowDown, ArrowUp, Copy, Download, KeyRound, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import { api } from './api'
 import { errorText, say } from './i18n'
-import type { Admin, CreatedSubscription, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint } from './types'
+import type { Admin, CreatedSubscription, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint } from './types'
 
 const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(2)} GiB`
 
@@ -64,14 +64,21 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
   const [reason, setReason] = useState('')
   const [form, setForm] = useState(false)
   const [subscriptionUser, setSubscriptionUser] = useState<ManagedUser | null>(null)
+  const [policyUser, setPolicyUser] = useState<ManagedUser | null>(null)
+  const [policies, setPolicies] = useState<Record<string, PolicyStatus>>({})
   const [busy, setBusy] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const canWrite = role !== 'VIEWER'
   const load = useCallback(() => {
     setLoading(true); setError('')
-    Promise.all([api.users(node), api.inbounds()])
-      .then(([u, i]) => { setItems(u.users); setRuntime(u.runtime_available); setReason(u.readiness_reason); setInbounds(i.inbounds) })
+    Promise.all([api.users(node), api.inbounds(), api.policies()])
+      .then(([u, i, p]) => {
+        setItems(u.users); setRuntime(u.runtime_available); setReason(u.readiness_reason); setInbounds(i.inbounds)
+        const byUser: Record<string, PolicyStatus> = {}
+        for (const policy of p.policies) byUser[policy.user_id] = policy
+        setPolicies(byUser)
+      })
       .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
       .finally(() => setLoading(false))
   }, [node, fail, locale])
@@ -97,7 +104,7 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
     {error && <ErrorBlock message={error} retry={load} locale={locale} />}
     <section className="panel">
       <div className="table-wrap"><table>
-        <thead><tr><th>{say(locale, '用户', 'User')}</th><th>{say(locale, '状态', 'Status')}</th><th>{say(locale, '入站 / 凭据', 'Inbound / credentials')}</th><th>{say(locale, '同步', 'Sync')}</th><th>{say(locale, '验证', 'Verification')}</th><th /></tr></thead>
+        <thead><tr><th>{say(locale, '用户', 'User')}</th><th>{say(locale, '状态', 'Status')}</th><th>{say(locale, '入站 / 凭据', 'Inbound / credentials')}</th><th>{say(locale, '同步', 'Sync')}</th><th>{say(locale, '验证', 'Verification')}</th><th>{say(locale, '策略', 'Policy')}</th><th /></tr></thead>
         <tbody>
           {loading ? <LoadingRow colSpan={6} locale={locale} /> : items.map((user) => <tr key={user.id}>
             <td><strong>{user.display_name}</strong><small className="mono">{user.id}</small></td>
@@ -108,12 +115,14 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
             </li>)}</ul>}</td>
             <td>{user.credentials.length === 0 ? '—' : user.credentials.map((credential) => <div key={credential.id}><Badge value={credential.sync_state} /></div>)}</td>
             <td>{user.credentials.length === 0 ? '—' : user.credentials.map((credential) => <div key={credential.id}><Badge value={credential.credential_verified} /></div>)}</td>
+            <td><PolicySummary locale={locale} policy={policies[user.id]} /></td>
             <td className="row-actions">{canWrite && user.credentials.length > 0 && <>{user.status === 'ACTIVE'
               ? <button disabled={!!busy} onClick={() => { void action(user, 'suspend') }}>{say(locale, '暂停', 'Suspend')}</button>
               : <button disabled={!!busy} onClick={() => { void action(user, 'resume') }}>{say(locale, '恢复', 'Resume')}</button>}
               <button disabled={!!busy} onClick={() => { void action(user, 'rotate') }}>{say(locale, '轮换', 'Rotate')}</button>
               <button className="danger" disabled={!!busy || user.status === 'REVOKED'} onClick={() => { void action(user, 'revoke') }}>{say(locale, '撤销', 'Revoke')}</button>
               <button disabled={!!busy} onClick={() => setSubscriptionUser(user)}><KeyRound size={14} />{say(locale, '订阅', 'Subscription')}</button>
+              <button disabled={!!busy} onClick={() => setPolicyUser(user)}><ShieldCheck size={14} />{say(locale, '策略', 'Policy')}</button>
             </>}</td>
           </tr>)}
         </tbody>
@@ -121,6 +130,7 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
     </section>
     {form && <UserForm locale={locale} node={node} inbounds={inbounds} close={() => setForm(false)} saved={() => { setForm(false); load() }} fail={fail} />}
     {subscriptionUser && <SubscriptionModal locale={locale} user={subscriptionUser} close={() => setSubscriptionUser(null)} fail={fail} />}
+    {policyUser && <PolicyModal locale={locale} user={policyUser} close={() => setPolicyUser(null)} fail={fail} saved={load} />}
   </>
 }
 
@@ -291,6 +301,8 @@ export function AdminsPage({ locale, current, fail }: { locale: Locale; current:
   const [items, setItems] = useState<ManagedAdmin[]>([])
   const [form, setForm] = useState(false)
   const [subscriptionUser, setSubscriptionUser] = useState<ManagedUser | null>(null)
+  const [policyUser, setPolicyUser] = useState<ManagedUser | null>(null)
+  const [policies, setPolicies] = useState<Record<string, PolicyStatus>>({})
   const [busy, setBusy] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -358,6 +370,108 @@ function AdminForm({ locale, close, saved, fail }: { locale: Locale; close: () =
   </form></div>
 }
 
+
+
+function PolicySummary({ policy, locale }: { policy: PolicyStatus | undefined; locale: Locale }) {
+  if (!policy || (policy.expiry_action === 'NONE' && policy.quota_action === 'NONE')) {
+    return <span className="muted-text">{say(locale, '未启用', 'Off')}</span>
+  }
+  return <div className="policy-summary">
+    {policy.expiry_action !== 'NONE' && <span>{say(locale, '到期', 'Expiry')} <Badge value={policy.expiry_state} /></span>}
+    {policy.quota_action !== 'NONE' && <span>{say(locale, '配额', 'Quota')} <Badge value={policy.quota_state} /></span>}
+    {policy.quota_state === 'INDETERMINATE' && <small className="warn-text">{say(locale, '存在流量缺口，不会自动停用', 'Traffic gap present; automatic suspension suppressed')}</small>}
+  </div>
+}
+
+function PolicyModal({ locale, user, close, fail, saved }: { locale: Locale; user: ManagedUser; close: () => void; fail: (message: string) => void; saved: () => void }) {
+  const [status, setStatus] = useState<PolicyStatus | null>(null)
+  const [actions, setActions] = useState<PolicyAction[]>([])
+  const [expiryAction, setExpiryAction] = useState('NONE')
+  const [quotaAction, setQuotaAction] = useState('NONE')
+  const [expiry, setExpiry] = useState('')
+  const [limit, setLimit] = useState('')
+  const [clearExpiry, setClearExpiry] = useState(false)
+  const [clearLimit, setClearLimit] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const apply = useCallback((next: PolicyStatus, history: PolicyAction[]) => {
+    setStatus(next); setActions(history)
+    setExpiryAction(next.expiry_action); setQuotaAction(next.quota_action)
+    setExpiry(next.expires_at_ms ? toLocalInput(next.expires_at_ms) : '')
+    setLimit(next.traffic_limit_bytes !== undefined ? String(next.traffic_limit_bytes) : '')
+    setClearExpiry(false); setClearLimit(false)
+  }, [])
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    Promise.all([api.policies(user.id), api.policyActions(user.id)])
+      .then(([policyResult, actionResult]) => {
+        const policy = policyResult.policies[0]
+        if (!policy) throw new Error('policy status is missing')
+        apply(policy, actionResult.actions)
+      })
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [user.id, apply, fail, locale])
+  useEffect(() => { void load() }, [load])
+
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setBusy(true); setError('')
+    const body: Record<string, unknown> = { expiry_action: expiryAction, quota_action: quotaAction }
+    if (clearExpiry) body.clear_expiry = true
+    else if (expiry) body.expires_at_ms = new Date(expiry).getTime()
+    if (clearLimit) body.clear_limit = true
+    else if (limit !== '') body.traffic_limit_bytes = Number(limit)
+    try {
+      const next = await api.updatePolicy(user.id, body)
+      const history = await api.policyActions(user.id)
+      apply(next, history.actions)
+      saved()
+    } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy(false) }
+  }
+  return <div className="modal-backdrop"><form className="modal wide" onSubmit={submit}>
+    <header><h2>{say(locale, '到期与配额策略', 'Expiry and quota policy')} · {user.display_name}</h2><button type="button" onClick={close}><X /></button></header>
+    <div className="modal-body">
+      {error && <div className="form-error" role="alert">{error}</div>}
+      {loading ? <div className="inline-loading"><RefreshCw className="spin" size={15} />{say(locale, '加载中…', 'Loading…')}</div> : <>
+        {status && <div className={`policy-status ${status.quota_state === 'INDETERMINATE' ? 'warning' : ''}`}>
+          <span>{say(locale, '用户状态', 'User status')}<Badge value={status.user_status} /></span>
+          <span>{say(locale, '周期已用', 'Cycle usage')}<strong>{bytes(status.used_bytes)}</strong></span>
+          <span>{say(locale, '配额', 'Limit')}<strong>{status.traffic_limit_bytes !== undefined ? bytes(status.traffic_limit_bytes) : '—'}</strong></span>
+          <span>{say(locale, '完整性', 'Integrity')}<Badge value={status.integrity} /></span>
+          <span>{say(locale, '缺口', 'Gaps')}<strong>{status.gap_count}</strong></span>
+          <span>{say(locale, '配额状态', 'Quota state')}<Badge value={status.quota_state} /></span>
+        </div>}
+        {status?.quota_state === 'INDETERMINATE' && <div className="inline-warning">{say(locale, '账本范围内存在流量缺口或未完整 epoch。未知流量不会被估算或补零，因此不会自动停用；缺口消除后才可能按配额执行。', 'The accounting window contains a traffic gap or incomplete epoch. Unknown traffic is never estimated or zero-filled, so automatic suspension is suppressed until the gap is resolved.')}</div>}
+        <div className="policy-form">
+          <label>{say(locale, '到期动作', 'Expiry action')}<select value={expiryAction} onChange={(event) => setExpiryAction(event.target.value)}><option value="NONE">NONE</option><option value="SUSPEND">SUSPEND</option></select></label>
+          <label>{say(locale, '到期时间（UTC 保存）', 'Expiry time (stored UTC)')}<input type="datetime-local" value={expiry} disabled={clearExpiry} onChange={(event) => setExpiry(event.target.value)} /></label>
+          <label className="check-line"><input type="checkbox" checked={clearExpiry} onChange={(event) => setClearExpiry(event.target.checked)} />{say(locale, '清除到期时间', 'Clear expiry')}</label>
+          <label>{say(locale, '配额动作', 'Quota action')}<select value={quotaAction} onChange={(event) => setQuotaAction(event.target.value)}><option value="NONE">NONE</option><option value="SUSPEND">SUSPEND</option></select></label>
+          <label>{say(locale, '流量上限（字节）', 'Traffic limit (bytes)')}<input type="number" min="0" value={limit} disabled={clearLimit} onChange={(event) => setLimit(event.target.value)} placeholder="10737418240" /></label>
+          <label className="check-line"><input type="checkbox" checked={clearLimit} onChange={(event) => setClearLimit(event.target.checked)} />{say(locale, '清除流量上限', 'Clear limit')}</label>
+        </div>
+        <p className="form-help">{say(locale, 'SUSPEND 复用现有用户服务创建 REJECT_NEW 操作；worker 以持久幂等键触发。配额按全局 usage cycle 聚合，不读取内核当前 counter。', 'SUSPEND delegates to the existing user service (REJECT_NEW). The worker is idempotent. Quotas aggregate the global usage cycle, never the live counter.')}</p>
+        <div className="subscription-toolbar"><span>{say(locale, '策略动作历史', 'Policy action history')}</span></div>
+        {actions.length === 0 ? <div className="empty compact">{say(locale, '暂无策略动作。', 'No policy action yet.')}</div> : <div className="table-wrap"><table>
+          <thead><tr><th>{say(locale, '类型', 'Kind')}</th><th>{say(locale, '状态', 'State')}</th><th>{say(locale, '触发键', 'Trigger')}</th><th>{say(locale, '尝试', 'Attempts')}</th><th>{say(locale, '时间', 'Time')}</th></tr></thead>
+          <tbody>{actions.map((action) => <tr key={action.id}>
+            <td>{action.kind}</td><td><Badge value={action.state} /></td>
+            <td className="mono">{action.trigger_key}</td><td>{action.attempts}</td>
+            <td>{new Date(action.updated_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td>
+          </tr>)}</tbody>
+        </table></div>}
+      </>}
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '关闭', 'Close')}</button><button className="primary" disabled={busy || loading}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存策略', 'Save policy')}</button></footer>
+  </form></div>
+}
+
+function toLocalInput(ms: number): string {
+  const date = new Date(ms)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
 
 function SubscriptionModal({ locale, user, close, fail }: { locale: Locale; user: ManagedUser; close: () => void; fail: (message: string) => void }) {
   const [tokens, setTokens] = useState<SubscriptionToken[]>([])

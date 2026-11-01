@@ -28,6 +28,7 @@ import (
 	"netdock/internal/inbound"
 	"netdock/internal/nodes"
 	"netdock/internal/operations"
+	"netdock/internal/policy"
 	"netdock/internal/process"
 	"netdock/internal/secret"
 	"netdock/internal/subscription"
@@ -44,6 +45,7 @@ const (
 	recoveryLoopInterval   = 30 * time.Second
 	coreMonitorInterval    = 10 * time.Second
 	sessionCleanupInterval = time.Hour
+	policyLoopInterval     = 30 * time.Second
 )
 
 // App owns process composition and lifecycle: database, keys, authentication,
@@ -73,6 +75,7 @@ type App struct {
 	deployments   *deployment.Service
 	drafts        *config.DraftService
 	subscriptions *subscription.Service
+	policy        *policy.Service
 	operations    *operations.Service
 	adapter       *xray.Adapter
 	supervisor    *Supervisor
@@ -294,6 +297,14 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.policy, err = policy.NewService(policy.ServiceConfig{
+		Repo:      policy.NewRepository(a.db, time.Now),
+		Cycles:    traffic.NewCycleService(a.trafficDB),
+		Suspender: userSuspender{users: a.userSvc}, Audits: audits, Logger: a.logger,
+	})
+	if err != nil {
+		return err
+	}
 	if a.adapter != nil && a.checkpoint != nil {
 		a.worker, err = user.NewOperationWorker(user.WorkerConfig{
 			DB: a.db, Repo: a.users, Coordinator: a.coord, Gate: a.deployRepo,
@@ -401,8 +412,8 @@ func (a *App) composeStep(ctx context.Context) error {
 		DB:    a.db,
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
 		Nodes: nodes.NewRepository(a.db), NodeMutations: nodes.NewRepository(a.db),
-		Subscriptions: a.subscriptions,
-		Deployer:      deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
+		Subscriptions: a.subscriptions, Policies: a.policy,
+		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
 		Operations: a.operations, System: a.operations,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
@@ -466,6 +477,26 @@ func (a *App) buildSupervisor() *Supervisor {
 						return
 					}
 					a.state.SetCoreKnown(true)
+				})
+			},
+		})
+	}
+	if a.policy != nil {
+		workers = append(workers, Worker{
+			Name: "policy_evaluation",
+			Run: func(ctx context.Context) error {
+				return every(ctx, policyLoopInterval, func(ctx context.Context) {
+					report, err := a.policy.RunOnce(ctx)
+					if err != nil {
+						a.logger.Warn("policy evaluation error", slog.String("error", err.Error()))
+						return
+					}
+					if report.Suspended > 0 || report.SkippedGap > 0 || report.Failed > 0 {
+						a.logger.Info("policy evaluation completed",
+							slog.Int("suspended", report.Suspended),
+							slog.Int("skipped_gap", report.SkippedGap),
+							slog.Int("failed", report.Failed))
+					}
 				})
 			},
 		})
@@ -680,4 +711,17 @@ func singleNodeID(ctx context.Context, db *sql.DB) string {
 		return ""
 	}
 	return ids[0]
+}
+
+// userSuspender adapts the existing user service to the narrow policy
+// capability. Policy never reaches into Xray or reimplements lifecycle rules.
+type userSuspender struct {
+	users *user.Service
+}
+
+// Suspend delegates to the user service and discards the operation details;
+// the operation rows remain the durable record.
+func (s userSuspender) Suspend(ctx context.Context, userID string) error {
+	_, err := s.users.Suspend(ctx, userID)
+	return err
 }

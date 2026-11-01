@@ -128,6 +128,32 @@ var AllowedDetailKeys = map[string]bool{
 	"desired_present": true,
 	"changed_fields":  true,
 
+	// Phase 3 identifiers and bounded policy/subscription metadata. These are
+	// public identifiers, configured actions, timestamps, counts and byte
+	// totals; none is a credential or a token.
+	"subscription_id":         true,
+	"previous_id":             true,
+	"label":                   true,
+	"format":                  true,
+	"warnings":                true,
+	"advertised_host":         true,
+	"expiry_action":           true,
+	"quota_action":            true,
+	"old_expiry_action":       true,
+	"old_quota_action":        true,
+	"expires_at_ms":           true,
+	"traffic_limit_bytes":     true,
+	"old_expires_at_ms":       true,
+	"old_traffic_limit_bytes": true,
+	"trigger":                 true,
+	"used_bytes":              true,
+	"limit_bytes":             true,
+	"cycle_id":                true,
+	"gaps":                    true,
+	"gap_count":               true,
+	"integrity":               true,
+	"data_dir":                true,
+
 	// Results.
 	"status":     true,
 	"result":     true,

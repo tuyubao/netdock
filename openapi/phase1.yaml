@@ -156,6 +156,77 @@ paths:
         "400": { description: INVALID_HOST }
         "403": { description: READ_ONLY or FORBIDDEN }
         "404": { description: NOT_FOUND }
+  /api/v1/policies:
+    get:
+      summary: Evaluate expiry and quota policies
+      description: >-
+        Quota use is the sum of the user's append-only ledger in the current
+        global usage cycle. Any overlapping traffic gap or incomplete epoch
+        yields INDETERMINATE; unknown traffic is never estimated or treated as
+        zero, and automatic suspension is suppressed.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - name: user_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Evaluated policy state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policies:
+                    type: array
+                    items: { $ref: "#/components/schemas/PolicyStatus" }
+  /api/v1/policies/{user_id}/actions:
+    get:
+      summary: Bounded policy action history
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: user_id, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
+      responses:
+        "200":
+          description: Policy action records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  actions:
+                    type: array
+                    items: { $ref: "#/components/schemas/PolicyAction" }
+  /api/v1/users/{id}/policy:
+    patch:
+      summary: Configure expiry and quota policy
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expiry_action: { type: string, enum: [NONE, SUSPEND] }
+                quota_action: { type: string, enum: [NONE, SUSPEND] }
+                expires_at_ms: { type: integer, format: int64 }
+                clear_expiry: { type: boolean }
+                traffic_limit_bytes: { type: integer, format: int64, minimum: 0 }
+                clear_limit: { type: boolean }
+      responses:
+        "200":
+          description: Updated evaluated policy state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyStatus" }
+        "400": { description: INVALID_REQUEST, INVALID_ACTION or INVALID_ARGUMENT }
+        "403": { description: READ_ONLY }
+        "404": { description: NOT_FOUND }
   /api/v1/subscriptions:
     get:
       summary: List subscription token metadata
@@ -933,6 +1004,37 @@ components:
         id: { type: string }
         username: { type: string }
         role: { $ref: "#/components/schemas/Role" }
+    PolicyAction:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [EXPIRY, QUOTA] }
+        trigger_key: { type: string }
+        action: { type: string, enum: [SUSPEND] }
+        state: { type: string, enum: [PENDING, TRIGGERING, SUCCEEDED, SKIPPED_GAP, SKIPPED_INACTIVE, FAILED, RETRYABLE] }
+        usage_cycle_id: { type: string }
+        attempts: { type: integer }
+        error_code: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+    PolicyStatus:
+      type: object
+      properties:
+        user_id: { type: string }
+        display_name: { type: string }
+        user_status: { type: string }
+        expires_at_ms: { type: integer, format: int64 }
+        traffic_limit_bytes: { type: integer, format: int64 }
+        expiry_action: { type: string, enum: [NONE, SUSPEND] }
+        quota_action: { type: string, enum: [NONE, SUSPEND] }
+        expiry_state: { type: string, enum: [NONE, OK, DUE] }
+        quota_state: { type: string, enum: [NONE, OK, EXCEEDED, INDETERMINATE] }
+        used_bytes: { type: integer, format: int64 }
+        cycle_id: { type: string }
+        cycle_starts_at_ms: { type: integer, format: int64 }
+        gap_count: { type: integer }
+        integrity: { type: string, enum: [COMPLETE, INCOMPLETE, UNKNOWN] }
+        last_action: { $ref: "#/components/schemas/PolicyAction" }
     SubscriptionToken:
       type: object
       properties:
