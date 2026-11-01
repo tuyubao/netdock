@@ -158,7 +158,7 @@ export function App() {
       {page === 'users' && <UsersPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'traffic' && <TrafficPage locale={locale} node={node} fail={setToast} />}
       {page === 'config' && <ConfigWithRevisions locale={locale} node={node} role={admin.role} agentManaged={!!nodeInfo?.agent_managed} fail={setToast} />}
-      {page === 'health' && <Health locale={locale} status={status} role={admin.role} agentManaged={!!nodeInfo?.agent_managed} refresh={() => { void refreshStatus() }} fail={setToast} />}
+      {page === 'health' && <Health locale={locale} status={status} node={node} role={admin.role} agentManaged={!!nodeInfo?.agent_managed} refresh={() => { void refreshStatus() }} fail={setToast} />}
       {page === 'events' && <EventsPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'diagnostics' && <DiagnosticsPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'audit' && <Audit locale={locale} fail={setToast} />}
@@ -390,23 +390,24 @@ function Config({ locale, node, role, agentManaged, fail }: { locale: Locale; no
   </>
 }
 
-function Health({ locale, status, role, agentManaged, refresh, fail }: { locale: Locale; status: import('./types').SystemStatus | null; role: Admin['role']; agentManaged: boolean; refresh: () => void; fail: (message: string) => void }) {
+function Health({ locale, status, node, role, agentManaged, refresh, fail }: { locale: Locale; status: import('./types').SystemStatus | null; node: string; role: Admin['role']; agentManaged: boolean; refresh: () => void; fail: (message: string) => void }) {
   const c = t(locale)
   const [busy, setBusy] = useState('')
   const [nodeSettings, setNodeSettings] = useState(false)
   const canWrite = role !== 'VIEWER'
   async function act(name: 'restart' | 'reconcile') {
-    if (!status?.node_id) return
+    const targetNode = node || status?.node_id
+    if (!targetNode) return
     if (name === 'restart' && !window.confirm(say(locale, '重启 Xray 会影响该节点全部连接，确定继续？', 'Restarting Xray affects every connection on this node. Continue?'))) return
     if (name === 'reconcile' && !window.confirm(say(locale, '执行全量用户对账？', 'Run a full user reconciliation?'))) return
     setBusy(name)
     try {
       if (agentManaged) {
-        if (name === 'restart') await api.remoteRestart(status.node_id)
-        else await api.remoteReconcile(status.node_id)
+        if (name === 'restart') await api.remoteRestart(targetNode)
+        else await api.remoteReconcile(targetNode)
       } else {
-        if (name === 'restart') await api.restart(status.node_id)
-        else await api.reconcile(status.node_id)
+        if (name === 'restart') await api.restart(targetNode)
+        else await api.reconcile(targetNode)
       }
       refresh()
     } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }

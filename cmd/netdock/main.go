@@ -29,7 +29,7 @@ func main() {
 		runUpgradePrepare(args[2:])
 		return
 	}
-	mode := bootstrap.ModeStandalone
+	mode := ""
 	if len(args) > 0 {
 		switch args[0] {
 		case "standalone":
@@ -54,7 +54,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	cfg.Mode = mode
+	if mode != "" {
+		cfg.Mode = mode
+	}
 
 	app, err := bootstrap.NewApp(cfg)
 	if err != nil {

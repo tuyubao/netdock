@@ -343,6 +343,7 @@ type enrollmentLimiter struct {
 	mu      sync.Mutex
 	max     int
 	window  time.Duration
+	maxKeys int
 	buckets map[string]enrollmentBucket
 }
 
@@ -352,13 +353,27 @@ type enrollmentBucket struct {
 }
 
 func newEnrollmentLimiter(max int, window time.Duration) *enrollmentLimiter {
-	return &enrollmentLimiter{max: max, window: window, buckets: map[string]enrollmentBucket{}}
+	return &enrollmentLimiter{max: max, window: window, maxKeys: 10000,
+		buckets: map[string]enrollmentBucket{}}
 }
 
 func (l *enrollmentLimiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	if len(l.buckets) >= l.maxKeys {
+		for existing, value := range l.buckets {
+			if now.Sub(value.start) >= l.window {
+				delete(l.buckets, existing)
+			}
+		}
+		if len(l.buckets) >= l.maxKeys {
+			for existing := range l.buckets {
+				delete(l.buckets, existing)
+				break
+			}
+		}
+	}
 	bucket := l.buckets[key]
 	if now.Sub(bucket.start) >= l.window {
 		l.buckets[key] = enrollmentBucket{start: now, count: 1}
