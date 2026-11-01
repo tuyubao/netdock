@@ -240,8 +240,9 @@ func writeAPITestCertificate(t *testing.T, dir, name string) {
 }
 
 type loginResult struct {
-	cookie *http.Cookie
-	csrf   string
+	cookie     *http.Cookie
+	csrf       string
+	csrfCookie *http.Cookie
 }
 
 func (e *apiEnv) login(t *testing.T) loginResult {
@@ -262,16 +263,57 @@ func (e *apiEnv) loginAs(t *testing.T, username, password string) loginResult {
 	if err := json.Unmarshal(response.Body.Bytes(), &parsed); err != nil {
 		t.Fatalf("parse login response: %v", err)
 	}
-	var sessionCookie *http.Cookie
+	var sessionCookie, csrfCookie *http.Cookie
 	for _, cookie := range response.Result().Cookies() {
-		if cookie.Name == auth.DefaultSessionCookieName {
+		switch cookie.Name {
+		case auth.DefaultSessionCookieName:
 			sessionCookie = cookie
+		case auth.DefaultSessionCookieName + "_csrf":
+			csrfCookie = cookie
 		}
 	}
 	if sessionCookie == nil || !sessionCookie.HttpOnly {
 		t.Fatalf("login did not set an HttpOnly session cookie: %v", response.Result().Cookies())
 	}
-	return loginResult{cookie: sessionCookie, csrf: parsed.CSRFToken}
+	if csrfCookie == nil || csrfCookie.HttpOnly || csrfCookie.Value != parsed.CSRFToken {
+		t.Fatalf("login did not set a readable CSRF cookie: %v", response.Result().Cookies())
+	}
+	return loginResult{cookie: sessionCookie, csrf: parsed.CSRFToken, csrfCookie: csrfCookie}
+}
+
+func TestCSRFCookieRestoresMutationCapabilityAfterReload(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	if login.csrfCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("csrf cookie SameSite = %v, want Strict", login.csrfCookie.SameSite)
+	}
+	// Simulate a reloaded tab: only cookies survive, no sessionStorage.
+	response := e.do(t, http.MethodPost, "/api/v1/runtime/reconcile",
+		[]byte(`{"node_id":"node-1"}`), login.cookie, login.csrfCookie.Value)
+	if response.Code == http.StatusForbidden || response.Code == http.StatusUnauthorized {
+		t.Fatalf("reconcile with cookie CSRF status = %d, body = %s", response.Code, response.Body.String())
+	}
+}
+
+func TestLogoutClearsSessionAndCSRFCookies(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	response := e.do(t, http.MethodPost, "/api/v1/auth/logout", nil, login.cookie, login.csrf)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("logout status = %d, body = %s", response.Code, response.Body.String())
+	}
+	cleared := map[string]bool{}
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.MaxAge < 0 {
+			cleared[cookie.Name] = true
+		}
+	}
+	if !cleared[auth.DefaultSessionCookieName] || !cleared[auth.DefaultSessionCookieName+"_csrf"] {
+		t.Fatalf("logout cookies = %v, want both session and csrf cleared", response.Result().Cookies())
+	}
+	if response := e.do(t, http.MethodGet, "/api/v1/users", nil, login.cookie, ""); response.Code != http.StatusUnauthorized {
+		t.Fatalf("session after logout status = %d, want 401", response.Code)
+	}
 }
 
 func (e *apiEnv) do(t *testing.T, method, path string, body []byte, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {

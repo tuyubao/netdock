@@ -64,6 +64,13 @@ const DefaultSessionTTL = 12 * time.Hour
 // DefaultSessionCookieName is the session cookie name.
 const DefaultSessionCookieName = "netdock_session"
 
+// csrfCookieSuffix is appended to the session cookie name. The CSRF cookie is
+// deliberately readable by the console JavaScript: the token is not a bearer
+// credential (the HttpOnly session cookie still authenticates the request) and
+// exposing it lets a reloaded tab recover CSRF state without re-login. The
+// server still stores only its hash and compares it in constant time.
+const csrfCookieSuffix = "_csrf"
+
 // NewSessionManager returns a session manager.
 func NewSessionManager(db *sql.DB, cfg SessionConfig) (*SessionManager, error) {
 	if db == nil {
@@ -201,6 +208,9 @@ func (m *SessionManager) ValidCSRF(session *Session, presented string) bool {
 // CookieName returns the session cookie name.
 func (m *SessionManager) CookieName() string { return m.cookieName }
 
+// CSRFCookieName returns the CSRF cookie name.
+func (m *SessionManager) CSRFCookieName() string { return m.cookieName + csrfCookieSuffix }
+
 // Secure reports whether session cookies are marked Secure. Production
 // composition must require it; the API refuses to start otherwise.
 func (m *SessionManager) Secure() bool { return m.secure }
@@ -218,6 +228,21 @@ func (m *SessionManager) Cookie(token string) *http.Cookie {
 	}
 }
 
+// CSRFCookie delivers the CSRF token to the console. It is not HttpOnly so
+// the same-origin console can read it; it carries no authentication power and
+// must be presented together with the HttpOnly session cookie.
+func (m *SessionManager) CSRFCookie(token string) *http.Cookie {
+	return &http.Cookie{
+		Name:     m.CSRFCookieName(),
+		Value:    token,
+		Path:     "/",
+		HttpOnly: false,
+		Secure:   m.secure,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(m.ttl.Seconds()),
+	}
+}
+
 // ClearCookie builds the cookie that removes the session.
 func (m *SessionManager) ClearCookie() *http.Cookie {
 	return &http.Cookie{
@@ -225,6 +250,19 @@ func (m *SessionManager) ClearCookie() *http.Cookie {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   m.secure,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	}
+}
+
+// ClearCSRFCookie builds the cookie that removes the CSRF token.
+func (m *SessionManager) ClearCSRFCookie() *http.Cookie {
+	return &http.Cookie{
+		Name:     m.CSRFCookieName(),
+		Value:    "",
+		Path:     "/",
+		HttpOnly: false,
 		Secure:   m.secure,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,

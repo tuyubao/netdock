@@ -240,6 +240,7 @@ func (s *server) login(c *gin.Context) {
 		return
 	}
 	http.SetCookie(c.Writer, s.cfg.Sessions.Cookie(token))
+	http.SetCookie(c.Writer, s.cfg.Sessions.CSRFCookie(csrf))
 	s.audit(c, admin, audit.OutcomeSuccess, "admin.login", "admin", admin.ID, map[string]any{
 		"username": admin.Username, "admin_id": admin.ID, "session_id": session.ID,
 	})
@@ -254,11 +255,14 @@ func (s *server) login(c *gin.Context) {
 func (s *server) logout(c *gin.Context) {
 	session, _ := auth.SessionFrom(c)
 	token, _ := c.Cookie(s.cfg.Sessions.CookieName())
+	// Clear browser state even when the database is unavailable, so the
+	// console cannot keep sending a token the server failed to revoke.
+	http.SetCookie(c.Writer, s.cfg.Sessions.ClearCookie())
+	http.SetCookie(c.Writer, s.cfg.Sessions.ClearCSRFCookie())
 	if err := s.cfg.Sessions.Revoke(c.Request.Context(), token); err != nil {
 		mapError(c, err)
 		return
 	}
-	http.SetCookie(c.Writer, s.cfg.Sessions.ClearCookie())
 	s.audit(c, nil, audit.OutcomeSuccess, "admin.logout", "admin", sessionAdminID(session), map[string]any{
 		"session_id": sessionID(session),
 	})

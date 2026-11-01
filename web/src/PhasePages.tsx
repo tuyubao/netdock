@@ -1,35 +1,374 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
 import { Activity, ArrowDown, ArrowUp, Download, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import { api } from './api'
+import { errorText, say } from './i18n'
 import type { Admin, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, Revision, SystemStatus, TrafficEntry, TrafficPoint } from './types'
 
-const say=(l:Locale,zh:string,en:string)=>l==='zh-CN'?zh:en
-const err=(e:unknown)=>e instanceof Error?e.message:String(e)
-const bytes=(n:number)=>n<1024?`${n} B`:n<1048576?`${(n/1024).toFixed(1)} KiB`:n<1073741824?`${(n/1048576).toFixed(1)} MiB`:`${(n/1073741824).toFixed(2)} GiB`
+const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(2)} GiB`
 
-export function OverviewPage({locale,status,node,fail}:{locale:Locale;status:SystemStatus|null;node:string;fail:(s:string)=>void}){
- const [inbounds,setInbounds]=useState<Inbound[]>([]),[users,setUsers]=useState<ManagedUser[]>([]),[revisions,setRevisions]=useState<Revision[]>([])
- useEffect(()=>{Promise.all([api.inbounds(),api.users(node),api.revisions(node)]).then(([a,b,c])=>{setInbounds(a.inbounds);setUsers(b.users);setRevisions(c.revisions)}).catch(e=>fail(err(e)))},[node,fail])
- const active=revisions.find(r=>r.state==='ACTIVE'),healthy=!!status?.readiness.ready&&!!status.core.running
- return <><Header title={say(locale,'概述','Overview')} sub={say(locale,'Xray 与 NetDock 的实时管理概览。','Live management overview for Xray and NetDock.')}/><div className="metric-grid"><Metric icon={<Server/>} label={say(locale,'入站','Inbounds')} value={String(inbounds.length)} detail={`${inbounds.filter(x=>x.enabled).length} enabled`}/><Metric icon={<UserRound/>} label={say(locale,'用户','Users')} value={String(users.length)} detail={`${users.filter(x=>x.status==='ACTIVE').length} active`}/><Metric icon={<ShieldCheck/>} label={say(locale,'系统状态','System status')} value={healthy?'Healthy':'Degraded'} detail={status?.readiness.reason||`generation ${status?.observed_generation??'—'}`}/><Metric icon={<RotateCcw/>} label={say(locale,'活动版本','Active revision')} value={active?`#${active.generation}`:'—'} detail={active?.content_sha256.slice(0,12)||say(locale,'暂无发布','No release')}/></div><div className="overview-grid"><section className="panel summary-panel"><h2>{say(locale,'同步状态','Synchronization')}</h2><div className="generation"><span>Desired<strong>{status?.desired_generation??'—'}</strong></span><i/><span>Observed<strong>{status?.observed_generation??'—'}</strong></span></div><p>{status?.desired_generation===status?.observed_generation?say(locale,'期望状态与运行状态一致。','Desired and observed generations match.'):say(locale,'运行状态尚未追上期望状态。','Runtime has not reached desired state.')}</p></section><section className="panel summary-panel"><h2>{say(locale,'最近版本','Recent revisions')}</h2>{revisions.slice(0,4).map(r=><div className="summary-row" key={r.id}><span className={`status-dot ${r.state==='ACTIVE'?'':'muted'}`}/><strong>Generation {r.generation}</strong><span>{r.kind}</span><small>{new Date(r.created_at_ms).toLocaleString()}</small></div>)}</section></div></>
+export function OverviewPage({ locale, status, node, fail }: { locale: Locale; status: SystemStatus | null; node: string; fail: (message: string) => void }) {
+  const [inbounds, setInbounds] = useState<Inbound[]>([])
+  const [users, setUsers] = useState<ManagedUser[]>([])
+  const [revisions, setRevisions] = useState<Revision[]>([])
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState('')
+  const load = useCallback(() => {
+    if (!node) { setBusy(false); return }
+    setBusy(true); setError('')
+    Promise.all([api.inbounds(), api.users(node), api.revisions(node)])
+      .then(([a, b, c]) => { setInbounds(a.inbounds); setUsers(b.users); setRevisions(c.revisions) })
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setBusy(false))
+  }, [node, fail, locale])
+  useEffect(load, [load])
+  const active = revisions.find((revision) => revision.state === 'ACTIVE')
+  const healthy = !!status?.readiness.ready && !!status.core.running
+  return <>
+    <Header title={say(locale, '概述', 'Overview')} sub={say(locale, 'Xray 与 NetDock 的实时管理概览。', 'Live management overview for Xray and NetDock.')}
+      action={<button className="table-button" onClick={load} disabled={busy}><RefreshCw size={15} className={busy ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>} />
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    <div className="metric-grid">
+      <Metric icon={<Server />} label={say(locale, '入站', 'Inbounds')} value={busy ? '—' : String(inbounds.length)} detail={say(locale, `${inbounds.filter((item) => item.enabled).length} 个已启用`, `${inbounds.filter((item) => item.enabled).length} enabled`)} />
+      <Metric icon={<UserRound />} label={say(locale, '用户', 'Users')} value={busy ? '—' : String(users.length)} detail={say(locale, `${users.filter((item) => item.status === 'ACTIVE').length} 个 ACTIVE`, `${users.filter((item) => item.status === 'ACTIVE').length} active`)} />
+      <Metric icon={<ShieldCheck />} label={say(locale, '就绪状态', 'Readiness')} value={status ? (healthy ? say(locale, '健康', 'Healthy') : say(locale, '异常', 'Degraded')) : '—'} detail={status?.readiness.reason || say(locale, `Observed generation ${status?.observed_generation ?? '—'}`, `Observed generation ${status?.observed_generation ?? '—'}`)} />
+      <Metric icon={<RotateCcw />} label={say(locale, '活动版本', 'Active revision')} value={active ? `#${active.generation}` : '—'} detail={active?.content_sha256.slice(0, 12) || say(locale, '暂无发布', 'No release')} />
+    </div>
+    <div className="overview-grid">
+      <section className="panel summary-panel">
+        <h2>{say(locale, '同步状态', 'Synchronization')}</h2>
+        <div className="generation"><span>Desired<strong>{status?.desired_generation ?? '—'}</strong></span><i /><span>Observed<strong>{status?.observed_generation ?? '—'}</strong></span></div>
+        <p>{status && status.desired_generation === status.observed_generation ? say(locale, '期望状态与已观察状态一致。', 'Desired and observed generation match.') : say(locale, '运行状态尚未追上期望状态。', 'Runtime has not reached the desired state.')}</p>
+        <div className="summary-facts">
+          <span>{say(locale, '核心版本', 'Core version')}<strong>{status?.core.version || '—'}</strong></span>
+          <span>{say(locale, '流量缺口', 'Traffic gaps')}<strong>{status?.traffic.open_gaps ?? '—'}</strong></span>
+          <span>{say(locale, 'Worker', 'Workers')}<strong>{status ? `${status.workers.filter((worker) => worker.healthy).length}/${status.workers.length}` : '—'}</strong></span>
+        </div>
+      </section>
+      <section className="panel summary-panel">
+        <h2>{say(locale, '最近版本', 'Recent revisions')}</h2>
+        {busy && <div className="inline-loading"><RefreshCw className="spin" size={15} />{say(locale, '加载中…', 'Loading…')}</div>}
+        {!busy && revisions.length === 0 && <div className="empty compact">{say(locale, '暂无 Revision。', 'No revisions yet.')}</div>}
+        {revisions.slice(0, 4).map((revision) => <div className="summary-row" key={revision.id}>
+          <span className={`status-dot ${revision.state === 'ACTIVE' ? '' : 'muted'}`} />
+          <strong>Generation {revision.generation}</strong><span>{revision.kind}</span><small>{new Date(revision.created_at_ms).toLocaleString()}</small>
+        </div>)}
+      </section>
+    </div>
+  </>
 }
 
-export function UsersPage({locale,node,role,fail}:{locale:Locale;node:string;role:Admin['role'];fail:(s:string)=>void}){
- const [items,setItems]=useState<ManagedUser[]>([]),[inbounds,setInbounds]=useState<Inbound[]>([]),[runtime,setRuntime]=useState(true),[reason,setReason]=useState(''),[form,setForm]=useState(false),[busy,setBusy]=useState('')
- const load=useCallback(()=>Promise.all([api.users(node),api.inbounds()]).then(([u,i])=>{setItems(u.users);setRuntime(u.runtime_available);setReason(u.readiness_reason);setInbounds(i.inbounds)}).catch(e=>fail(err(e))),[node,fail]);useEffect(()=>{load()},[load])
- async function action(user:ManagedUser,name:'suspend'|'resume'|'revoke'|'rotate'){let body:unknown;if(name==='rotate'){const secret=prompt(say(locale,'输入新凭据','Enter new credential'));if(!secret)return;body={secret}}if(name==='revoke')body={mode:'REJECT_NEW'};setBusy(user.id+name);try{await api.userAction(user.id,name,body);await load()}catch(e){fail(err(e))}finally{setBusy('')}}
- return <><Header title={say(locale,'用户管理','User management')} sub={say(locale,'管理期望凭据状态，并查看权威运行态同步结果。','Manage desired credentials and authoritative runtime synchronization.')} action={role!=='VIEWER'?<button className="primary" onClick={()=>setForm(true)}><Plus size={17}/>{say(locale,'添加用户','Add user')}</button>:undefined}/>{!runtime&&<div className="inline-warning">{say(locale,'运行态不可用：','Runtime unavailable: ')}{reason}</div>}<section className="panel"><div className="table-wrap"><table><thead><tr><th>{say(locale,'用户','User')}</th><th>{say(locale,'状态','Status')}</th><th>{say(locale,'入站 / 协议','Inbound / Protocol')}</th><th>{say(locale,'同步','Sync')}</th><th>{say(locale,'验证','Verification')}</th><th/></tr></thead><tbody>{items.map(u=>{const c=u.credentials[0];return <tr key={u.id}><td><strong>{u.display_name}</strong><small>{u.id}</small></td><td><Badge value={u.status}/></td><td>{c?<><strong>{inbounds.find(i=>i.id===c.inbound_id)?.tag||c.inbound_id}</strong><small>{c.protocol}</small></>:'—'}</td><td><Badge value={c?.sync_state||'UNKNOWN'}/></td><td>{c?.credential_verified||'UNKNOWN'}</td><td className="row-actions">{role!=='VIEWER'&&<>{u.status==='ACTIVE'?<button disabled={!!busy} onClick={()=>action(u,'suspend')}>{say(locale,'暂停','Suspend')}</button>:<button disabled={!!busy} onClick={()=>action(u,'resume')}>{say(locale,'恢复','Resume')}</button>}<button disabled={!!busy} onClick={()=>action(u,'rotate')}>{say(locale,'轮换','Rotate')}</button><button className="danger" disabled={!!busy} onClick={()=>action(u,'revoke')}>{say(locale,'撤销','Revoke')}</button></>}</td></tr>})}</tbody></table>{!items.length&&<Empty locale={locale}/>}</div></section>{form&&<UserForm locale={locale} node={node} inbounds={inbounds} close={()=>setForm(false)} saved={()=>{setForm(false);load()}} fail={fail}/>}</>
+export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
+  const [items, setItems] = useState<ManagedUser[]>([])
+  const [inbounds, setInbounds] = useState<Inbound[]>([])
+  const [runtime, setRuntime] = useState(true)
+  const [reason, setReason] = useState('')
+  const [form, setForm] = useState(false)
+  const [busy, setBusy] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const canWrite = role !== 'VIEWER'
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    Promise.all([api.users(node), api.inbounds()])
+      .then(([u, i]) => { setItems(u.users); setRuntime(u.runtime_available); setReason(u.readiness_reason); setInbounds(i.inbounds) })
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [node, fail, locale])
+  useEffect(load, [load])
+
+  async function action(user: ManagedUser, name: 'suspend' | 'resume' | 'revoke' | 'rotate') {
+    let body: unknown
+    if (name === 'rotate') {
+      const secret = window.prompt(say(locale, '输入新的用户凭据（不会回显）。', 'Enter the new user credential (not echoed).'))
+      if (!secret) return
+      body = { secret }
+    }
+    if (name === 'revoke' && !window.confirm(say(locale, `撤销 ${user.display_name} 的新连接权限？`, `Revoke new connections for ${user.display_name}?`))) return
+    setBusy(user.id + name)
+    try { await api.userAction(user.id, name, body); await load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+
+  return <>
+    <Header title={say(locale, '用户管理', 'User management')} sub={say(locale, '管理期望凭据状态，并查看权威运行态同步结果。操作是异步的，完成前不会标记为成功。', 'Manage desired credentials and inspect authoritative runtime synchronization. Mutations are asynchronous and never reported complete early.')}
+      action={canWrite ? <button className="primary" disabled={inbounds.length === 0} title={inbounds.length === 0 ? say(locale, '请先创建入站', 'Create an inbound first') : undefined} onClick={() => setForm(true)}><Plus size={17} />{say(locale, '添加用户', 'Add user')}</button> : undefined} />
+    {!canWrite && <div className="read-only-note">{say(locale, '只读角色不能创建、暂停、恢复、轮换或撤销用户。', 'A viewer cannot create, suspend, resume, rotate or revoke users.')}</div>}
+    {!runtime && <div className="inline-warning">{say(locale, '权威运行状态不可用：', 'Authoritative runtime unavailable: ')}{reason || say(locale, '未提供原因', 'no reason provided')}</div>}
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    <section className="panel">
+      <div className="table-wrap"><table>
+        <thead><tr><th>{say(locale, '用户', 'User')}</th><th>{say(locale, '状态', 'Status')}</th><th>{say(locale, '入站 / 凭据', 'Inbound / credentials')}</th><th>{say(locale, '同步', 'Sync')}</th><th>{say(locale, '验证', 'Verification')}</th><th /></tr></thead>
+        <tbody>
+          {loading ? <LoadingRow colSpan={6} locale={locale} /> : items.map((user) => <tr key={user.id}>
+            <td><strong>{user.display_name}</strong><small className="mono">{user.id}</small></td>
+            <td><Badge value={user.status} /></td>
+            <td>{user.credentials.length === 0 ? '—' : <ul className="cred-list">{user.credentials.map((credential) => <li key={credential.id}>
+              <strong>{inbounds.find((inbound) => inbound.id === credential.inbound_id)?.tag || credential.inbound_id}</strong>
+              <small>{credential.protocol} · {credential.desired_present ? say(locale, '期望存在', 'desired present') : say(locale, '期望移除', 'desired absent')}</small>
+            </li>)}</ul>}</td>
+            <td>{user.credentials.length === 0 ? '—' : user.credentials.map((credential) => <div key={credential.id}><Badge value={credential.sync_state} /></div>)}</td>
+            <td>{user.credentials.length === 0 ? '—' : user.credentials.map((credential) => <div key={credential.id}><Badge value={credential.credential_verified} /></div>)}</td>
+            <td className="row-actions">{canWrite && user.credentials.length > 0 && <>{user.status === 'ACTIVE'
+              ? <button disabled={!!busy} onClick={() => { void action(user, 'suspend') }}>{say(locale, '暂停', 'Suspend')}</button>
+              : <button disabled={!!busy} onClick={() => { void action(user, 'resume') }}>{say(locale, '恢复', 'Resume')}</button>}
+              <button disabled={!!busy} onClick={() => { void action(user, 'rotate') }}>{say(locale, '轮换', 'Rotate')}</button>
+              <button className="danger" disabled={!!busy || user.status === 'REVOKED'} onClick={() => { void action(user, 'revoke') }}>{say(locale, '撤销', 'Revoke')}</button>
+            </>}</td>
+          </tr>)}
+        </tbody>
+      </table>{!loading && !items.length && <div className="empty">{say(locale, '暂无用户。', 'No users yet.')}</div>}</div>
+    </section>
+    {form && <UserForm locale={locale} node={node} inbounds={inbounds} close={() => setForm(false)} saved={() => { setForm(false); load() }} fail={fail} />}
+  </>
 }
 
-function UserForm({locale,node,inbounds,close,saved,fail}:{locale:Locale;node:string;inbounds:Inbound[];close:()=>void;saved:()=>void;fail:(s:string)=>void}){const [name,setName]=useState(''),[inbound,setInbound]=useState(inbounds[0]?.id||''),[secret,setSecret]=useState(''),[busy,setBusy]=useState(false);const selected=inbounds.find(i=>i.id===inbound);async function submit(e:FormEvent){e.preventDefault();setBusy(true);try{await api.createUser({node_id:node,inbound_id:inbound,display_name:name,protocol:selected?.protocol||'TROJAN',secret});saved()}catch(e){fail(err(e))}finally{setBusy(false)}}return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}><header><h2>{say(locale,'添加用户','Add user')}</h2><button type="button" onClick={close}><X/></button></header><div className="form-stack"><label>{say(locale,'显示名称','Display name')}<input required value={name} onChange={e=>setName(e.target.value)}/></label><label>{say(locale,'入站','Inbound')}<select required value={inbound} onChange={e=>setInbound(e.target.value)}>{inbounds.map(i=><option value={i.id} key={i.id}>{i.tag} · {i.protocol}</option>)}</select></label><label>{say(locale,'凭据','Credential')}<input required type="password" value={secret} onChange={e=>setSecret(e.target.value)}/></label></div><footer><button type="button" onClick={close}>{say(locale,'取消','Cancel')}</button><button className="primary" disabled={busy}>{say(locale,'保存','Save')}</button></footer></form></div>}
+function UserForm({ locale, node, inbounds, close, saved, fail }: { locale: Locale; node: string; inbounds: Inbound[]; close: () => void; saved: () => void; fail: (message: string) => void }) {
+  const [name, setName] = useState('')
+  const [inbound, setInbound] = useState(inbounds[0]?.id ?? '')
+  const [secret, setSecret] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const selected = inbounds.find((item) => item.id === inbound)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    setBusy(true); setError('')
+    try {
+      await api.createUser({ ...(node ? { node_id: node } : {}), inbound_id: inbound, display_name: name.trim(), protocol: selected?.protocol ?? 'TROJAN', secret })
+      saved()
+    } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy(false) }
+  }
+  return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}>
+    <header><h2>{say(locale, '添加用户', 'Add user')}</h2><button type="button" onClick={close}><X /></button></header>
+    <div className="form-stack">
+      <label>{say(locale, '显示名称', 'Display name')}<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
+      <label>{say(locale, '入站', 'Inbound')}<select required value={inbound} onChange={(event) => setInbound(event.target.value)}>{inbounds.map((item) => <option value={item.id} key={item.id}>{item.tag} · {item.protocol}</option>)}</select></label>
+      <label>{say(locale, '凭据', 'Credential')}<input required type="password" autoComplete="new-password" value={secret} onChange={(event) => setSecret(event.target.value)} /></label>
+      {error && <div className="form-error" role="alert">{error}</div>}
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存', 'Save')}</button></footer>
+  </form></div>
+}
 
-export function TrafficPage({locale,node,fail}:{locale:Locale;node:string;fail:(s:string)=>void}){const [points,setPoints]=useState<TrafficPoint[]>([]),[ranking,setRanking]=useState<TrafficEntry[]>([]),[integrity,setIntegrity]=useState('UNKNOWN'),[range,setRange]=useState(24);const until=Date.now(),since=until-range*3600000;useEffect(()=>{Promise.all([api.trafficSeries(node,since,until),api.trafficRanking(node,since,until)]).then(([s,r])=>{setPoints(s.points||[]);setRanking(r.entries||[]);setIntegrity(s.integrity)}).catch(e=>fail(err(e)))},[node,range,fail]);const max=Math.max(1,...points.map(p=>p.uplink_bytes+p.downlink_bytes));return <><Header title={say(locale,'流量分析','Traffic analytics')} sub={say(locale,'仅展示持久化账本数据；缺口不会被估算为零。','Ledgered traffic only; gaps are never estimated as zero.')} action={<div className="head-actions"><select value={range} onChange={e=>setRange(Number(e.target.value))}><option value={24}>24 hours</option><option value={168}>7 days</option><option value={720}>30 days</option></select><a className="button-link" href={api.trafficExportURL(node,since,until)}><Download size={16}/>{say(locale,'导出 CSV','Export CSV')}</a></div>}/><div className="integrity-strip"><span>{say(locale,'账本完整性','Ledger integrity')}</span><Badge value={integrity}/></div><section className="panel chart-panel"><h2>{say(locale,'上下行流量','Uplink and downlink')}</h2><div className="chart-legend"><span><i className="up"/>Uplink</span><span><i className="down"/>Downlink</span></div><svg className="traffic-chart" viewBox="0 0 900 260" preserveAspectRatio="none">{points.map((p,i)=>{const w=860/Math.max(points.length,1),up=p.uplink_bytes/max*210,down=p.downlink_bytes/max*210;return <g key={p.bucket_start_ms}><rect x={20+i*w} y={235-up} width={Math.max(2,w*.32)} height={up} className="bar-up"/><rect x={20+i*w+w*.34} y={235-down} width={Math.max(2,w*.32)} height={down} className="bar-down"/></g>})}<line x1="15" y1="235" x2="885" y2="235"/></svg>{!points.length&&<Empty locale={locale}/>}</section><section className="panel"><div className="section-title"><h2>{say(locale,'用户排行','User ranking')}</h2></div><table><thead><tr><th>#</th><th>{say(locale,'用户','User')}</th><th><ArrowUp size={14}/> Uplink</th><th><ArrowDown size={14}/> Downlink</th><th>Total</th></tr></thead><tbody>{ranking.map((r,i)=><tr key={r.user_id}><td>{i+1}</td><td><strong>{r.display_name}</strong><small>{r.user_id}</small></td><td>{bytes(r.uplink_bytes)}</td><td>{bytes(r.downlink_bytes)}</td><td><strong>{bytes(r.total_bytes)}</strong></td></tr>)}</tbody></table></section></>}
+export function TrafficPage({ locale, node, fail }: { locale: Locale; node: string; fail: (message: string) => void }) {
+  const [points, setPoints] = useState<TrafficPoint[]>([])
+  const [ranking, setRanking] = useState<TrafficEntry[]>([])
+  const [integrity, setIntegrity] = useState('UNKNOWN')
+  const [gaps, setGaps] = useState<number>(0)
+  const [range, setRange] = useState(24)
+  const [refresh, setRefresh] = useState(0)
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState('')
+  const window = useMemo(() => { const until = Date.now(); return { until, since: until - range * 3600000 } }, [range, refresh])
+  const load = useCallback(() => {
+    if (!node) { setBusy(false); return }
+    setBusy(true); setError('')
+    Promise.all([api.trafficSeries(node, window.since, window.until), api.trafficRanking(node, window.since, window.until)])
+      .then(([series, rank]) => { setPoints(series.points ?? []); setRanking(rank.entries ?? []); setIntegrity(series.integrity ?? 'UNKNOWN'); setGaps(series.gaps?.length ?? 0) })
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setBusy(false))
+  }, [node, window, fail, locale])
+  useEffect(load, [load])
+  const max = Math.max(1, ...points.map((point) => point.uplink_bytes + point.downlink_bytes))
+  return <>
+    <Header title={say(locale, '流量分析', 'Traffic analytics')} sub={say(locale, '只展示 append-only 账本数据；缺口不会被估算或补零。', 'Ledgered traffic only; gaps are never estimated or filled with zero.')}
+      action={<div className="head-actions">
+        <select value={range} onChange={(event) => setRange(Number(event.target.value))}><option value={24}>{say(locale, '24 小时', '24 hours')}</option><option value={168}>{say(locale, '7 天', '7 days')}</option><option value={720}>{say(locale, '30 天', '30 days')}</option></select>
+        <button className="table-button" onClick={() => { setRefresh((value) => value + 1) }} disabled={busy}><RefreshCw size={15} className={busy ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>
+        <a className={`button-link ${node ? '' : 'disabled'}`} href={node ? api.trafficExportURL(node, window.since, window.until) : undefined}><Download size={16} />{say(locale, '导出 CSV', 'Export CSV')}</a>
+      </div>} />
+    {!node && <div className="inline-warning">{say(locale, '正在等待节点标识…', 'Waiting for the node identifier…')}</div>}
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    <div className="integrity-strip"><span>{say(locale, '账本完整性', 'Ledger integrity')}<Badge value={integrity} /></span><small>{say(locale, `重叠 epoch 的缺口：${gaps}`, `Gaps overlapping the window: ${gaps}`)}</small></div>
+    <section className="panel chart-panel">
+      <h2>{say(locale, '上下行流量', 'Uplink and downlink')}</h2>
+      <div className="chart-legend"><span><i className="up" />Uplink</span><span><i className="down" />Downlink</span></div>
+      <svg className="traffic-chart" viewBox="0 0 900 260" preserveAspectRatio="none">
+        {points.map((point, index) => {
+          const width = 860 / Math.max(points.length, 1)
+          const up = point.uplink_bytes / max * 210
+          const down = point.downlink_bytes / max * 210
+          return <g key={point.bucket_start_ms}><title>{new Date(point.bucket_start_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')} · ↑ {bytes(point.uplink_bytes)} ↓ {bytes(point.downlink_bytes)}</title>
+            <rect x={20 + index * width} y={235 - up} width={Math.max(2, width * 0.32)} height={up} className="bar-up" />
+            <rect x={20 + index * width + width * 0.34} y={235 - down} width={Math.max(2, width * 0.32)} height={down} className="bar-down" />
+          </g>
+        })}
+        <line x1="15" y1="235" x2="885" y2="235" />
+      </svg>
+      {busy && <div className="inline-loading"><RefreshCw className="spin" size={15} />{say(locale, '加载中…', 'Loading…')}</div>}
+      {!busy && !points.length && <div className="empty">{say(locale, '该时间范围内没有账本数据。', 'No ledger data in this window.')}</div>}
+    </section>
+    <section className="panel">
+      <div className="section-title"><h2>{say(locale, '用户排行', 'User ranking')}</h2><p>{say(locale, '按用户聚合；未观察到的流量不参与估算。', 'Aggregated per user; unobserved traffic is never estimated.')}</p></div>
+      <table>
+        <thead><tr><th>#</th><th>{say(locale, '用户', 'User')}</th><th><ArrowUp size={14} /> Uplink</th><th><ArrowDown size={14} /> Downlink</th><th>Total</th></tr></thead>
+        <tbody>{busy ? <LoadingRow colSpan={5} locale={locale} /> : ranking.map((entry, index) => <tr key={entry.user_id}>
+          <td>{index + 1}</td><td><strong>{entry.display_name}</strong><small className="mono">{entry.user_id}</small></td>
+          <td>{bytes(entry.uplink_bytes)}</td><td>{bytes(entry.downlink_bytes)}</td><td><strong>{bytes(entry.total_bytes)}</strong></td>
+        </tr>)}</tbody>
+      </table>
+      {!busy && !ranking.length && <div className="empty">{say(locale, '该时间范围内没有用户流量。', 'No user traffic in this window.')}</div>}
+    </section>
+  </>
+}
 
-export function RevisionPanel({locale,node,role,fail}:{locale:Locale;node:string;role:Admin['role'];fail:(s:string)=>void}){const [items,setItems]=useState<Revision[]>([]),[deployments,setDeployments]=useState<Deployment[]>([]),[busy,setBusy]=useState('');const load=useCallback(()=>Promise.all([api.revisions(node),api.deployments(node)]).then(([r,d])=>{setItems(r.revisions);setDeployments(d.deployments)}).catch(e=>fail(err(e))),[node,fail]);useEffect(()=>{load()},[load]);const active=items.find(r=>r.state==='ACTIVE');async function rollback(r:Revision){if(!confirm(say(locale,`回滚到 Generation ${r.generation}？`,`Roll back to generation ${r.generation}?`)))return;setBusy(r.id);try{await api.rollback(node,r.id,active?.content_sha256||'');load()}catch(e){fail(err(e))}finally{setBusy('')}}return <><section className="panel"><div className="section-title"><div><h2>{say(locale,'配置版本','Configuration revisions')}</h2><p>{say(locale,'不可变发布版本与受控回滚。','Immutable releases and controlled rollback.')}</p></div></div><table><thead><tr><th>Generation</th><th>Kind</th><th>State</th><th>SHA-256</th><th>Created</th><th/></tr></thead><tbody>{items.map(r=><tr key={r.id}><td><strong>#{r.generation}</strong><small>{r.id}</small></td><td>{r.kind}</td><td><Badge value={r.state}/></td><td className="mono">{r.content_sha256.slice(0,16)}…</td><td>{new Date(r.created_at_ms).toLocaleString()}</td><td>{role!=='VIEWER'&&r.kind==='RELEASE'&&r.state!=='ACTIVE'&&<button className="table-button" disabled={!!busy} onClick={()=>rollback(r)}><RotateCcw size={15}/>{say(locale,'回滚','Rollback')}</button>}</td></tr>)}</tbody></table></section><section className="panel"><div className="section-title"><h2>{say(locale,'发布记录','Deployments')}</h2></div><table><thead><tr><th>ID</th><th>Revision</th><th>State</th><th>Started</th><th>Error</th></tr></thead><tbody>{deployments.map(d=><tr key={d.id}><td className="mono">{d.id}</td><td className="mono">{d.candidate_revision_id}</td><td><Badge value={d.state}/></td><td>{new Date(d.started_at_ms).toLocaleString()}</td><td>{d.error_code||'—'}</td></tr>)}</tbody></table></section></>}
-export function AdminsPage({locale,current,fail}:{locale:Locale;current:Admin;fail:(s:string)=>void}){const [items,setItems]=useState<ManagedAdmin[]>([]),[form,setForm]=useState(false);const load=useCallback(()=>api.admins().then(r=>setItems(r.admins)).catch(e=>fail(err(e))),[fail]);useEffect(()=>{void load()},[load]);async function role(a:ManagedAdmin,v:string){try{await api.updateAdminRole(a.id,v);load()}catch(e){fail(err(e))}}async function remove(a:ManagedAdmin){if(!confirm(say(locale,`删除管理员 ${a.username}？`,`Delete administrator ${a.username}?`)))return;try{await api.deleteAdmin(a.id);load()}catch(e){fail(err(e))}}return <><Header title={say(locale,'管理员与角色','Administrators & roles')} sub={say(locale,'OWNER 管理账户；角色变更立即作用于现有会话。','OWNER-managed accounts; role changes affect active sessions immediately.')} action={<button className="primary" onClick={()=>setForm(true)}><Plus size={17}/>{say(locale,'添加管理员','Add administrator')}</button>}/><section className="panel"><table><thead><tr><th>{say(locale,'管理员','Administrator')}</th><th>{say(locale,'角色','Role')}</th><th>{say(locale,'状态','Status')}</th><th>Created</th><th/></tr></thead><tbody>{items.map(a=><tr key={a.id}><td><strong>{a.username}</strong><small>{a.id}{a.id===current.id?' · You':''}</small></td><td><select className="role-select" disabled={a.id===current.id} value={a.role} onChange={e=>role(a,e.target.value)}><option>OWNER</option><option>ADMIN</option><option>VIEWER</option></select></td><td><Badge value={a.disabled?'DISABLED':'ACTIVE'}/></td><td>{new Date(a.created_at_ms).toLocaleString()}</td><td>{a.id!==current.id&&<button className="icon-danger" onClick={()=>remove(a)}><Trash2 size={16}/></button>}</td></tr>)}</tbody></table></section>{form&&<AdminForm locale={locale} close={()=>setForm(false)} saved={()=>{setForm(false);load()}} fail={fail}/>}</>}
-function AdminForm({locale,close,saved,fail}:{locale:Locale;close:()=>void;saved:()=>void;fail:(s:string)=>void}){const [username,setUsername]=useState(''),[password,setPassword]=useState(''),[role,setRole]=useState('ADMIN'),[busy,setBusy]=useState(false);async function submit(e:FormEvent){e.preventDefault();setBusy(true);try{await api.createAdmin({username,password,role});saved()}catch(e){fail(err(e))}finally{setBusy(false)}}return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}><header><h2>{say(locale,'添加管理员','Add administrator')}</h2><button type="button" onClick={close}><X/></button></header><div className="form-stack"><label>Username<input required value={username} onChange={e=>setUsername(e.target.value)}/></label><label>Password<input required minLength={12} type="password" value={password} onChange={e=>setPassword(e.target.value)}/></label><label>Role<select value={role} onChange={e=>setRole(e.target.value)}><option>ADMIN</option><option>VIEWER</option><option>OWNER</option></select></label></div><footer><button type="button" onClick={close}>Cancel</button><button className="primary" disabled={busy}>Save</button></footer></form></div>}
+export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
+  const [items, setItems] = useState<Revision[]>([])
+  const [deployments, setDeployments] = useState<Deployment[]>([])
+  const [busy, setBusy] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [result, setResult] = useState('')
+  const canWrite = role !== 'VIEWER'
+  const load = useCallback(() => {
+    if (!node) { setLoading(false); return }
+    setLoading(true); setError('')
+    Promise.all([api.revisions(node), api.deployments(node)])
+      .then(([r, d]) => { setItems(r.revisions); setDeployments(d.deployments) })
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [node, fail, locale])
+  useEffect(load, [load])
+  const active = items.find((revision) => revision.state === 'ACTIVE')
 
-function Header({title,sub,action}:{title:string;sub:string;action?:React.ReactNode}){return <div className="page-head"><div><div className="eyebrow">NetDock / {title}</div><h1>{title}</h1><p>{sub}</p></div>{action}</div>}
-function Metric({icon,label,value,detail}:{icon:React.ReactNode;label:string;value:string;detail:string}){return <section className="metric"><span>{icon}</span><div><small>{label}</small><strong>{value}</strong><p>{detail}</p></div></section>}
-function Badge({value}:{value:string}){const good=['ACTIVE','IN_SYNC','HEALTHY','COMPLETE','COMPLETED','SUCCEEDED'].includes(value);const bad=['FAILED','DEGRADED','REVOKED','DISABLED'].includes(value);return <span className={`badge ${good?'good':bad?'bad':'neutral'}`}>{value}</span>}
-function Empty({locale}:{locale:Locale}){return <div className="empty">{say(locale,'暂无数据','No data')}</div>}
+  async function deploy() {
+    if (!window.confirm(say(locale, '发布当前期望状态？该操作会校验配置、受控重启 Xray 并执行健康检查。', 'Publish the current desired state? This validates the configuration, restarts Xray in a controlled way and runs health checks.'))) return
+    setBusy('deploy'); setResult('')
+    try {
+      const deployment = await api.deploy(node, active?.content_sha256 ?? '')
+      setResult(say(locale, `发布结果：${deployment.state}`, `Deployment result: ${deployment.state}`))
+      load()
+    } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+
+  async function rollback(revision: Revision) {
+    if (!window.confirm(say(locale, `回滚到 Generation ${revision.generation}？这会创建一个新的受控发布。`, `Roll back to generation ${revision.generation}? This creates a new controlled deployment.`))) return
+    setBusy(revision.id); setResult('')
+    try {
+      const deployment = await api.rollback(node, revision.id, active?.content_sha256 ?? '')
+      setResult(say(locale, `回滚结果：${deployment.state}`, `Rollback result: ${deployment.state}`))
+      load()
+    } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+
+  return <>
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    <section className="panel">
+      <div className="section-title">
+        <div><h2>{say(locale, '配置版本', 'Configuration revisions')}</h2><p>{say(locale, '不可变 Revision、受控发布与回滚。发布从当前 desired state 渲染，不使用原始草稿。', 'Immutable revisions, controlled deployments and rollback. Publishing renders the current desired state, not the raw draft.')}</p></div>
+        {canWrite && <div className="head-actions"><button className="table-button" onClick={load} disabled={!!busy}><RefreshCw size={15} className={busy === 'load' ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>
+          <button className="primary" disabled={!!busy || !node} onClick={() => { void deploy() }}>{busy === 'deploy' ? <RefreshCw className="spin" size={16} /> : <RotateCcw size={16} />}{say(locale, '发布', 'Publish')}</button></div>}
+      </div>
+      {result && <div className="save-note">{result}</div>}
+      <table>
+        <thead><tr><th>Generation</th><th>{say(locale, '类型', 'Kind')}</th><th>{say(locale, '状态', 'State')}</th><th>SHA-256</th><th>{say(locale, '创建时间', 'Created')}</th><th /></tr></thead>
+        <tbody>{loading ? <LoadingRow colSpan={6} locale={locale} /> : items.map((revision) => <tr key={revision.id}>
+          <td><strong>#{revision.generation}</strong><small className="mono">{revision.id}</small></td>
+          <td>{revision.kind}</td><td><Badge value={revision.state} /></td>
+          <td className="mono">{revision.content_sha256.slice(0, 16)}…</td>
+          <td>{new Date(revision.created_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td>
+          <td>{canWrite && revision.kind === 'RELEASE' && revision.state !== 'ACTIVE' && <button className="table-button" disabled={!!busy} onClick={() => { void rollback(revision) }}><RotateCcw size={15} />{say(locale, '回滚', 'Rollback')}</button>}</td>
+        </tr>)}</tbody>
+      </table>
+      {!loading && !items.length && <div className="empty">{say(locale, '暂无 Revision。', 'No revisions yet.')}</div>}
+    </section>
+    <section className="panel">
+      <div className="section-title"><h2>{say(locale, '发布记录', 'Deployments')}</h2><p>{say(locale, '只有 ACTIVE 表示健康检查已通过；其他状态如实展示。', 'Only ACTIVE means health checks passed; every other state is shown truthfully.')}</p></div>
+      <table>
+        <thead><tr><th>ID</th><th>Revision</th><th>{say(locale, '状态', 'State')}</th><th>{say(locale, '开始时间', 'Started')}</th><th>{say(locale, '错误码', 'Error code')}</th></tr></thead>
+        <tbody>{loading ? <LoadingRow colSpan={5} locale={locale} /> : deployments.map((deployment) => <tr key={deployment.id}>
+          <td className="mono">{deployment.id}</td><td className="mono">{deployment.candidate_revision_id}</td>
+          <td><Badge value={deployment.state} /></td><td>{new Date(deployment.started_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td><td>{deployment.error_code || '—'}</td>
+        </tr>)}</tbody>
+      </table>
+      {!loading && !deployments.length && <div className="empty">{say(locale, '暂无发布记录。', 'No deployments yet.')}</div>}
+    </section>
+  </>
+}
+
+export function AdminsPage({ locale, current, fail }: { locale: Locale; current: Admin; fail: (message: string) => void }) {
+  const [items, setItems] = useState<ManagedAdmin[]>([])
+  const [form, setForm] = useState(false)
+  const [busy, setBusy] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    api.admins().then((result) => setItems(result.admins))
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [fail, locale])
+  useEffect(() => { void load() }, [load])
+
+  async function updateRole(admin: ManagedAdmin, role: string) {
+    if (role === admin.role) return
+    if (!window.confirm(say(locale, `将 ${admin.username} 的角色改为 ${role}？`, `Change ${admin.username}'s role to ${role}?`))) { void load(); return }
+    setBusy(admin.id)
+    try { await api.updateAdminRole(admin.id, role); await load() } catch (cause) { fail(errorText(locale, cause)); void load() } finally { setBusy('') }
+  }
+  async function remove(admin: ManagedAdmin) {
+    if (!window.confirm(say(locale, `删除管理员 ${admin.username}？`, `Delete administrator ${admin.username}?`))) return
+    setBusy(admin.id)
+    try { await api.deleteAdmin(admin.id); await load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+
+  return <>
+    <Header title={say(locale, '管理员与角色', 'Administrators & roles')} sub={say(locale, 'OWNER 管理账户；角色变更立即作用于现有会话。', 'OWNER-managed accounts; role changes apply to active sessions immediately.')}
+      action={<button className="primary" onClick={() => setForm(true)}><Plus size={17} />{say(locale, '添加管理员', 'Add administrator')}</button>} />
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    <section className="panel">
+      <table>
+        <thead><tr><th>{say(locale, '管理员', 'Administrator')}</th><th>{say(locale, '角色', 'Role')}</th><th>{say(locale, '状态', 'Status')}</th><th>{say(locale, '创建时间', 'Created')}</th><th /></tr></thead>
+        <tbody>{loading ? <LoadingRow colSpan={5} locale={locale} /> : items.map((admin) => <tr key={admin.id}>
+          <td><strong>{admin.username}</strong><small className="mono">{admin.id}{admin.id === current.id ? say(locale, ' · 当前账户', ' · you') : ''}</small></td>
+          <td><select className="role-select" disabled={admin.id === current.id || !!busy} value={admin.role} onChange={(event) => { void updateRole(admin, event.target.value) }}><option>OWNER</option><option>ADMIN</option><option>VIEWER</option></select></td>
+          <td><Badge value={admin.disabled ? 'DISABLED' : 'ACTIVE'} /></td>
+          <td>{new Date(admin.created_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td>
+          <td>{admin.id !== current.id && <button className="icon-danger" disabled={!!busy} onClick={() => { void remove(admin) }} title={say(locale, '删除', 'Delete')}><Trash2 size={16} /></button>}</td>
+        </tr>)}</tbody>
+      </table>
+      {!loading && !items.length && <div className="empty">{say(locale, '暂无管理员。', 'No administrators.')}</div>}
+    </section>
+    {form && <AdminForm locale={locale} close={() => setForm(false)} saved={() => { setForm(false); load() }} fail={fail} />}
+  </>
+}
+
+function AdminForm({ locale, close, saved, fail }: { locale: Locale; close: () => void; saved: () => void; fail: (message: string) => void }) {
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [role, setRole] = useState('ADMIN')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    setBusy(true); setError('')
+    try { await api.createAdmin({ username: username.trim(), password, role }); saved() } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy(false) }
+  }
+  return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}>
+    <header><h2>{say(locale, '添加管理员', 'Add administrator')}</h2><button type="button" onClick={close}><X /></button></header>
+    <div className="form-stack">
+      <label>Username<input required autoComplete="off" value={username} onChange={(event) => setUsername(event.target.value)} /></label>
+      <label>Password<input required minLength={12} type="password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+      <label>Role<select value={role} onChange={(event) => setRole(event.target.value)}><option>ADMIN</option><option>VIEWER</option><option>OWNER</option></select></label>
+      {error && <div className="form-error" role="alert">{error}</div>}
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存', 'Save')}</button></footer>
+  </form></div>
+}
+
+function Header({ title, sub, action }: { title: string; sub: string; action?: React.ReactNode }) {
+  return <div className="page-head"><div><div className="eyebrow">NetDock / {title}</div><h1>{title}</h1><p>{sub}</p></div>{action}</div>
+}
+function Metric({ icon, label, value, detail }: { icon: React.ReactNode; label: string; value: string; detail: string }) {
+  return <section className="metric"><span>{icon}</span><div><small>{label}</small><strong>{value}</strong><p>{detail}</p></div></section>
+}
+function Badge({ value }: { value: string }) {
+  const level = ['ACTIVE', 'IN_SYNC', 'HEALTHY', 'COMPLETE', 'COMPLETED', 'SUCCEEDED', 'VERIFIED', 'VALID'].includes(value) ? 'good'
+    : ['FAILED', 'DEGRADED', 'REVOKED', 'DISABLED', 'REJECTED', 'ERROR'].includes(value) ? 'bad'
+    : ['UNKNOWN', 'UNVERIFIABLE', 'INDETERMINATE', 'INCOMPLETE', 'OPEN'].includes(value) ? 'warn' : 'neutral'
+  return <span className={`badge ${level}`}>{value}</span>
+}
+function LoadingRow({ colSpan, locale }: { colSpan: number; locale: Locale }) {
+  return <tr><td colSpan={colSpan}><span className="inline-loading"><RefreshCw className="spin" size={15} />{say(locale, '加载中…', 'Loading…')}</span></td></tr>
+}
+function ErrorBlock({ message, retry, locale }: { message: string; retry: () => void; locale: Locale }) {
+  return <div className="error-block" role="alert"><span>{message}</span><button onClick={retry}>{say(locale, '重试', 'Retry')}</button></div>
+}

@@ -72,7 +72,11 @@ paths:
                 password: { type: string, format: password }
       responses:
         "200":
-          description: Session cookie set; CSRF token and role returned
+          description: >-
+            HttpOnly SameSite=Strict session cookie and a readable
+            SameSite=Strict CSRF cookie are set. The CSRF token and role are
+            also returned in the body. The CSRF cookie carries no authentication
+            power and exists so a reloaded console tab can recover its token.
           content:
             application/json:
               schema:
@@ -89,7 +93,7 @@ paths:
       summary: Revoke the current session
       security: [{ sessionCookie: [], csrfToken: [] }]
       responses:
-        "204": { description: Session revoked }
+        "204": { description: Session revoked; the session and CSRF cookies are cleared }
   /api/v1/auth/me:
     get:
       summary: Current administrator session, identity and role
@@ -750,6 +754,10 @@ components:
       type: apiKey
       in: cookie
       name: netdock_session
+    csrfCookie:
+      type: apiKey
+      in: cookie
+      name: netdock_session_csrf
     csrfToken:
       type: apiKey
       in: header
