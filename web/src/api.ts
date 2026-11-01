@@ -1,4 +1,4 @@
-import type { Admin, AuditEntry, CreatedSubscription, Deployment, Draft, Inbound, ManagedAdmin, ManagedUser, Node, PolicyAction, PolicyStatus, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, Worker } from './types'
+import type { Admin, AuditEntry, CreatedSubscription, Deployment, Draft, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, PolicyAction, PolicyStatus, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -84,6 +84,19 @@ export const api = {
   policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),
   policyActions: (userID: string) => request<{ actions: PolicyAction[] }>(`/api/v1/policies/${encodeURIComponent(userID)}/actions?limit=50`),
   updatePolicy: (userID: string, value: unknown) => request<PolicyStatus>(`/api/v1/users/${encodeURIComponent(userID)}/policy`, { method: 'PATCH', body: JSON.stringify(value) }),
+  monitorEvents: (params: { state?: string; severity?: string; kind?: string; node?: string; limit?: number } = {}) => {
+    const query = new URLSearchParams({ limit: String(params.limit ?? 100) })
+    if (params.state) query.set('state', params.state)
+    if (params.severity) query.set('severity', params.severity)
+    if (params.kind) query.set('kind', params.kind)
+    if (params.node) query.set('node_id', params.node)
+    return request<{ events: MonitorEvent[]; total: number }>(`/api/v1/monitor/events?${query.toString()}`)
+  },
+  monitorSummary: () => request<MonitorSummary>('/api/v1/monitor/summary'),
+  acknowledgeEvent: (id: string) => request<MonitorEvent>(`/api/v1/monitor/events/${encodeURIComponent(id)}/ack`, { method: 'POST' }),
+  webhook: () => request<WebhookView>('/api/v1/monitor/webhook'),
+  putWebhook: (url: string, secret: string) => request<WebhookView>('/api/v1/monitor/webhook', { method: 'PUT', body: JSON.stringify({ url, secret }) }),
+  deleteWebhook: () => request<void>('/api/v1/monitor/webhook', { method: 'DELETE' }),
   createSubscription: (userID: string, label: string, expiresAtMs?: number) => request<CreatedSubscription>('/api/v1/subscriptions', { method: 'POST', body: JSON.stringify({ user_id: userID, label, ...(expiresAtMs ? { expires_at_ms: expiresAtMs } : {}) }) }),
   rotateSubscription: (id: string) => request<CreatedSubscription>(`/api/v1/subscriptions/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
   revokeSubscription: (id: string) => request<void>(`/api/v1/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),

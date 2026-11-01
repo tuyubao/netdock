@@ -1,9 +1,9 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react'
-import { Activity, AlertTriangle, CheckCircle2, Code2, FileClock, HeartPulse, Languages, LogOut, RefreshCw, Server, ShieldCheck, Users, WifiOff } from 'lucide-react'
+import { Activity, AlertTriangle, Bell, CheckCircle2, Code2, FileClock, HeartPulse, Languages, LogOut, RefreshCw, Server, ShieldCheck, Users, WifiOff } from 'lucide-react'
 import { api, APIError, setUnauthorizedHandler } from './api'
 import { errorText, say, t } from './i18n'
 import type { Admin, Locale, Page } from './types'
-import { AdminsPage, OverviewPage, RevisionPanel, TrafficPage, UsersPage } from './PhasePages'
+import { AdminsPage, EventsPage, OverviewPage, RevisionPanel, TrafficPage, UsersPage } from './PhasePages'
 
 type BootState = 'checking' | 'ready' | 'offline'
 
@@ -93,6 +93,7 @@ export function App() {
     ['traffic', c.traffic, Activity],
     ['config', c.config, Code2],
     ['health', c.health, HeartPulse],
+    ['events', c.events, Bell],
     ['audit', c.audit, FileClock],
   ]
   if (admin.role === 'OWNER') nav.push(['admins', c.admins, ShieldCheck])
@@ -133,12 +134,13 @@ export function App() {
     <main>
       {toast && <Toast message={toast} close={() => setToast('')} />}
       {statusError && <div className="inline-warning status-banner"><AlertTriangle size={16} /><span>{statusError}</span><button onClick={() => { void refreshStatus() }}>{c.retry}</button></div>}
-      {page === 'overview' && <OverviewPage locale={locale} status={status} node={node} fail={setToast} />}
+      {page === 'overview' && <OverviewPage locale={locale} status={status} node={node} fail={setToast} onOpenEvents={() => setPage('events')} />}
       {page === 'inbounds' && <Inbounds locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'users' && <UsersPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'traffic' && <TrafficPage locale={locale} node={node} fail={setToast} />}
       {page === 'config' && <ConfigWithRevisions locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'health' && <Health locale={locale} status={status} role={admin.role} refresh={() => { void refreshStatus() }} fail={setToast} />}
+      {page === 'events' && <EventsPage locale={locale} node={node} role={admin.role} fail={setToast} />}
       {page === 'audit' && <Audit locale={locale} fail={setToast} />}
       {page === 'admins' && admin.role === 'OWNER' && <AdminsPage locale={locale} current={admin} fail={setToast} />}
     </main>

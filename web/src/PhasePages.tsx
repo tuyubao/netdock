@@ -1,22 +1,23 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, ArrowDown, ArrowUp, Copy, Download, KeyRound, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, Bell, Copy, Download, KeyRound, Plus, RefreshCw, RotateCcw, Server, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import { api } from './api'
 import { errorText, say } from './i18n'
-import type { Admin, CreatedSubscription, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint } from './types'
+import type { Admin, CreatedSubscription, Deployment, Inbound, Locale, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, TrafficEntry, TrafficPoint, WebhookView } from './types'
 
 const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(2)} GiB`
 
-export function OverviewPage({ locale, status, node, fail }: { locale: Locale; status: SystemStatus | null; node: string; fail: (message: string) => void }) {
+export function OverviewPage({ locale, status, node, fail, onOpenEvents }: { locale: Locale; status: SystemStatus | null; node: string; fail: (message: string) => void; onOpenEvents: () => void }) {
   const [inbounds, setInbounds] = useState<Inbound[]>([])
   const [users, setUsers] = useState<ManagedUser[]>([])
   const [revisions, setRevisions] = useState<Revision[]>([])
+  const [summary, setSummary] = useState<MonitorSummary | null>(null)
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   const load = useCallback(() => {
     if (!node) { setBusy(false); return }
     setBusy(true); setError('')
-    Promise.all([api.inbounds(), api.users(node), api.revisions(node)])
-      .then(([a, b, c]) => { setInbounds(a.inbounds); setUsers(b.users); setRevisions(c.revisions) })
+    Promise.all([api.inbounds(), api.users(node), api.revisions(node), api.monitorSummary()])
+      .then(([a, b, c, s]) => { setInbounds(a.inbounds); setUsers(b.users); setRevisions(c.revisions); setSummary(s) })
       .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
       .finally(() => setBusy(false))
   }, [node, fail, locale])
@@ -54,6 +55,16 @@ export function OverviewPage({ locale, status, node, fail }: { locale: Locale; s
         </div>)}
       </section>
     </div>
+    <section className="panel events-panel">
+      <div className="section-title"><div><h2>{say(locale, '监控事件', 'Monitor events')}</h2><p>{say(locale, '未解决事件不会被 HTTP 存活掩盖。', 'Unresolved events cannot be masked by HTTP liveness.')}</p></div><button className="table-button" onClick={onOpenEvents}><Bell size={15} />{say(locale, '查看事件', 'View events')}</button></div>
+      <div className="event-counters">
+        <span><strong>{summary?.unresolved ?? '—'}</strong>{say(locale, '未解决', 'Unresolved')}</span>
+        <span className={summary?.critical ? 'critical' : ''}><strong>{summary?.critical ?? '—'}</strong>CRITICAL</span>
+        <span><strong>{summary?.warning ?? '—'}</strong>WARNING</span>
+        <span><strong>{summary?.acknowledged ?? '—'}</strong>{say(locale, '已确认', 'Acknowledged')}</span>
+        <span><strong>{status?.traffic.open_gaps ?? '—'}</strong>{say(locale, '流量缺口', 'Traffic gaps')}</span>
+      </div>
+    </section>
   </>
 }
 
@@ -221,6 +232,105 @@ export function TrafficPage({ locale, node, fail }: { locale: Locale; node: stri
       {!busy && !ranking.length && <div className="empty">{say(locale, '该时间范围内没有用户流量。', 'No user traffic in this window.')}</div>}
     </section>
   </>
+}
+
+
+export function EventsPage({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
+  const [events, setEvents] = useState<MonitorEvent[]>([])
+  const [total, setTotal] = useState(0)
+  const [summary, setSummary] = useState<MonitorSummary | null>(null)
+  const [stateFilter, setStateFilter] = useState('OPEN')
+  const [severityFilter, setSeverityFilter] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState('')
+  const [webhookOpen, setWebhookOpen] = useState(false)
+  const canWrite = role !== 'VIEWER'
+  const load = useCallback(() => {
+    setLoading(true); setError('')
+    Promise.all([
+      api.monitorEvents({ state: stateFilter || undefined, severity: severityFilter || undefined, node: node || undefined, limit: 100 }),
+      api.monitorSummary(),
+    ]).then(([list, sum]) => { setEvents(list.events); setTotal(list.total); setSummary(sum) })
+      .catch((cause) => { const text = errorText(locale, cause); setError(text); fail(text) })
+      .finally(() => setLoading(false))
+  }, [stateFilter, severityFilter, node, fail, locale])
+  useEffect(load, [load])
+  async function acknowledge(event: MonitorEvent) {
+    setBusy(event.id)
+    try { await api.acknowledgeEvent(event.id); load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  return <>
+    <Header title={say(locale, '监控事件', 'Monitor events')} sub={say(locale, '来自核心、worker、发布、流量缺口与 Agent 心跳的持久信号；按稳定 fingerprint 去重。', 'Persistent signals from the core, workers, deployments, traffic gaps and agent heartbeats, deduplicated by a stable fingerprint.')}
+      action={<div className="head-actions">
+        {role === 'OWNER' && <button className="table-button" onClick={() => setWebhookOpen(true)}><Bell size={15} />Webhook</button>}
+        <button className="table-button" onClick={load} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>
+      </div>} />
+    {error && <ErrorBlock message={error} retry={load} locale={locale} />}
+    <div className="metric-grid event-metric-grid">
+      <Metric icon={<AlertTriangle />} label={say(locale, '未解决', 'Unresolved')} value={summary ? String(summary.unresolved) : '—'} detail={say(locale, `打开 ${summary?.open ?? '—'} · 已确认 ${summary?.acknowledged ?? '—'}`, `Open ${summary?.open ?? '—'} · acknowledged ${summary?.acknowledged ?? '—'}`)} />
+      <Metric icon={<Bell />} label="CRITICAL" value={summary ? String(summary.critical) : '—'} detail={say(locale, `WARNING ${summary?.warning ?? '—'}`, `WARNING ${summary?.warning ?? '—'}`)} />
+      <Metric icon={<Server />} label={say(locale, '节点', 'Node')} value={node || '—'} detail={say(locale, '事件保留节点范围', 'Events keep their node scope')} />
+      <Metric icon={<ShieldCheck />} label={say(locale, '确认权限', 'Ack permission')} value={canWrite ? say(locale, '可确认', 'Allowed') : say(locale, '只读', 'Read-only')} detail={say(locale, '确认不抑制恢复，状态恢复后系统自动 RESOLVED', 'Acknowledgement does not suppress recovery; the system resolves when the signal clears')} />
+    </div>
+    <section className="panel">
+      <div className="toolbar audit-toolbar">
+        <select value={stateFilter} onChange={(event) => setStateFilter(event.target.value)}><option value="">{say(locale, '全部状态', 'All states')}</option><option value="OPEN">OPEN</option><option value="ACKNOWLEDGED">ACKNOWLEDGED</option><option value="RESOLVED">RESOLVED</option></select>
+        <select value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option value="">{say(locale, '全部严重度', 'All severities')}</option><option value="CRITICAL">CRITICAL</option><option value="WARNING">WARNING</option><option value="INFO">INFO</option></select>
+        <span className="result-count">{say(locale, `共 ${total} 条`, `${total} total`)}</span>
+      </div>
+      <div className="table-wrap"><table>
+        <thead><tr><th>{say(locale, '严重度', 'Severity')}</th><th>{say(locale, '状态', 'State')}</th><th>{say(locale, '来源', 'Source')}</th><th>{say(locale, '事件', 'Event')}</th><th>{say(locale, '次数', 'Count')}</th><th>{say(locale, '最近', 'Last seen')}</th><th /></tr></thead>
+        <tbody>{loading ? <LoadingRow colSpan={7} locale={locale} /> : events.map((event) => <tr key={event.id}>
+          <td><Badge value={event.severity} /></td>
+          <td><Badge value={event.state} /></td>
+          <td><strong>{event.kind}</strong><small className="mono">{event.resource_type}{event.resource_id ? ` · ${event.resource_id}` : ''}</small></td>
+          <td><strong>{event.title}</strong><small className="mono">{event.fingerprint}</small></td>
+          <td>{event.occurrence_count}</td>
+          <td>{new Date(event.last_seen_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</td>
+          <td className="row-actions">{canWrite && event.state === 'OPEN' && <button disabled={!!busy} onClick={() => { void acknowledge(event) }}>{say(locale, '确认', 'Acknowledge')}</button>}</td>
+        </tr>)}</tbody>
+      </table>{!loading && !events.length && <div className="empty">{say(locale, '没有符合条件的事件。', 'No event matches these filters.')}</div>}</div>
+    </section>
+    {webhookOpen && <WebhookModal locale={locale} close={() => setWebhookOpen(false)} fail={fail} />}
+  </>
+}
+
+function WebhookModal({ locale, close, fail }: { locale: Locale; close: () => void; fail: (message: string) => void }) {
+  const [view, setView] = useState<WebhookView | null>(null)
+  const [url, setUrl] = useState('')
+  const [secret, setSecret] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+  useEffect(() => {
+    api.webhook().then((result) => { setView(result); setUrl(result.url ?? '') })
+      .catch((cause) => setError(errorText(locale, cause))).finally(() => setLoading(false))
+  }, [locale])
+  async function save(event: FormEvent) {
+    event.preventDefault(); setBusy('save'); setError('')
+    try { const next = await api.putWebhook(url.trim(), secret); setView(next); setSecret('') } catch (cause) { setError(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  async function remove() {
+    if (!window.confirm(say(locale, '删除 webhook 配置？', 'Delete the webhook configuration?'))) return
+    setBusy('delete'); setError('')
+    try { await api.deleteWebhook(); setView({ configured: false, enabled: false, secret_set: false }); setUrl(''); setSecret('') } catch (cause) { setError(errorText(locale, cause)) } finally { setBusy('') }
+  }
+  return <div className="modal-backdrop"><form className="modal narrow" onSubmit={save}>
+    <header><h2>{say(locale, '签名 Webhook（可选）', 'Signed webhook (optional)')}</h2><button type="button" onClick={close}><X /></button></header>
+    <div className="form-stack">
+      {loading ? <div className="inline-loading"><RefreshCw className="spin" size={15} />{say(locale, '加载中…', 'Loading…')}</div> : <>
+        <p className="form-help">{say(locale, '仅允许 HTTPS 公网目标；拒绝 loopback、私网、链路本地、CGNAT 与元数据地址，DNS 在投递时重新校验，禁止重定向。签名使用 HMAC-SHA-256(timestamp.body)。', 'Only public HTTPS targets are allowed. Loopback, private, link-local, CGNAT and metadata addresses are rejected; DNS is re-checked at delivery and redirects are disabled. Signing uses HMAC-SHA-256(timestamp.body).')}</p>
+        <label>URL<input required type="url" value={url} placeholder="https://hooks.example.com/netdock" onChange={(event) => setUrl(event.target.value)} /></label>
+        <label>{say(locale, '签名密钥（保存后不再返回）', 'Signing secret (never returned after save)')}<input required minLength={16} maxLength={128} type="password" autoComplete="new-password" value={secret} onChange={(event) => setSecret(event.target.value)} /></label>
+        {view?.configured && <p className="warn-text">{say(locale, `当前已配置（${view.enabled ? '启用' : '停用'}）；更新会替换签名密钥。`, `Currently configured (${view.enabled ? 'enabled' : 'disabled'}); updating replaces the signing secret.`)}</p>}
+        {error && <div className="form-error" role="alert">{error}</div>}
+      </>}
+    </div>
+    <footer><button type="button" onClick={close}>{say(locale, '关闭', 'Close')}</button>
+      {view?.configured && <button type="button" className="danger" disabled={!!busy} onClick={() => { void remove() }}><Trash2 size={15} />{say(locale, '删除', 'Delete')}</button>}
+      <button className="primary" disabled={!!busy || loading}>{busy === 'save' ? say(locale, '保存中…', 'Saving…') : say(locale, '保存 Webhook', 'Save webhook')}</button></footer>
+  </form></div>
 }
 
 export function RevisionPanel({ locale, node, role, fail }: { locale: Locale; node: string; role: Admin['role']; fail: (message: string) => void }) {
@@ -463,7 +573,7 @@ function PolicyModal({ locale, user, close, fail, saved }: { locale: Locale; use
         </table></div>}
       </>}
     </div>
-    <footer><button type="button" onClick={close}>{say(locale, '关闭', 'Close')}</button><button className="primary" disabled={busy || loading}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存策略', 'Save policy')}</button></footer>
+    <footer><button type="button" onClick={close}>{say(locale, '关闭', 'Close')}</button><button className="primary" disabled={!!busy || loading}>{busy ? say(locale, '保存中…', 'Saving…') : say(locale, '保存策略', 'Save policy')}</button></footer>
   </form></div>
 }
 

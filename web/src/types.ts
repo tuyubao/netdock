@@ -1,5 +1,5 @@
 export type Locale = 'zh-CN' | 'en'
-export type Page = 'overview'|'inbounds'|'users'|'traffic'|'config'|'health'|'audit'|'admins'
+export type Page = 'overview'|'inbounds'|'users'|'traffic'|'config'|'health'|'events'|'audit'|'admins'
 export type Admin = { id: string; username: string; role: 'OWNER' | 'ADMIN' | 'VIEWER' }
 export type Inbound = { id:string; node_id:string; tag:string; protocol:'TROJAN'|'VLESS'; enabled:boolean; listen_address:string; listen_port:number; advertised_port?:number; revision:number; desired_generation?:number; tls:{server_name?:string; certificate_ref?:string; key_ref?:string; alpn?:string[]} }
 export type Worker = { name:string; running:boolean; healthy:boolean; restarts:number; last_exit?:string; last_error?:string }
@@ -21,3 +21,6 @@ export type CreatedSubscription = { token:string;url:string;url_complete:boolean
 export type SubscriptionPreview = { contentType:string;warnings:number;text:string }
 export type PolicyAction = { id:string;kind:string;trigger_key:string;action:string;state:string;usage_cycle_id?:string;attempts:number;error_code?:string;created_at_ms:number;updated_at_ms:number }
 export type PolicyStatus = { user_id:string;display_name:string;user_status:string;expires_at_ms?:number;traffic_limit_bytes?:number;expiry_action:string;quota_action:string;expiry_state:string;quota_state:string;used_bytes:number;cycle_id?:string;cycle_starts_at_ms:number;gap_count:number;integrity:string;last_action?:PolicyAction }
+export type MonitorEvent = { id:string;fingerprint:string;kind:string;severity:string;state:string;node_id?:string;resource_type?:string;resource_id?:string;title:string;details?:Record<string, unknown>;occurrence_count:number;first_seen_at_ms:number;last_seen_at_ms:number;acknowledged_at_ms?:number;acknowledged_by?:string;resolved_at_ms?:number }
+export type MonitorSummary = { open:number;acknowledged:number;resolved:number;critical:number;warning:number;info:number;unresolved:number;last_seen_at_ms:number }
+export type WebhookView = { configured:boolean;url?:string;enabled:boolean;secret_set:boolean;updated_at_ms?:number }

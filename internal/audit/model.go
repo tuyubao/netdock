@@ -153,6 +153,10 @@ var AllowedDetailKeys = map[string]bool{
 	"gap_count":               true,
 	"integrity":               true,
 	"data_dir":                true,
+	"event_id":                true,
+	"kind":                    true,
+	"severity":                true,
+	"configured":              true,
 
 	// Results.
 	"status":     true,

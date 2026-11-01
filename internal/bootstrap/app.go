@@ -26,6 +26,7 @@ import (
 	"netdock/internal/deployment"
 	"netdock/internal/health"
 	"netdock/internal/inbound"
+	"netdock/internal/monitoring"
 	"netdock/internal/nodes"
 	"netdock/internal/operations"
 	"netdock/internal/policy"
@@ -46,6 +47,7 @@ const (
 	coreMonitorInterval    = 10 * time.Second
 	sessionCleanupInterval = time.Hour
 	policyLoopInterval     = 30 * time.Second
+	monitorLoopInterval    = 15 * time.Second
 )
 
 // App owns process composition and lifecycle: database, keys, authentication,
@@ -76,6 +78,10 @@ type App struct {
 	drafts        *config.DraftService
 	subscriptions *subscription.Service
 	policy        *policy.Service
+	monitor       *monitoring.Service
+	webhooks      *monitoring.WebhookStore
+	monitorWorker *monitoring.Collector
+	delivery      *monitoring.DeliveryWorker
 	operations    *operations.Service
 	adapter       *xray.Adapter
 	supervisor    *Supervisor
@@ -365,6 +371,44 @@ func (a *App) composeStep(ctx context.Context) error {
 		}
 	}
 	gate := &ReadinessGate{State: a.state, Ping: a.db.PingContext, Base: base}
+	a.webhooks, err = monitoring.NewWebhookStore(a.db, keyring)
+	if err != nil {
+		return err
+	}
+	deliveryQueue := monitoring.NewDeliveryQueue(a.db)
+	a.monitor, err = monitoring.NewService(monitoring.ServiceConfig{
+		DB: a.db, Webhooks: a.webhooks, Deliveries: deliveryQueue, Audits: audits, Logger: a.logger,
+	})
+	if err != nil {
+		return err
+	}
+	a.delivery, err = monitoring.NewDeliveryWorker(a.db, a.webhooks, monitoring.NewHTTPSender(), a.logger)
+	if err != nil {
+		return err
+	}
+	source := &monitoring.RuntimeSource{
+		Process: a.controller, Readiness: gate, Deployments: a.deployRepo, Traffic: a.trafficDB,
+		Workers: func() []monitoring.WorkerHealth {
+			if a.supervisor == nil {
+				return nil
+			}
+			snapshot := a.supervisor.Snapshot()
+			out := make([]monitoring.WorkerHealth, 0, len(snapshot))
+			for _, worker := range snapshot {
+				out = append(out, monitoring.WorkerHealth{
+					Name: worker.Name, Running: worker.Running, Healthy: worker.Healthy,
+					LastError: worker.LastError,
+				})
+			}
+			return out
+		},
+	}
+	if a.nodeID != "" {
+		a.monitorWorker, err = monitoring.NewCollector(a.monitor, source, a.nodeID, a.logger)
+		if err != nil {
+			return err
+		}
+	}
 	var versionReader operations.VersionProbe
 	if versionProbe != nil {
 		versionReader = versionProbe
@@ -413,6 +457,7 @@ func (a *App) composeStep(ctx context.Context) error {
 		Users: a.userSvc, UserQuery: a.users, Traffic: a.trafficDB, Store: a.store,
 		Nodes: nodes.NewRepository(a.db), NodeMutations: nodes.NewRepository(a.db),
 		Subscriptions: a.subscriptions, Policies: a.policy,
+		Monitor: a.monitor, Webhooks: a.webhooks,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
 		Operations: a.operations, System: a.operations,
@@ -496,6 +541,33 @@ func (a *App) buildSupervisor() *Supervisor {
 							slog.Int("suspended", report.Suspended),
 							slog.Int("skipped_gap", report.SkippedGap),
 							slog.Int("failed", report.Failed))
+					}
+				})
+			},
+		})
+	}
+	if a.monitorWorker != nil {
+		workers = append(workers, Worker{
+			Name: "monitor_collection",
+			Run: func(ctx context.Context) error {
+				if err := a.monitorWorker.CollectOnce(ctx); err != nil {
+					a.logger.Warn("monitor collection error", slog.String("error", err.Error()))
+				}
+				return every(ctx, monitorLoopInterval, func(ctx context.Context) {
+					if err := a.monitorWorker.CollectOnce(ctx); err != nil {
+						a.logger.Warn("monitor collection error", slog.String("error", err.Error()))
+					}
+				})
+			},
+		})
+	}
+	if a.delivery != nil {
+		workers = append(workers, Worker{
+			Name: "webhook_delivery",
+			Run: func(ctx context.Context) error {
+				return every(ctx, monitorLoopInterval, func(ctx context.Context) {
+					if err := a.delivery.RunOnce(ctx); err != nil {
+						a.logger.Warn("webhook delivery error", slog.String("error", err.Error()))
 					}
 				})
 			},

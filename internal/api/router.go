@@ -15,6 +15,7 @@ import (
 	"netdock/internal/auth"
 	"netdock/internal/config"
 	"netdock/internal/deployment"
+	"netdock/internal/monitoring"
 	"netdock/internal/operations"
 	"netdock/internal/policy"
 	"netdock/internal/subscription"
@@ -67,6 +68,8 @@ type RouterConfig struct {
 	NodeMutations   NodeMutations
 	Subscriptions   *subscription.Service
 	Policies        *policy.Service
+	Monitor         *monitoring.Service
+	Webhooks        *monitoring.WebhookStore
 	Deployer        Deployer
 	Rollbacker      Rollbacker
 	DeploymentQuery *deployment.Repository
@@ -116,6 +119,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		return nil, errors.New("api: subscription service is required")
 	case cfg.Policies == nil:
 		return nil, errors.New("api: policy service is required")
+	case cfg.Monitor == nil:
+		return nil, errors.New("api: monitor service is required")
+	case cfg.Webhooks == nil:
+		return nil, errors.New("api: webhook store is required")
 	case cfg.Deployer == nil:
 		return nil, errors.New("api: deployment service is required")
 	case cfg.Rollbacker == nil:
@@ -196,6 +203,14 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.PATCH("/users/:id/policy", s.updateUserPolicy)
 	protected.GET("/policies", s.listPolicies)
 	protected.GET("/policies/:user_id/actions", s.listPolicyActions)
+	protected.GET("/monitor/events", s.listMonitorEvents)
+	protected.POST("/monitor/events/:id/ack", s.acknowledgeMonitorEvent)
+	protected.GET("/monitor/summary", s.monitorSummary)
+	webhookRoutes := protected.Group("/monitor/webhook")
+	webhookRoutes.Use(auth.RequireRoles(auth.RoleOwner))
+	webhookRoutes.GET("", s.getWebhook)
+	webhookRoutes.PUT("", s.putWebhook)
+	webhookRoutes.DELETE("", s.deleteWebhook)
 	protected.GET("/inbounds", s.listInbounds)
 	protected.GET("/inbounds/:id", s.getInbound)
 	protected.POST("/inbounds", s.createInbound)

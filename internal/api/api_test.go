@@ -32,6 +32,7 @@ import (
 	"netdock/internal/database"
 	"netdock/internal/deployment"
 	"netdock/internal/inbound"
+	"netdock/internal/monitoring"
 	"netdock/internal/nodes"
 	"netdock/internal/operations"
 	"netdock/internal/policy"
@@ -101,6 +102,8 @@ type apiEnv struct {
 	rollbacker *fakeRollbacker
 	operator   *fakeOperator
 	system     *fakeSystem
+	monitor    *monitoring.Service
+	webhooks   *monitoring.WebhookStore
 	adminRepo  *auth.AdminRepository
 	adminName  string
 	password   string
@@ -201,6 +204,16 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	}}
 	operator := &fakeOperator{reconcile: &user.ReconcileReport{NodeID: "node-1"}}
 	auditsRepo := audit.NewRepository(db, secret.NewRedactor())
+	webhookStore, err := monitoring.NewWebhookStore(db, keyring)
+	if err != nil {
+		t.Fatalf("monitoring.NewWebhookStore: %v", err)
+	}
+	monitorService, err := monitoring.NewService(monitoring.ServiceConfig{
+		DB: db, Webhooks: webhookStore, Deliveries: monitoring.NewDeliveryQueue(db), Audits: auditsRepo,
+	})
+	if err != nil {
+		t.Fatalf("monitoring.NewService: %v", err)
+	}
 	policyService, err := policy.NewService(policy.ServiceConfig{
 		Repo:      policy.NewRepository(db, time.Now),
 		Cycles:    traffic.NewCycleService(traffic.NewRepository(db)),
@@ -215,6 +228,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		Users: userService, UserQuery: userRepo, Traffic: traffic.NewRepository(db),
 		Store: store, Nodes: nodes.NewRepository(db), NodeMutations: nodes.NewRepository(db),
 		Subscriptions: subscriptionService, Policies: policyService,
+		Monitor: monitorService, Webhooks: webhookStore,
 		Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,
@@ -229,6 +243,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	return &apiEnv{db: db, engine: engine, userRepo: userRepo, readiness: readiness,
 		deployer: deployer, inboundSvc: inboundService, tlsDir: tlsDir, store: store,
 		drafts: drafts, rollbacker: rollbacker, operator: operator, system: system,
+		monitor: monitorService, webhooks: webhookStore,
 		adminRepo: adminRepo, adminName: username, password: password}
 }
 
