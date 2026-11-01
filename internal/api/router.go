@@ -151,7 +151,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 
 	protected := api.Group("")
 	protected.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions),
-		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly())
+		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly(), idempotencyMiddleware(cfg.DB))
 	protected.GET("/auth/me", s.me)
 	protected.GET("/users", s.listUsers)
 	protected.POST("/users", s.createUser)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -23,11 +24,41 @@ type fakeOperator struct {
 	retryErr      error
 	restartNode   string
 	retryID       string
+	restartCalls  int
 }
 
 func (f *fakeOperator) Restart(_ context.Context, nodeID string) (*operations.RestartResult, error) {
+	f.restartCalls++
 	f.restartNode = nodeID
 	return f.restartResult, f.restartErr
+}
+
+func TestManualRestartReplaysAnIdempotentResponse(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	e.operator.restartResult = &operations.RestartResult{NodeID: "node-1", ObservedPID: 11, Running: true, Outcome: "COMPLETED"}
+	do := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/runtime/restart", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", login.csrf)
+		req.Header.Set("Idempotency-Key", "restart-once")
+		req.AddCookie(login.cookie)
+		response := httptest.NewRecorder()
+		e.engine.ServeHTTP(response, req)
+		return response
+	}
+	first := do(`{"node_id":"node-1"}`)
+	second := do(`{"node_id":"node-1"}`)
+	if first.Code != http.StatusOK || second.Code != first.Code || second.Body.String() != first.Body.String() {
+		t.Fatalf("responses: first=%d %s second=%d %s", first.Code, first.Body.String(), second.Code, second.Body.String())
+	}
+	if e.operator.restartCalls != 1 || second.Header().Get("Idempotency-Replayed") != "true" {
+		t.Fatalf("restart calls=%d replay=%q", e.operator.restartCalls, second.Header().Get("Idempotency-Replayed"))
+	}
+	conflict := do(`{"node_id":"another-node"}`)
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("different request status=%d body=%s", conflict.Code, conflict.Body.String())
+	}
 }
 func (f *fakeOperator) Reconcile(context.Context, string) (*user.ReconcileReport, error) {
 	return f.reconcile, f.reconcileErr

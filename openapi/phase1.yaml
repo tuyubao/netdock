@@ -25,6 +25,11 @@ info:
     so a core outage cannot cut off administration. Session cookies are
     HttpOnly, SameSite=Strict, Path=/, Secure outside local development;
     X-Forwarded-For is not trusted for client identification.
+
+    Protected mutation endpoints accept Idempotency-Key. When omitted the
+    server generates one and returns it; repeating the same key and request
+    within 24 hours replays the stored response, while reusing a key for a
+    different request returns 409.
 servers:
   - url: http://127.0.0.1:8080
 paths:

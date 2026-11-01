@@ -21,6 +21,7 @@ import (
 var expectedTables = []string{
 	"admin_sessions",
 	"admins",
+	"api_idempotency",
 	"audit_logs",
 	"config_drafts",
 	"config_revisions",
@@ -43,6 +44,7 @@ var expectedTables = []string{
 
 // expectedIndexes lists the explicit indexes of the reviewed schema.
 var expectedIndexes = []string{
+	"idx_api_idempotency_created",
 	"idx_config_revisions_hash",
 	"one_live_deployment_per_node",
 	"usage_ledger_user_time",
