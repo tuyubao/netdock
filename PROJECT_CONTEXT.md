@@ -749,3 +749,31 @@ Phase 1.1 的目标是为 Phase 2 Web Console 提供完整、稳定、安全的�
 安全边界：所有 mutation 仍要求 session、CSRF、RBAC、mutation lease/fencing 与审计；API/审计/错误/日志不返回密码、UUID 凭证、TLS 私钥、原始 JSON 或 session/CSRF token；HTTP 不能覆盖 `runtime/current.json` 或 active 文件；TLS 私钥只以受控路径引用；原始草稿仅 OWNER/ADMIN 可读。
 
 已知剩余项：Task 14B（宿主 systemd/nftables/polkit 权限）仍为 VPS 上线前验收；VLESS 现场 E2E、REALITY、订阅、多节点与 Phase 2 前端未实现；ShellCheck 在开发 VM 不可用；逻辑 reset 仍只有内部 `CycleService`。
+
+---
+
+## 19. Phase 2 收尾与 Phase 3/4 状态（2026-11-01）
+
+Phase 2 Web Console 已在开发 VM 收尾：页面与真实 API 对齐；OWNER/ADMIN/VIEWER 控件与服务端拒绝一致；VIEWER 不请求原始配置草稿；登录、Secure/HttpOnly session cookie、CSRF cookie、退出与 401/403 行为通过真实后端冒烟；补充加载/错误/空/降级状态；前端生产构建通过。`web/dist`、`node_modules`、临时凭据、数据库和日志均未提交。
+
+Phase 3 已完成：
+
+- **3A 订阅**：HMAC-only token、创建/轮换/吊销/过期、公共 no-store/限流/防枚举端点、四种格式（分享链接、NetDock JSON、sing-box JSON、Clash Meta YAML）、显式 advertised 元数据、审计与管理 UI。
+- **3B 策略**：到期/配额动作、全局 usage cycle、重叠 gap → `INDETERMINATE` 且不自动停用、持久幂等触发、API/审计/UI。
+- **3C 监控**：`monitor_events` 去重/ACK/自动恢复、核心/worker/deployment/traffic gap/Agent 心跳信号、签名 webhook（keyring 加密、SSRF 防护、超时/重试）、Dashboard/事件页。
+- **3D 诊断**：固定 DNS/TCP/TLS/Xray API probe/本地 TLS-ALPN canary；目标仅来自受控配置；10 秒超时、并发限制、脱敏结果、API/UI。
+
+Phase 4 已完成（软件级，VPS 主机验收待执行）：
+
+- **4A**：`standalone|control|agent` 模式；专用 Agent CA（keyring 加密）；一次性 HMAC enrollment token；Agent 本地密钥/CSR；URI SAN 绑定 node ID；独立 TLS 1.3 mTLS listener；证书签发/轮换/吊销。
+- **4B**：封闭命令集合、加密 payload/result 命令队列、25 秒长轮询、单调 fencing、租约、持久去重、UNKNOWN 崩溃恢复、fail-closed 校验。
+- **4C**：节点无关配置模板与受控 TLS 引用；远程 APPLY_CONFIG 原子切换/受控重启/分层健康检查/失败回滚；RECONCILE_USERS 复用用户生命周期；重启/诊断/观察命令；Control 仅在权威观察后收敛 ACTIVE/SUCCEEDED。
+- **4D**：Agent 本地采集与有界缓存；`(node,agent_epoch_id,sequence)` 幂等批次；序列缺口/缓存溢出/丢失 epoch 生成可见 traffic gap；Control 只追加确认后的 ledger delta。
+- **4E**：`/api/v2/nodes/:node_id/...` 节点作用域读取、远程动作 202、多节点控制台、节点选择器、enrollment/证书/命令页；v1 在 control 模式返回 deprecation headers。v2 入站写仍通过 v1 兼容层加 v2 deploy，属于已知差距。
+- **4F**：`netdock upgrade prepare` 保留原 node ID/管理员/desired state/revision/deployment/审计/账本/未完成 operation，写入 standalone 冻结标志并生成一次性 enrollment token；standalone 冻结后拒绝启动。真实 pinned Xray Control+Agent E2E 通过（配置发布、用户对账 IN_SYNC、流量批次上传、第二 Agent 隔离与吊销）。
+
+数据库迁移新增：`0007`–`0014`（草稿加密、API 幂等、订阅、策略/监控/诊断、Agent、命令、命令上下文、Agent 流量）。全部前向；迁移前缀测试继续通过。
+
+主要剩余项：两个真实 Xray Agent 需 VPS 双机验收（同 VM 固定 `127.0.0.1:10085` 冲突）；Control/Agent SIGKILL 进程级端到端验收；v2 入站写；Task 14B 宿主 systemd/nftables/polkit 权限；真实域名/ACME/反向代理/公网 mTLS；VLESS 现场 E2E、REALITY；多实例 Control 限流与调度。开发 VM 未连接或修改生产 VPS。
+
+详细证据见 `docs/phase4/ACCEPTANCE_REPORT.md`，多节点操作见 `docs/operations/multinode.md`。

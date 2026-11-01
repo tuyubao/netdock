@@ -234,3 +234,26 @@
 - systemd/polkit/nftables 权限、真实域名与 ACME 证书、反向代理、防火墙、公网端口、真实 mTLS 信任链（公共 Web PKI）、跨公网时延/断网。
 - 不在开发 VM 修改宿主服务/防火墙/systemd/polkit/nginx/证书。
 - VPS 输入（连接方式、管理域名、节点域名、端口占用、反向代理信息）在开发完成后另行提供；秘密不进入仓库/报告/日志。
+
+---
+
+## 执行记录（2026-11-01）
+
+Phase 4A/4B 与 4C/4D/4E/4F 软件级实现已完成，提交：
+
+- `316bacd` feat: add control agent enrollment and mTLS command protocol
+- `71dbc31` feat: complete control agent data plane and multi-node console
+
+证据：
+
+- `go test ./... -count=1`、`go test -race ./internal/... -count=2`、`go test -race ./tests/integration -count=2`、`go vet ./...`、`go vet -tags e2e ./tests/e2e/...`、`gofmt -l .`、`go mod verify`、`git diff --check` 全 PASS。
+- `tests/integration/control_agent_e2e_test.go` 使用真实 pinned Xray `v26.10.21`：Control + 真实 Xray Agent + 第二 mTLS Agent；真实 APPLY_CONFIG 重启/健康检查/ACTIVE、RECONCILE_USERS → IN_SYNC、traffic 批次上传、节点隔离、错误节点/吊销拒绝；`-count=2` 与 `-race` PASS。
+- 原地升级检查 `/tmp/netdock-upgrade-check.sh` PASS：原 node ID/inbound/audit 保留、token 0600、standalone 冻结拒绝启动。
+- 详细证据和命令日志见 `docs/phase4/ACCEPTANCE_REPORT.md`。
+
+未完成/留待 VPS：
+
+1. 两个真实 Xray Agent 同 VM 因固定 `127.0.0.1:10085` 冲突；需双机验收。
+2. Control/Agent SIGKILL 进程级端到端恢复（租约/journal 恢复有单元测试）。
+3. v2 入站写（当前 v1 兼容层 + v2 deploy）。
+4. 宿主 systemd/nftables/polkit、真实域名/ACME、反向代理、公网 mTLS、跨公网断网/时延。

@@ -239,3 +239,23 @@ cd web && npm run build
 - 订阅 URL 需要显式公网元数据；缺失时降级为 warning，不猜地址。
 - Webhook 是可选出口；本阶段不做邮件/短信。
 - 诊断不执行任意命令；协议 canary 不宣称凭据级验证。
+
+---
+
+## 执行记录（2026-11-01）
+
+Phase 3A/3B/3C/3D 全部完成，提交：
+
+- `654c8b6` feat: add subscription tokens and endpoint metadata
+- `0254c91` feat: add expiry and quota policy automation
+- `1b4887e` feat: add monitoring events and signed webhooks
+- `4e3a3ce` feat: add fixed network diagnostics
+
+证据：
+
+- `go test ./... -count=1`、`go test -race ./internal/... -count=2`、`go test -race ./tests/integration -count=2`、`go vet ./...` 全 PASS。
+- `cd web && npm run build` PASS。
+- 真实后端冒烟 `/tmp/netdock-3a-smoke.sh` → `PHASE3A_SMOKE_PASS`（token 生命周期、四格式、吊销后统一 404、审计不含 token）。
+- 详细功能/日志见 `docs/phase4/ACCEPTANCE_REPORT.md`。
+
+已知限制：Webhook 未做真实第三方投递验收；公共订阅限流为单进程内存；多实例 Control 不在本阶段。
