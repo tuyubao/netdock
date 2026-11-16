@@ -330,7 +330,7 @@ func (s *Service) Publish(ctx context.Context, req Request) (*Deployment, error)
 		}
 	}
 
-	healthContext, err := contextFromRendered(rendered.Content)
+	healthContext, err := ContextFromRendered(rendered.Content)
 	if err != nil {
 		return s.startRollback(ctx, lease, dep, generation, snapshot, "HEALTH_CONTEXT_INVALID", err)
 	}
@@ -395,7 +395,7 @@ func (s *Service) startRollback(ctx context.Context, lease *coordination.Lease, 
 		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_RESTORE_FAILED", err)
 	}
 	_ = s.controller.Restart(ctx)
-	rollbackContext, err := contextFromRendered(content)
+	rollbackContext, err := ContextFromRendered(content)
 	if err != nil {
 		return s.degrade(ctx, lease, dep, generation, "ROLLBACK_CONTEXT_INVALID", err)
 	}
@@ -613,10 +613,10 @@ func (s *Service) releaseLease(lease *coordination.Lease) {
 	}
 }
 
-// contextFromRendered builds the health expectations from the rendered
+// ContextFromRendered builds the health expectations from the rendered
 // configuration itself: the published bytes are what the runtime must
 // expose, so health never verifies a different desired state.
-func contextFromRendered(content []byte) (health.DeploymentContext, error) {
+func ContextFromRendered(content []byte) (health.DeploymentContext, error) {
 	var parsed struct {
 		Inbounds []struct {
 			Tag      string `json:"tag"`

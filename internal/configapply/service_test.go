@@ -35,7 +35,10 @@ type fakeValidator struct {
 	calls int
 }
 
-func (f *fakeValidator) Validate(context.Context, string, []byte) error { f.calls++; return f.err }
+func (f *fakeValidator) Validate(context.Context, string, []byte, []string) error {
+	f.calls++
+	return f.err
+}
 
 type fakeWriter struct {
 	err    error

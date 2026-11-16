@@ -48,6 +48,7 @@ type EffectiveDocument struct {
 type PreparedDocument struct {
 	Effective  []byte
 	Editable   []byte
+	Secrets    []string
 	SHA256     string
 	Generation int64
 }
@@ -118,7 +119,7 @@ func (s *EffectiveService) Preview(ctx context.Context, input ApplyInput) (*Prep
 	}
 	sum := sha256.Sum256(content)
 	digest := hex.EncodeToString(sum[:])
-	return &PreparedDocument{Effective: content, Editable: append([]byte(nil), input.Editable...), SHA256: digest, Generation: state.Generation + 1}, nil
+	return &PreparedDocument{Effective: content, Editable: append([]byte(nil), input.Editable...), Secrets: snapshotSecrets(state.Config), SHA256: digest, Generation: state.Generation + 1}, nil
 }
 
 // Accept persists a candidate only after external validation succeeded.

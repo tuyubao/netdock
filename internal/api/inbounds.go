@@ -10,6 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"netdock/internal/audit"
+	"netdock/internal/config"
+	"netdock/internal/configapply"
 	"netdock/internal/core"
 	"netdock/internal/inbound"
 )
@@ -158,6 +160,14 @@ func (s *server) createInboundRequest(c *gin.Context, req inboundCreateRequest) 
 		"node_id": created.NodeID, "inbound_id": created.ID, "tag": created.Tag,
 		"protocol": string(created.Protocol), "generation": created.DesiredGeneration,
 	})
+	if strings.HasPrefix(c.Request.URL.Path, "/api/v2/") {
+		op, ok := s.startStructuralApply(c, created.NodeID, "INBOUND")
+		if !ok {
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"inbound": toInboundDTO(*created), "operation": toConfigApplyDTO(op)})
+		return
+	}
 	c.JSON(http.StatusCreated, toInboundDTO(*created))
 }
 
@@ -205,6 +215,14 @@ func (s *server) updateInbound(c *gin.Context) {
 		"protocol": string(updated.Protocol), "revision": updated.Revision,
 		"generation": updated.DesiredGeneration,
 	})
+	if strings.HasPrefix(c.Request.URL.Path, "/api/v2/") {
+		op, ok := s.startStructuralApply(c, updated.NodeID, "INBOUND")
+		if !ok {
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"inbound": toInboundDTO(*updated), "operation": toConfigApplyDTO(op)})
+		return
+	}
 	c.JSON(http.StatusOK, toInboundDTO(*updated))
 }
 
@@ -226,7 +244,41 @@ func (s *server) deleteInbound(c *gin.Context) {
 	s.audit(c, nil, audit.OutcomeSuccess, "inbound.delete", "inbound", id, map[string]any{
 		"inbound_id": id,
 	})
+	if strings.HasPrefix(c.Request.URL.Path, "/api/v2/") {
+		op, ok := s.startStructuralApply(c, c.Param("node_id"), "INBOUND")
+		if !ok {
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"operation": toConfigApplyDTO(op)})
+		return
+	}
 	c.Status(http.StatusNoContent)
+}
+
+func (s *server) startStructuralApply(c *gin.Context, nodeID, source string) (*configapply.Operation, bool) {
+	if s.cfg.EffectiveConfig == nil || s.cfg.ConfigApplies == nil {
+		writeError(c, http.StatusServiceUnavailable, "CONFIG_APPLY_UNAVAILABLE", "configuration apply is unavailable")
+		return nil, false
+	}
+	doc, err := s.cfg.EffectiveConfig.Get(c.Request.Context(), nodeID)
+	if err != nil {
+		mapError(c, err)
+		return nil, false
+	}
+	op, err := s.cfg.ConfigApplies.Apply(c.Request.Context(), configapply.Request{
+		NodeID: nodeID, Editable: doc.EditableContent, ExpectedDesiredSHA256: doc.DesiredSHA256,
+		ExpectedAppliedSHA256: doc.AppliedSHA256, ActorID: adminID(c), Source: source,
+	})
+	if err != nil {
+		if errors.Is(err, config.ErrEffectiveConflict) || errors.Is(err, configapply.ErrApplyInProgress) {
+			writeError(c, http.StatusConflict, "CONFIG_CONFLICT", "the configuration changed or another apply is running")
+		} else {
+			mapError(c, err)
+		}
+		return nil, false
+	}
+	go func(id string) { _ = s.cfg.ConfigApplies.Run(context.Background(), id) }(op.ID)
+	return op, true
 }
 
 // inboundErrorCode maps an error to a fixed audit/log code without details.

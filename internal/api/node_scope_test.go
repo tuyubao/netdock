@@ -130,18 +130,37 @@ func TestNodeScopedInboundMutationsBindThePathNode(t *testing.T) {
 	}
 	body = []byte(`{"tag":"v2-inbound","protocol":"VLESS","listen_address":"0.0.0.0","listen_port":9444,"enabled":true,"tls":{"server_name":"example.com","certificate_ref":"example.com.crt","key_ref":"example.com.key","alpn":["h2"]}}`)
 	created := e.do(t, http.MethodPost, "/api/v2/nodes/node-1/inbounds", body, login.cookie, login.csrf)
-	if created.Code != http.StatusCreated {
+	if created.Code != http.StatusAccepted {
 		t.Fatalf("create = %d %s", created.Code, created.Body.String())
 	}
-	var inbound inboundResponse
-	if err := json.Unmarshal(created.Body.Bytes(), &inbound); err != nil {
+	var createdBody struct {
+		Inbound inboundResponse `json:"inbound"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &createdBody); err != nil {
 		t.Fatal(err)
 	}
+	inbound := createdBody.Inbound
 	update := []byte(`{"expected_revision":1,"tag":"v2-updated"}`)
 	if response := e.do(t, http.MethodPatch, "/api/v2/nodes/node-other/inbounds/"+inbound.ID, update, login.cookie, login.csrf); response.Code != http.StatusNotFound {
 		t.Fatalf("cross-node update = %d, want 404", response.Code)
 	}
-	if response := e.do(t, http.MethodDelete, "/api/v2/nodes/node-1/inbounds/"+inbound.ID+"?expected_revision=1", nil, login.cookie, login.csrf); response.Code != http.StatusNoContent {
+	if response := e.do(t, http.MethodDelete, "/api/v2/nodes/node-1/inbounds/"+inbound.ID+"?expected_revision=1", nil, login.cookie, login.csrf); response.Code != http.StatusAccepted {
 		t.Fatalf("delete = %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestNodeScopedInboundCreateStartsStructuralConfigApply(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	body := []byte(`{"tag":"auto-apply","protocol":"TROJAN","listen_address":"0.0.0.0","listen_port":9445,"enabled":true,"tls":{"server_name":"example.com","certificate_ref":"example.com.crt","key_ref":"example.com.key"}}`)
+	response := e.do(t, http.MethodPost, "/api/v2/nodes/node-1/inbounds", body, login.cookie, login.csrf)
+	if response.Code != http.StatusAccepted || !strings.Contains(response.Body.String(), `"operation"`) || !strings.Contains(response.Body.String(), `"inbound"`) {
+		t.Fatalf("response=%d %s", response.Code, response.Body.String())
+	}
+	if e.configApply.request.NodeID != "node-1" || e.configApply.request.Source != "INBOUND" {
+		t.Fatalf("request=%+v", e.configApply.request)
+	}
+	if !strings.Contains(string(e.configApply.request.Editable), `{}`) {
+		t.Fatalf("editable=%s", e.configApply.request.Editable)
 	}
 }

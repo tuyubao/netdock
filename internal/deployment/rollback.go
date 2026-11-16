@@ -183,7 +183,7 @@ func (s *Service) Rollback(ctx context.Context, req RollbackRequest) (*Deploymen
 	}
 	dep.State = StateVerifying
 
-	healthContext, err := contextFromRendered(content)
+	healthContext, err := ContextFromRendered(content)
 	if err != nil {
 		return s.startRollback(ctx, lease, dep, generation, snapshot, "HEALTH_CONTEXT_INVALID", err)
 	}

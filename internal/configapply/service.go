@@ -20,7 +20,7 @@ type Effective interface {
 }
 
 type Validator interface {
-	Validate(context.Context, string, []byte) error
+	Validate(context.Context, string, []byte, []string) error
 }
 type RuntimeWriter interface {
 	Write(context.Context, string, []byte) error
@@ -111,7 +111,7 @@ func (s *Service) Run(ctx context.Context, id string) error {
 		return core.NewError(core.ErrNotFound, "configapply.Service.Run", "pending apply not found")
 	}
 	fail := func(code string, err error) error { s.fail(ctx, id, code); return err }
-	if err := s.validator.Validate(ctx, pending.request.NodeID, pending.prepared.Effective); err != nil {
+	if err := s.validator.Validate(ctx, pending.request.NodeID, pending.prepared.Effective, pending.prepared.Secrets); err != nil {
 		return fail("VALIDATION_FAILED", err)
 	}
 	if err := s.transition(ctx, id, StatePlanning); err != nil {

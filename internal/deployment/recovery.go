@@ -123,7 +123,7 @@ func (s *Service) finishRecoveredCandidate(ctx context.Context, lease *coordinat
 		dep.State = StateVerifying
 	}
 	_ = s.controller.Restart(ctx)
-	dc, err := contextFromRendered(content)
+	dc, err := ContextFromRendered(content)
 	if err != nil {
 		return s.recoverDegrade(ctx, lease, dep, generation, "HEALTH_CONTEXT_INVALID", err)
 	}
@@ -181,7 +181,7 @@ func (s *Service) restoreAndVerifyRollback(ctx context.Context, lease *coordinat
 		return s.recoverDegrade(ctx, lease, dep, generation, "ROLLBACK_RESTORE_FAILED", err)
 	}
 	_ = s.controller.Restart(ctx)
-	dc, err := contextFromRendered(content)
+	dc, err := ContextFromRendered(content)
 	if err != nil {
 		return s.recoverDegrade(ctx, lease, dep, generation, "ROLLBACK_CONTEXT_INVALID", err)
 	}

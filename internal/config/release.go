@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/oklog/ulid/v2"
 
@@ -46,6 +47,48 @@ func (s *Store) RuntimePath(nodeID string) string {
 // CurrentRuntimePath is the stable path configured as Xray's -c argument.
 func (s *Store) CurrentRuntimePath() string {
 	return filepath.Join(s.dir, runtimeDirName, "current.json")
+}
+
+// WriteRuntimeContent atomically replaces the stable runtime files without
+// creating a revision or rollback point.
+func (s *Store) WriteRuntimeContent(nodeID string, content []byte) error {
+	if strings.TrimSpace(nodeID) == "" {
+		return core.NewError(core.ErrInvalidArgument, "config.Store.WriteRuntimeContent", "node id is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(s.RuntimePath(nodeID)), 0o700); err != nil {
+		return err
+	}
+	for _, target := range []string{s.RuntimePath(nodeID), s.CurrentRuntimePath()} {
+		temp, err := os.CreateTemp(filepath.Dir(target), ".effective-*.json")
+		if err != nil {
+			return err
+		}
+		name := temp.Name()
+		if err := temp.Chmod(0o600); err != nil {
+			temp.Close()
+			_ = os.Remove(name)
+			return err
+		}
+		if _, err := temp.Write(content); err != nil {
+			temp.Close()
+			_ = os.Remove(name)
+			return err
+		}
+		if err := temp.Sync(); err != nil {
+			temp.Close()
+			_ = os.Remove(name)
+			return err
+		}
+		if err := temp.Close(); err != nil {
+			_ = os.Remove(name)
+			return err
+		}
+		if err := os.Rename(name, target); err != nil {
+			_ = os.Remove(name)
+			return err
+		}
+	}
+	return nil
 }
 
 // RuntimeHash returns the digest of the stable runtime file Xray loads.

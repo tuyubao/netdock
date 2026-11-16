@@ -21,6 +21,7 @@ import (
 	"netdock/internal/audit"
 	"netdock/internal/auth"
 	"netdock/internal/config"
+	"netdock/internal/configapply"
 	"netdock/internal/control"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
@@ -82,6 +83,7 @@ type App struct {
 	deployments   *deployment.Service
 	drafts        *config.DraftService
 	effective     *config.EffectiveService
+	configApplies api.ConfigApplyService
 	subscriptions *subscription.Service
 	policy        *policy.Service
 	monitor       *monitoring.Service
@@ -382,6 +384,12 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if a.controlMode {
+		a.configApplies, err = configapply.NewRemoteService(a.db, a.effective, remoteEffectiveDispatcher{remote: a.remote})
+		if err != nil {
+			return err
+		}
+	}
 	a.resultWorker, err = control.NewResultWorker(a.db, a.agentCommands, time.Now)
 	if err != nil {
 		return err
@@ -452,6 +460,15 @@ func (a *App) composeStep(ctx context.Context) error {
 			Listeners: &health.ProcListenerInspector{},
 			Canary:    health.NewTLSCanary(health.DefaultCanaryTimeout, a.deps.HealthServerName, a.deps.HealthRootCAs),
 			Logger:    a.logger,
+		})
+		if err != nil {
+			return err
+		}
+		a.configApplies, err = configapply.NewService(configapply.ServiceConfig{
+			DB: a.db, Effective: a.effective,
+			Validator: configapply.FileValidator{Validator: validator, Dir: filepath.Join(a.cfg.DataDir, "config", "candidates")},
+			Writer:    configapply.StoreWriter{Store: a.store}, Controller: a.controller,
+			Health: configapply.LayeredHealth{Checker: checker},
 		})
 		if err != nil {
 			return err
@@ -585,8 +602,8 @@ func (a *App) composeStep(ctx context.Context) error {
 		Remote:   a.remote,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
-		EffectiveConfig: a.effective,
-		Operations:      operatorActions, System: systemStatus,
+		EffectiveConfig: a.effective, ConfigApplies: a.configApplies,
+		Operations: operatorActions, System: systemStatus,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, AgentRuntime: a.agentRuntimeReadiness(), ControlMode: a.controlMode,
 		Audits: audits, Logger: a.logger,
@@ -607,6 +624,13 @@ func (p effectiveDesiredProvider) Desired(ctx context.Context, nodeID string) (c
 		return config.DesiredState{}, err
 	}
 	return config.DesiredState{Generation: snapshot.Generation, Config: snapshot.Config}, nil
+}
+
+type remoteEffectiveDispatcher struct{ remote *control.RemoteService }
+
+func (d remoteEffectiveDispatcher) DispatchEffective(ctx context.Context, nodeID, operationID string, prepared *config.PreparedDocument, expected string) error {
+	_, err := d.remote.ApplyEffective(ctx, nodeID, operationID, prepared, expected)
+	return err
 }
 
 // unavailableDeployer keeps the management API composed while the deployment
