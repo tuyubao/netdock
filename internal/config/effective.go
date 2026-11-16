@@ -89,8 +89,20 @@ func NewEffectiveService(cfg EffectiveServiceConfig) (*EffectiveService, error) 
 }
 
 func (s *EffectiveService) Prepare(ctx context.Context, input ApplyInput) (*PreparedDocument, error) {
+	prepared, err := s.Preview(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Accept(ctx, input, prepared); err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
+// Preview composes a candidate without changing persistent desired state.
+func (s *EffectiveService) Preview(ctx context.Context, input ApplyInput) (*PreparedDocument, error) {
 	if strings.TrimSpace(input.NodeID) == "" {
-		return nil, core.NewError(core.ErrInvalidArgument, "config.EffectiveService.Prepare", "node id is required")
+		return nil, core.NewError(core.ErrInvalidArgument, "config.EffectiveService.Preview", "node id is required")
 	}
 	editable, err := decodeEditable(input.Editable)
 	if err != nil {
@@ -106,15 +118,22 @@ func (s *EffectiveService) Prepare(ctx context.Context, input ApplyInput) (*Prep
 	}
 	sum := sha256.Sum256(content)
 	digest := hex.EncodeToString(sum[:])
+	return &PreparedDocument{Effective: content, Editable: append([]byte(nil), input.Editable...), SHA256: digest, Generation: state.Generation + 1}, nil
+}
+
+// Accept persists a candidate only after external validation succeeded.
+func (s *EffectiveService) Accept(ctx context.Context, input ApplyInput, prepared *PreparedDocument) error {
+	if prepared == nil || prepared.SHA256 == "" {
+		return core.NewError(core.ErrInvalidArgument, "config.EffectiveService.Accept", "prepared configuration is required")
+	}
 	active, err := s.keyring.Active()
 	if err != nil {
-		return nil, core.NewErrorf(core.ErrUnavailable, "config.EffectiveService.Prepare", "load active key: %v", err)
+		return core.NewErrorf(core.ErrUnavailable, "config.EffectiveService.Accept", "load active key: %v", err)
 	}
 	ciphertext, nonce, err := active.Seal(input.Editable, effectiveAAD(input.NodeID))
 	if err != nil {
-		return nil, core.NewErrorf(core.ErrInternal, "config.EffectiveService.Prepare", "encrypt editable configuration: %v", err)
+		return core.NewErrorf(core.ErrInternal, "config.EffectiveService.Accept", "encrypt editable configuration: %v", err)
 	}
-	generation := state.Generation + 1
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
 		var desiredSHA, appliedSHA string
 		err := tx.QueryRowContext(ctx, `SELECT desired_sha256, applied_sha256 FROM effective_configs WHERE node_id=?`, input.NodeID).Scan(&desiredSHA, &appliedSHA)
@@ -137,17 +156,26 @@ func (s *EffectiveService) Prepare(ctx context.Context, input ApplyInput) (*Prep
 			ON CONFLICT(node_id) DO UPDATE SET editable_content=NULL,editable_ciphertext=excluded.editable_ciphertext,
 			editable_nonce=excluded.editable_nonce,key_version=excluded.key_version,desired_sha256=excluded.desired_sha256,
 			updated_by_admin_id=excluded.updated_by_admin_id,updated_at_ms=unixepoch('subsec')*1000`,
-			input.NodeID, ciphertext, nonce, active.KeyVersion(), digest, admin)
+			input.NodeID, ciphertext, nonce, active.KeyVersion(), prepared.SHA256, admin)
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE nodes SET desired_generation=?, updated_at_ms=unixepoch('subsec')*1000 WHERE id=?`, generation, input.NodeID)
+		_, err = tx.ExecContext(ctx, `UPDATE nodes SET desired_generation=?, updated_at_ms=unixepoch('subsec')*1000 WHERE id=?`, prepared.Generation, input.NodeID)
 		return err
 	})
+	return err
+}
+
+// MarkApplied advances the applied digest after authoritative verification.
+func (s *EffectiveService) MarkApplied(ctx context.Context, nodeID, digest string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE effective_configs SET applied_sha256=?, updated_at_ms=unixepoch('subsec')*1000 WHERE node_id=? AND desired_sha256=?`, digest, nodeID, digest)
 	if err != nil {
-		return nil, err
+		return core.NewErrorf(core.ErrUnavailable, "config.EffectiveService.MarkApplied", "update applied digest: %v", err)
 	}
-	return &PreparedDocument{Effective: content, Editable: append([]byte(nil), input.Editable...), SHA256: digest, Generation: generation}, nil
+	if count, _ := result.RowsAffected(); count != 1 {
+		return core.NewError(ErrEffectiveConflict, "config.EffectiveService.MarkApplied", "the desired configuration changed before verification")
+	}
+	return nil
 }
 
 func (s *EffectiveService) Get(ctx context.Context, nodeID string) (*EffectiveDocument, error) {
