@@ -16,6 +16,7 @@ import (
 	"github.com/oklog/ulid/v2"
 
 	"netdock/internal/agentproto"
+	"netdock/internal/config"
 	"netdock/internal/coordination"
 	"netdock/internal/core"
 	"netdock/internal/core/xray"
@@ -454,6 +455,31 @@ func (r *RemoteService) enqueueReconcile(ctx context.Context, rendered *Rendered
 	return command, nil
 }
 
+// ApplyEffective queues a validated effective candidate with no automatic rollback.
+func (r *RemoteService) ApplyEffective(ctx context.Context, nodeID, operationID string,
+	prepared *config.PreparedDocument, expectedActiveSHA256 string) (*Command, error) {
+	if prepared == nil || prepared.SHA256 == "" {
+		return nil, core.NewError(core.ErrInvalidArgument, "control.RemoteService.ApplyEffective", "prepared configuration is required")
+	}
+	payload := agentproto.ApplyConfigPayload{
+		OperationID: operationID, ProposedPlan: "RESTART", NoRollback: true,
+		Generation: prepared.Generation, ConfigSHA256: prepared.SHA256,
+		Config: prepared.Effective, ExpectedActiveSHA256: expectedActiveSHA256,
+		Reason: "effective-config",
+	}
+	command, err := r.commands.Enqueue(ctx, EnqueueRequest{NodeID: nodeID,
+		Type: agentproto.CommandApplyConfig, Generation: prepared.Generation,
+		Deadline: 5 * time.Minute, Payload: payload})
+	if err != nil {
+		return nil, err
+	}
+	if err := r.insertContext(ctx, command.ID, "EFFECTIVE_APPLY", nodeID, operationID,
+		prepared.Generation, prepared.SHA256, command.FencingToken); err != nil {
+		return nil, err
+	}
+	return command, nil
+}
+
 // Observe queues an OBSERVE_STATUS command.
 func (r *RemoteService) Observe(ctx context.Context, nodeID string) (*Command, error) {
 	return r.commands.Enqueue(ctx, EnqueueRequest{
@@ -674,12 +700,39 @@ func (w *ResultWorker) RunOnce(ctx context.Context) error {
 			w.convergeDeploy(ctx, *command, item.nodeID, item.resourceID, item.generation, item.subject)
 		case "RECONCILE":
 			w.convergeReconcile(ctx, *command, item.nodeID, item.generation, item.subject)
+		case "EFFECTIVE_APPLY":
+			w.convergeEffectiveApply(ctx, *command, item.nodeID, item.resourceID, item.subject)
 		}
 		_, _ = w.db.ExecContext(ctx, `
 			UPDATE command_contexts SET state = 'DONE', updated_at_ms = ?
 			WHERE command_id = ? AND state = 'PENDING'`, w.now().UnixMilli(), item.commandID)
 	}
 	return nil
+}
+
+func (w *ResultWorker) convergeEffectiveApply(ctx context.Context, command Command, nodeID, operationID, subject string) {
+	now := w.now().UnixMilli()
+	var result agentproto.ApplyConfigResult
+	_ = json.Unmarshal(command.Result, &result)
+	succeeded := command.State == agentproto.StateSucceeded && result.Healthy && !result.RolledBack &&
+		result.ObservedActiveSHA256 == subject && result.OperationID == operationID
+	state, code, message := "FAILED", command.ErrorCode, "the remote configuration apply failed"
+	if succeeded {
+		state, code, message = "SUCCEEDED", "", ""
+	}
+	_ = database.WithImmediateTx(ctx, w.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE config_apply_operations SET state=?,error_code=NULLIF(?,''),error_message=?,updated_at_ms=?,finished_at_ms=? WHERE id=? AND node_id=?`, state, code, message, now, now, operationID, nodeID); err != nil {
+			return err
+		}
+		if succeeded {
+			if _, err := tx.ExecContext(ctx, `UPDATE effective_configs SET applied_sha256=?,updated_at_ms=? WHERE node_id=? AND desired_sha256=?`, subject, now, nodeID, subject); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE nodes SET observed_generation=CASE WHEN observed_generation<? THEN ? ELSE observed_generation END,updated_at_ms=? WHERE id=?`, result.Generation, result.Generation, now, nodeID)
+			return err
+		}
+		return nil
+	})
 }
 
 func (w *ResultWorker) convergeDeploy(ctx context.Context, command Command, nodeID, deploymentID string,

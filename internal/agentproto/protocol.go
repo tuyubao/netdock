@@ -240,6 +240,9 @@ type ReconcileUsersPayload struct {
 
 // ApplyConfigPayload carries a rendered, node-independent configuration.
 type ApplyConfigPayload struct {
+	OperationID          string          `json:"operation_id,omitempty"`
+	ProposedPlan         string          `json:"proposed_plan,omitempty"`
+	NoRollback           bool            `json:"no_rollback,omitempty"`
 	Generation           int64           `json:"generation"`
 	ConfigSHA256         string          `json:"config_sha256"`
 	Config               json.RawMessage `json:"config"`
@@ -303,6 +306,9 @@ type CheckResult struct {
 
 // ApplyConfigResult is the transactional apply/rollback report.
 type ApplyConfigResult struct {
+	OperationID          string        `json:"operation_id,omitempty"`
+	AppliedPlan          string        `json:"applied_plan,omitempty"`
+	Phases               []string      `json:"phases,omitempty"`
 	Generation           int64         `json:"generation"`
 	ConfigSHA256         string        `json:"config_sha256"`
 	ObservedActiveSHA256 string        `json:"observed_active_sha256"`

@@ -313,6 +313,7 @@ func (e *LocalExecutor) restart(ctx context.Context, command agentproto.Command,
 func (e *LocalExecutor) applyConfig(ctx context.Context, command agentproto.Command,
 	result func(agentproto.CommandState, any, string) agentproto.CommandResult) agentproto.CommandResult {
 	var payload agentproto.ApplyConfigPayload
+	phases := []string{"VALIDATING"}
 	if err := json.Unmarshal(command.Payload, &payload); err != nil {
 		return result(agentproto.StateFailed, nil, "INVALID_PAYLOAD")
 	}
@@ -339,12 +340,14 @@ func (e *LocalExecutor) applyConfig(ctx context.Context, command agentproto.Comm
 	validation, err := e.validator.Validate(ctx, candidatePath, secrets)
 	if err != nil || !validation.Valid {
 		return result(agentproto.StateFailed, agentproto.ApplyConfigResult{
+			OperationID: payload.OperationID, AppliedPlan: "RESTART", Phases: append(phases, "FAILED"),
 			Generation: payload.Generation, ConfigSHA256: payload.ConfigSHA256,
 			Checks: []agentproto.CheckResult{{Name: "pinned_validation", Passed: false,
 				Detail: "the pinned Xray validator rejected the candidate"}},
 			ObservedAtMs: e.now().UnixMilli(),
 		}, "CONFIG_VALIDATION_FAILED")
 	}
+	phases = append(phases, "PLANNING", "WRITING_CONFIG")
 	previousActive, _ := e.readActive()
 	previousMeta, _ := json.Marshal(meta)
 	statusBefore, _ := e.controller.Status(ctx)
@@ -357,15 +360,33 @@ func (e *LocalExecutor) applyConfig(ctx context.Context, command agentproto.Comm
 		return result(agentproto.StateFailed, nil, "ACTIVE_META_WRITE_FAILED")
 	}
 	if err := e.controller.Restart(ctx); err != nil {
+		if payload.NoRollback {
+			return result(agentproto.StateFailed, agentproto.ApplyConfigResult{
+				OperationID: payload.OperationID, AppliedPlan: "RESTART",
+				Generation: payload.Generation, ConfigSHA256: payload.ConfigSHA256,
+				ObservedActiveSHA256: payload.ConfigSHA256, Degraded: true,
+				Phases: append(phases, "RESTARTING", "FAILED"), ObservedAtMs: e.now().UnixMilli(),
+			}, "RESTART_FAILED")
+		}
 		return e.rollback(ctx, payload, previousActive, previousMeta, result, "RESTART_FAILED")
 	}
+	phases = append(phases, "RESTARTING", "HEALTH_CHECKING")
 	report := e.checkHealth(ctx, firstServerName(payload.Inbounds), deploymentContext(localized, payload.Inbounds, statusBefore.PID))
 	if report.Healthy {
 		return result(agentproto.StateSucceeded, agentproto.ApplyConfigResult{
+			OperationID: payload.OperationID, AppliedPlan: "RESTART", Phases: append(phases, "VERIFYING", "SUCCEEDED"),
 			Generation: payload.Generation, ConfigSHA256: payload.ConfigSHA256,
 			ObservedActiveSHA256: payload.ConfigSHA256, Healthy: true,
 			Checks: checks(report), ObservedAtMs: e.now().UnixMilli(),
 		}, "")
+	}
+	if payload.NoRollback {
+		return result(agentproto.StateFailed, agentproto.ApplyConfigResult{
+			OperationID: payload.OperationID, AppliedPlan: "RESTART", Phases: append(phases, "FAILED"),
+			Generation: payload.Generation, ConfigSHA256: payload.ConfigSHA256,
+			ObservedActiveSHA256: payload.ConfigSHA256, Healthy: false, Degraded: true,
+			Checks: checks(report), ObservedAtMs: e.now().UnixMilli(),
+		}, "HEALTH_CHECK_FAILED")
 	}
 	return e.rollback(ctx, payload, previousActive, previousMeta, result, "HEALTH_CHECK_FAILED")
 }

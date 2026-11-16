@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -339,6 +340,49 @@ func TestExecutorRollsBackFailedHealth(t *testing.T) {
 	after, _ := os.ReadFile(filepath.Join(f.dir, "config", "active.json"))
 	if string(after) != string(before) {
 		t.Fatal("the previous active config was not restored")
+	}
+}
+
+func TestExecutorEffectiveConfigFailureDoesNotRollbackAndReportsPhases(t *testing.T) {
+	f := newExecutorFixture(t, true)
+	firstTemplate := executorTemplate(18443)
+	firstInbounds := executorInbounds(18443)
+	if first := f.executor.Execute(context.Background(), applyCommand(t, "cmd-first", 1, firstTemplate, firstInbounds, "")); first.State != agentproto.StateSucceeded {
+		t.Fatalf("first apply = %+v", first)
+	}
+
+	command := applyCommand(t, "cmd-effective", 2, executorTemplate(18444), executorInbounds(18444), agentproto.Digest(firstTemplate))
+	var payload agentproto.ApplyConfigPayload
+	if err := json.Unmarshal(command.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	payload.OperationID = "apply-remote-1"
+	payload.ProposedPlan = "HOT"
+	payload.NoRollback = true
+	command.Payload, _ = json.Marshal(payload)
+	command.PayloadSHA256 = agentproto.Digest(command.Payload)
+	f.health.failNext = 1
+	result := f.executor.Execute(context.Background(), command)
+	if result.State != agentproto.StateFailed || result.ErrorCode != "HEALTH_CHECK_FAILED" {
+		t.Fatalf("result = %+v", result)
+	}
+	var applied agentproto.ApplyConfigResult
+	if err := json.Unmarshal(result.Result, &applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied.OperationID != "apply-remote-1" || applied.AppliedPlan != "RESTART" || applied.RolledBack || !applied.Degraded {
+		t.Fatalf("applied = %+v", applied)
+	}
+	wantPhases := []string{"VALIDATING", "PLANNING", "WRITING_CONFIG", "RESTARTING", "HEALTH_CHECKING", "FAILED"}
+	if strings.Join(applied.Phases, ",") != strings.Join(wantPhases, ",") {
+		t.Fatalf("phases = %v", applied.Phases)
+	}
+	after, err := os.ReadFile(filepath.Join(f.dir, "config", "active.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(after, []byte(`"port": 18444`)) && !bytes.Contains(after, []byte(`"port":18444`)) {
+		t.Fatal("failed candidate was rolled back")
 	}
 }
 
