@@ -1566,6 +1566,46 @@ paths:
       responses:
         "200": { description: Revision metadata and summary }
         "404": { description: NOT_FOUND }
+  /api/v2/nodes/{node_id}/config/effective:
+    get:
+      summary: Read the effective Xray configuration and protected ranges
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Effective configuration }
+        "403": { description: Management role required }
+  /api/v2/nodes/{node_id}/config/apply:
+    post:
+      summary: Validate and apply editable Xray configuration
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [editable]
+              properties:
+                editable: { type: object }
+                expected_desired_sha256: { type: string }
+                expected_applied_sha256: { type: string }
+      responses:
+        "202": { description: Apply accepted }
+        "400": { description: Invalid or protected configuration }
+        "409": { description: Stale editor or apply already active }
+  /api/v2/nodes/{node_id}/config/applies/{operation_id}:
+    get:
+      summary: Read configuration apply progress
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: operation_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Apply operation }
+        "404": { description: Apply not found for node }
   /api/v2/nodes/{node_id}/traffic/series:
     get:
       summary: Node-scoped traffic series

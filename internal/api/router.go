@@ -83,6 +83,8 @@ type RouterConfig struct {
 	Inbounds          InboundMutations
 	InboundQuery      InboundQueries
 	Drafts            *config.DraftService
+	EffectiveConfig   EffectiveConfigReader
+	ConfigApplies     ConfigApplyService
 	Operations        OperatorActions
 	System            SystemStatusProvider
 	Admins            *auth.AdminRepository
@@ -312,6 +314,9 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	v2.POST("/users/:id/rotate", s.rotateUser)
 	v2.GET("/nodes/:node_id/commands", s.listAgentCommands)
 	v2.GET("/nodes/:node_id/status", s.nodeStatus)
+	v2.GET("/nodes/:node_id/config/effective", s.getEffectiveConfig)
+	v2.POST("/nodes/:node_id/config/apply", s.applyEffectiveConfig)
+	v2.GET("/nodes/:node_id/config/applies/:operation_id", s.getConfigApply)
 	v2.GET("/nodes/:node_id/inbounds", scopeNodeQuery(), s.listInbounds)
 	v2.GET("/nodes/:node_id/inbounds/:id", s.getScopedInbound)
 	v2.POST("/nodes/:node_id/inbounds", s.createScopedInbound)

@@ -111,6 +111,8 @@ type apiEnv struct {
 	controlNodes *control.NodeService
 	enrollment   *control.EnrollmentService
 	commands     *control.CommandService
+	effective    *apiEffectiveConfig
+	configApply  *apiConfigApply
 	adminRepo    *auth.AdminRepository
 	adminName    string
 	password     string
@@ -239,6 +241,12 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	if err != nil {
 		t.Fatalf("control.NewRemoteService: %v", err)
 	}
+	effective := &apiEffectiveConfig{doc: &config.EffectiveDocument{
+		Content: []byte(`{"api":{"tag":"api"},"inbounds":[]}`), EditableContent: []byte(`{}`),
+		DesiredSHA256: "desired-sha", AppliedSHA256: "applied-sha",
+		Protected: []config.ProtectedRange{{Path: "/api"}, {Path: "/inbounds"}},
+	}}
+	configApply := newAPIConfigApply()
 	diagnosticService, err := diagnostic.NewService(diagnostic.ServiceConfig{
 		DB: db, Stats: apiStatsProbe{},
 	})
@@ -271,7 +279,8 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		Subscriptions: subscriptionService, Policies: policyService,
 		Monitor: monitorService, Webhooks: webhookStore, Diagnostics: diagnosticService,
 		ControlNodes: controlNodes, ControlEnrollment: enrollment, Commands: agentCommands,
-		Remote:   remoteService,
+		Remote:          remoteService,
+		EffectiveConfig: effective, ConfigApplies: configApply,
 		Deployer: deployer, DeploymentQuery: deployment.NewRepository(db),
 		Inbounds: inboundService, InboundQuery: inbound.NewRepository(db),
 		Drafts: drafts, Rollbacker: rollbacker,
@@ -288,6 +297,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		drafts: drafts, rollbacker: rollbacker, operator: operator, system: system,
 		monitor: monitorService, webhooks: webhookStore, diagnostics: diagnosticService,
 		controlNodes: controlNodes, enrollment: enrollment, commands: agentCommands,
+		effective: effective, configApply: configApply,
 		adminRepo: adminRepo, adminName: username, password: password}
 }
 

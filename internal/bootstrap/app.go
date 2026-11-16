@@ -81,6 +81,7 @@ type App struct {
 	checkpoint    *config.Checkpointer
 	deployments   *deployment.Service
 	drafts        *config.DraftService
+	effective     *config.EffectiveService
 	subscriptions *subscription.Service
 	policy        *policy.Service
 	monitor       *monitoring.Service
@@ -350,6 +351,13 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.effective, err = config.NewEffectiveService(config.EffectiveServiceConfig{
+		DB: a.db, Keyring: keyring, Renderer: renderer,
+		Desired: effectiveDesiredProvider{users: a.users},
+	})
+	if err != nil {
+		return err
+	}
 	agentCA, err := control.LoadOrCreateCA(ctx, a.db, keyring, time.Now)
 	if err != nil {
 		return err
@@ -577,7 +585,8 @@ func (a *App) composeStep(ctx context.Context) error {
 		Remote:   a.remote,
 		Deployer: deployer, Rollbacker: rollbacker, DeploymentQuery: a.deployRepo,
 		Inbounds: a.inbounds, InboundQuery: inbound.NewRepository(a.db), Drafts: a.drafts,
-		Operations: operatorActions, System: systemStatus,
+		EffectiveConfig: a.effective,
+		Operations:      operatorActions, System: systemStatus,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, AgentRuntime: a.agentRuntimeReadiness(), ControlMode: a.controlMode,
 		Audits: audits, Logger: a.logger,
@@ -588,6 +597,16 @@ func (a *App) composeStep(ctx context.Context) error {
 	a.engine = engine
 	a.supervisor = a.buildSupervisor()
 	return nil
+}
+
+type effectiveDesiredProvider struct{ users *user.Repository }
+
+func (p effectiveDesiredProvider) Desired(ctx context.Context, nodeID string) (config.DesiredState, error) {
+	snapshot, err := p.users.SnapshotDesired(ctx, nodeID)
+	if err != nil {
+		return config.DesiredState{}, err
+	}
+	return config.DesiredState{Generation: snapshot.Generation, Config: snapshot.Config}, nil
 }
 
 // unavailableDeployer keeps the management API composed while the deployment
