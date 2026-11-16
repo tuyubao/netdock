@@ -36,7 +36,11 @@ type UserView struct {
 	// ID is the user identifier.
 	ID string
 	// DisplayName is the human readable name.
-	DisplayName string
+	DisplayName        string
+	Username           string
+	Role               string
+	LoginEnabled       bool
+	MustChangePassword bool
 	// Status is the business state.
 	Status string
 	// ExpiresAtMs is the optional expiry timestamp.
@@ -69,7 +73,7 @@ type InboundView struct {
 func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, error) {
 	const op = "user.Repository.ListUsers"
 	query := `
-		SELECT u.id, u.display_name, u.status, u.expires_at_ms, u.traffic_limit_bytes,
+		SELECT u.id, u.display_name, COALESCE(u.username,''), u.role, u.login_enabled, u.must_change_password, u.status, u.expires_at_ms, u.traffic_limit_bytes,
 		       u.expiry_action, u.quota_action, u.created_at_ms, u.updated_at_ms,
 		       c.id, c.inbound_id, c.protocol, c.runtime_key, c.desired_present,
 		       c.sync_state, c.credential_verified, c.observed_present, c.generation
@@ -78,11 +82,13 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 	args := []any{}
 	if nodeID != "" {
 		query += `
-		WHERE u.id IN (
+		WHERE u.archived_at_ms IS NULL AND u.id IN (
 			SELECT c2.user_id FROM user_credentials c2
 			JOIN inbounds i2 ON i2.id = c2.inbound_id
 			WHERE i2.node_id = ?)`
 		args = append(args, nodeID)
+	} else {
+		query += ` WHERE u.archived_at_ms IS NULL`
 	}
 	query += ` ORDER BY u.created_at_ms ASC, c.runtime_key ASC`
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -106,12 +112,15 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 			observed          sql.NullInt64
 			generation        sql.NullInt64
 		)
-		if err := rows.Scan(&user.ID, &user.DisplayName, &user.Status, &expires, &limit,
+		var loginEnabled, mustChange int
+		if err := rows.Scan(&user.ID, &user.DisplayName, &user.Username, &user.Role, &loginEnabled, &mustChange, &user.Status, &expires, &limit,
 			&user.ExpiryAction, &user.QuotaAction, &user.CreatedAtMs, &user.UpdatedAtMs,
 			&credID, &inboundID, &protocol, &runtimeKey, &desiredPresent,
 			&syncState, &verified, &observed, &generation); err != nil {
 			return nil, core.NewErrorf(core.ErrUnavailable, op, "scan user: %v", err)
 		}
+		user.LoginEnabled = loginEnabled != 0
+		user.MustChangePassword = mustChange != 0
 		if expires.Valid {
 			user.ExpiresAtMs = &expires.Int64
 		}

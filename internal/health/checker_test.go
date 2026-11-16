@@ -57,11 +57,16 @@ func (s *fakeStats) ReadUserCounters(context.Context) (core.CounterSnapshot, err
 }
 
 type fakeListeners struct {
-	listeners []Listener
-	err       error
+	listeners  []Listener
+	err        error
+	processUID uint32
+	uidErr     error
 }
 
 func (l *fakeListeners) List(context.Context) ([]Listener, error) { return l.listeners, l.err }
+func (l *fakeListeners) ProcessUID(context.Context, int) (uint32, error) {
+	return l.processUID, l.uidErr
+}
 
 type fakeCanary struct{ err error }
 
@@ -127,6 +132,40 @@ func TestHealthyReportSetsEveryDimension(t *testing.T) {
 		if !seen[name] {
 			t.Fatalf("result %q missing from the report", name)
 		}
+	}
+}
+
+func TestDedicatedProcessUIDCanProveListenerOwnershipWhenProcFDsAreUnreadable(t *testing.T) {
+	cfg := healthyConfig()
+	cfg.AllowUIDOwnershipFallback = true
+	cfg.Listeners = &fakeListeners{
+		processUID: 996,
+		listeners:  []Listener{{Address: "0.0.0.0", Port: 8443, OwnerUID: 996, Listening: true}},
+	}
+	checker, err := NewChecker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := checker.Check(context.Background(), healthyContext())
+	if !report.Healthy || !report.ListenersOwned {
+		t.Fatalf("report = %+v, want dedicated UID ownership accepted", report)
+	}
+}
+
+func TestDedicatedProcessUIDFallbackRejectsAnotherUID(t *testing.T) {
+	cfg := healthyConfig()
+	cfg.AllowUIDOwnershipFallback = true
+	cfg.Listeners = &fakeListeners{
+		processUID: 996,
+		listeners:  []Listener{{Address: "0.0.0.0", Port: 8443, OwnerUID: 999, Listening: true}},
+	}
+	checker, err := NewChecker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := checker.Check(context.Background(), healthyContext())
+	if report.Healthy || report.ListenersOwned {
+		t.Fatalf("report = %+v, want a mismatched UID rejected", report)
 	}
 }
 

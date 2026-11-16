@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 )
 
@@ -57,12 +56,12 @@ func TestAdminRoleChangesProtectTheLastOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create first: %v", err)
 	}
-	second, err := repo.CreateWithRole(ctx, "owner-two", "correct horse battery staple", RoleOwner)
-	if err != nil {
-		t.Fatalf("Create second: %v", err)
+	if _, err := repo.CreateWithRole(ctx, "owner-two", "correct horse battery staple", RoleOwner); err == nil {
+		t.Fatal("created a second owner")
 	}
-	if _, err := repo.UpdateRole(ctx, first.ID, second.ID, RoleAdmin); err != nil {
-		t.Fatalf("demote second owner: %v", err)
+	second, err := repo.CreateWithRole(ctx, "admin-two", "correct horse battery staple", RoleAdmin)
+	if err != nil {
+		t.Fatalf("Create admin: %v", err)
 	}
 	if _, err := repo.UpdateRole(ctx, first.ID, first.ID, RoleAdmin); !errors.Is(err, ErrLastOwner) {
 		t.Fatalf("demote last owner error = %v, want ErrLastOwner", err)
@@ -81,41 +80,21 @@ func TestAdminRoleChangesProtectTheLastOwner(t *testing.T) {
 	}
 }
 
-func TestConcurrentLastOwnerDemotionsLeaveOneOwner(t *testing.T) {
+func TestOwnerCannotBePromotedOrDemoted(t *testing.T) {
 	repo := newAdminRepo(t, testDB(t))
 	ctx := context.Background()
 	first, err := repo.Create(ctx, "owner-one", "correct horse battery staple")
 	if err != nil {
 		t.Fatalf("Create first: %v", err)
 	}
-	second, err := repo.CreateWithRole(ctx, "owner-two", "correct horse battery staple", RoleOwner)
+	user, err := repo.CreateWithRole(ctx, "user-one", "correct horse battery staple", RoleUser)
 	if err != nil {
-		t.Fatalf("Create second: %v", err)
+		t.Fatal(err)
 	}
-	var wg sync.WaitGroup
-	results := make(chan error, 2)
-	for _, target := range []string{first.ID, second.ID} {
-		wg.Add(1)
-		go func(target string) {
-			defer wg.Done()
-			_, err := repo.UpdateRole(ctx, first.ID, target, RoleViewer)
-			results <- err
-		}(target)
+	if _, err := repo.UpdateRole(ctx, first.ID, user.ID, RoleOwner); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("promote owner error=%v", err)
 	}
-	wg.Wait()
-	close(results)
-	succeeded, refused := 0, 0
-	for err := range results {
-		switch {
-		case err == nil:
-			succeeded++
-		case errors.Is(err, ErrLastOwner):
-			refused++
-		default:
-			t.Fatalf("unexpected error: %v", err)
-		}
-	}
-	if succeeded != 1 || refused != 1 {
-		t.Fatalf("succeeded=%d refused=%d, want exactly one demotion", succeeded, refused)
+	if _, err := repo.UpdateRole(ctx, first.ID, first.ID, RoleUser); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("demote owner error=%v", err)
 	}
 }

@@ -373,11 +373,15 @@ func (r *Repository) recordGapTx(ctx context.Context, tx *sql.Tx, nodeID, epochI
 
 // --- cursor and ledger application ---
 
-// credentialForRuntimeKeyTx resolves the user and credential of a runtime
-// key.
-func (r *Repository) credentialForRuntimeKeyTx(ctx context.Context, tx *sql.Tx, runtimeKey string) (userID, credentialID string, err error) {
+// credentialForRuntimeKeyTx resolves the user and credential of a runtime key
+// belonging to the reporting node. Runtime keys from another node must never
+// be attributed to this node's ledger.
+func (r *Repository) credentialForRuntimeKeyTx(ctx context.Context, tx *sql.Tx, nodeID, runtimeKey string) (userID, credentialID string, err error) {
 	err = tx.QueryRowContext(ctx, `
-		SELECT user_id, id FROM user_credentials WHERE runtime_key = ?`, runtimeKey).Scan(&userID, &credentialID)
+		SELECT c.user_id, c.id
+		FROM user_credentials c
+		JOIN inbounds i ON i.id = c.inbound_id
+		WHERE c.runtime_key = ? AND i.node_id = ?`, runtimeKey, nodeID).Scan(&userID, &credentialID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", nil
 	}
@@ -428,16 +432,20 @@ func (r *Repository) upsertCursorTx(ctx context.Context, tx *sql.Tx, nodeID, epo
 // hashes the whole window including the runtime key: two users that happen
 // to share a counter window are distinct entries, while a replayed window
 // for the same user is silently skipped.
-func (r *Repository) insertLedgerTx(ctx context.Context, tx *sql.Tx, nodeID, userID, credentialID, epochID, runtimeKey string, direction core.Direction, delta, before, after int64) (bool, error) {
+func (r *Repository) insertLedgerTx(ctx context.Context, tx *sql.Tx, nodeID, userID, credentialID, epochID, runtimeKey string, direction core.Direction, delta, before, after, observedAtMs int64) (bool, error) {
 	key := ledgerIdempotencyKey(nodeID, epochID, runtimeKey, string(direction), before, after)
+	observed := any(observedAtMs)
+	if observedAtMs <= 0 {
+		observed = time.Now().UnixMilli()
+	}
 	result, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO usage_ledger
 			(id, node_id, user_id, credential_id, core_epoch_id, direction,
 			 delta_bytes, counter_before, counter_after, observed_at_ms,
 			 idempotency_key, source)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, `+dbNow+`, ?, 'XRAY_STATS')`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'XRAY_STATS')`,
 		ulid.Make().String(), nodeID, userID, credentialID, epochID, string(direction),
-		delta, before, after, key)
+		delta, before, after, observed, key)
 	if err != nil {
 		return false, core.NewErrorf(core.ErrUnavailable, "traffic.Repository.insertLedger", "insert ledger entry: %v", err)
 	}
@@ -478,6 +486,19 @@ type sampleItem struct {
 // delta: the unprovable first value never enters the ledger. Subsequent
 // samples count normally from that baseline.
 func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoch, counters []core.UserCounter) (ApplyResult, error) {
+	return r.applySampleAt(ctx, nodeID, epoch, counters, 0)
+}
+
+// ApplySampleAt applies a remote Agent sample using its validated sampling
+// timestamp, so offline uploads remain in their original reporting bucket.
+func (r *Repository) ApplySampleAt(ctx context.Context, nodeID string, epoch *Epoch, counters []core.UserCounter, observedAtMs int64) (ApplyResult, error) {
+	if observedAtMs <= 0 {
+		return ApplyResult{}, core.NewError(core.ErrInvalidArgument, "traffic.Repository.ApplySampleAt", "observed time is required")
+	}
+	return r.applySampleAt(ctx, nodeID, epoch, counters, observedAtMs)
+}
+
+func (r *Repository) applySampleAt(ctx context.Context, nodeID string, epoch *Epoch, counters []core.UserCounter, observedAtMs int64) (ApplyResult, error) {
 	var result ApplyResult
 	err := database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
 		// Re-read the epoch inside the transaction: a concurrent sample
@@ -516,7 +537,7 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 			if counter.RuntimeKey == "" {
 				continue
 			}
-			userID, credentialID, err := r.credentialForRuntimeKeyTx(ctx, tx, counter.RuntimeKey)
+			userID, credentialID, err := r.credentialForRuntimeKeyTx(ctx, tx, nodeID, counter.RuntimeKey)
 			if err != nil {
 				return err
 			}
@@ -611,7 +632,7 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 				if err := r.upsertCursorTx(ctx, tx, nodeID, epoch.ID, key, item.counter.Direction, after, BaselineKnownZeroNewEpoch); err != nil {
 					return err
 				}
-				inserted, err := r.insertLedgerTx(ctx, tx, nodeID, item.userID, item.credentialID, epoch.ID, key, item.counter.Direction, after, 0, after)
+				inserted, err := r.insertLedgerTx(ctx, tx, nodeID, item.userID, item.credentialID, epoch.ID, key, item.counter.Direction, after, 0, after, observedAtMs)
 				if err != nil {
 					return err
 				}
@@ -666,7 +687,7 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 					return err
 				}
 				if delta > 0 {
-					inserted, err := r.insertLedgerTx(ctx, tx, nodeID, item.userID, item.credentialID, epoch.ID, key, item.counter.Direction, delta, cursor.last, after)
+					inserted, err := r.insertLedgerTx(ctx, tx, nodeID, item.userID, item.credentialID, epoch.ID, key, item.counter.Direction, delta, cursor.last, after, observedAtMs)
 					if err != nil {
 						return err
 					}
@@ -685,8 +706,12 @@ func (r *Repository) ApplySample(ctx context.Context, nodeID string, epoch *Epoc
 				return err
 			}
 		}
+		lastSampled := observedAtMs
+		if lastSampled <= 0 {
+			lastSampled = time.Now().UnixMilli()
+		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE core_epochs SET last_sampled_at_ms = `+dbNow+` WHERE id = ?`, epoch.ID); err != nil {
+			UPDATE core_epochs SET last_sampled_at_ms = ? WHERE id = ?`, lastSampled, epoch.ID); err != nil {
 			return core.NewErrorf(core.ErrUnavailable, "traffic.Repository.ApplySample", "update last sample: %v", err)
 		}
 		return nil

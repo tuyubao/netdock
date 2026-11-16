@@ -13,17 +13,19 @@ import (
 // adminDTO is the redacted administrator representation. It never carries a
 // password hash.
 type adminDTO struct {
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	Role        string `json:"role"`
-	Disabled    bool   `json:"disabled"`
-	CreatedAtMs int64  `json:"created_at_ms"`
-	UpdatedAtMs int64  `json:"updated_at_ms"`
+	ID                 string `json:"id"`
+	Username           string `json:"username"`
+	DisplayName        string `json:"display_name"`
+	Role               string `json:"role"`
+	MustChangePassword bool   `json:"must_change_password"`
+	Disabled           bool   `json:"disabled"`
+	CreatedAtMs        int64  `json:"created_at_ms"`
+	UpdatedAtMs        int64  `json:"updated_at_ms"`
 }
 
 func toAdminDTO(admin *auth.Admin) adminDTO {
 	return adminDTO{
-		ID: admin.ID, Username: admin.Username, Role: string(admin.Role),
+		ID: admin.ID, Username: admin.Username, DisplayName: admin.DisplayName, Role: string(admin.Role), MustChangePassword: admin.MustChangePassword,
 		Disabled: admin.DisabledAtMs != nil, CreatedAtMs: admin.CreatedAtMs,
 		UpdatedAtMs: admin.UpdatedAtMs,
 	}

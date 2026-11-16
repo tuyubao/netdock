@@ -136,6 +136,10 @@ func (s *server) createInbound(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "the request body is invalid")
 		return
 	}
+	s.createInboundRequest(c, req)
+}
+
+func (s *server) createInboundRequest(c *gin.Context, req inboundCreateRequest) {
 	created, err := s.cfg.Inbounds.Create(c.Request.Context(), inbound.CreateRequest{
 		NodeID: req.NodeID, Tag: req.Tag,
 		Protocol:      core.Protocol(strings.ToUpper(strings.TrimSpace(req.Protocol))),

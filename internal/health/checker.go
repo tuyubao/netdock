@@ -38,6 +38,10 @@ type Listener struct {
 	// OwnerPID is the process that owns the socket, or zero when the owner
 	// could not be verified.
 	OwnerPID int
+	// OwnerUID is the kernel-reported socket UID. It is used only when the
+	// caller explicitly allows the dedicated-service-UID fallback and procfs
+	// prevents resolving another user's file descriptors.
+	OwnerUID uint32
 	// Listening reports whether the socket is in the LISTEN state.
 	Listening bool
 
@@ -48,6 +52,12 @@ type Listener struct {
 // ListenerInspector lists the listening sockets of the host.
 type ListenerInspector interface {
 	List(ctx context.Context) ([]Listener, error)
+}
+
+// ProcessUIDInspector resolves the effective UID of the observed core PID.
+// ProcListenerInspector implements it without requiring ptrace access.
+type ProcessUIDInspector interface {
+	ProcessUID(ctx context.Context, pid int) (uint32, error)
 }
 
 // ListenerExpectation is one listener the deployment expects to exist.
@@ -131,18 +141,24 @@ type CheckerConfig struct {
 	Listeners       ListenerInspector
 	Canary          Canary
 	Logger          *slog.Logger
+	// AllowUIDOwnershipFallback permits listener ownership to be proven by a
+	// matching dedicated service UID when cross-UID /proc/<pid>/fd inspection
+	// is denied. Exact PID ownership remains preferred and a known mismatched
+	// PID is never accepted.
+	AllowUIDOwnershipFallback bool
 }
 
 // Checker runs the layered health checks.
 type Checker struct {
-	controller      core.ProcessController
-	version         VersionProbe
-	allowedVersions []string
-	users           core.RuntimeUserManager
-	stats           core.TrafficCounterReader
-	listeners       ListenerInspector
-	canary          Canary
-	logger          *slog.Logger
+	controller                core.ProcessController
+	version                   VersionProbe
+	allowedVersions           []string
+	users                     core.RuntimeUserManager
+	stats                     core.TrafficCounterReader
+	listeners                 ListenerInspector
+	canary                    Canary
+	logger                    *slog.Logger
+	allowUIDOwnershipFallback bool
 
 	mu sync.Mutex
 }
@@ -174,7 +190,7 @@ func NewChecker(cfg CheckerConfig) (*Checker, error) {
 	return &Checker{
 		controller: cfg.Controller, version: cfg.Version, allowedVersions: allowed,
 		users: cfg.Users, stats: cfg.Stats, listeners: cfg.Listeners, canary: cfg.Canary,
-		logger: logger,
+		logger: logger, allowUIDOwnershipFallback: cfg.AllowUIDOwnershipFallback,
 	}, nil
 }
 
@@ -285,6 +301,15 @@ func (c *Checker) Check(ctx context.Context, dc DeploymentContext) HealthReport 
 		if err != nil {
 			return false, "the listeners could not be inspected: " + err.Error()
 		}
+		var processUID uint32
+		uidKnown := false
+		if c.allowUIDOwnershipFallback && pid > 0 {
+			if resolver, ok := c.listeners.(ProcessUIDInspector); ok {
+				if resolved, resolveErr := resolver.ProcessUID(ctx, pid); resolveErr == nil && resolved > 0 {
+					processUID, uidKnown = resolved, true
+				}
+			}
+		}
 		for _, expected := range expectations {
 			found := false
 			for _, listener := range listeners {
@@ -294,7 +319,9 @@ func (c *Checker) Check(ctx context.Context, dc DeploymentContext) HealthReport 
 				if expected.Address != "" && !sameAddress(expected.Address, listener.Address) {
 					continue
 				}
-				if pid <= 0 || listener.OwnerPID != pid {
+				exactPID := pid > 0 && listener.OwnerPID == pid
+				dedicatedUID := listener.OwnerPID == 0 && uidKnown && listener.OwnerUID == processUID
+				if !exactPID && !dedicatedUID {
 					continue
 				}
 				found = true

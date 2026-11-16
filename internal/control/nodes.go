@@ -10,6 +10,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
+	"netdock/internal/agentproto"
 	"netdock/internal/core"
 	nodepkg "netdock/internal/nodes"
 )
@@ -180,7 +181,7 @@ func (s *NodeService) List(ctx context.Context) ([]Node, error) {
 
 // RecordHeartbeat updates the online status and capabilities after an
 // authenticated poll.
-func (s *NodeService) RecordHeartbeat(ctx context.Context, nodeID, version string, capabilities any) error {
+func (s *NodeService) RecordHeartbeat(ctx context.Context, nodeID, version string, capabilities any, host ...*agentproto.HostSnapshot) error {
 	const op = "control.NodeService.RecordHeartbeat"
 	encoded, err := json.Marshal(capabilities)
 	if err != nil {
@@ -201,7 +202,34 @@ func (s *NodeService) RecordHeartbeat(ctx context.Context, nodeID, version strin
 	if changed, _ := result.RowsAffected(); changed != 1 {
 		return ErrAgentUnauthorized
 	}
+	if len(host) > 0 && host[0] != nil {
+		telemetry, marshalErr := json.Marshal(host[0])
+		if marshalErr != nil {
+			return core.NewErrorf(core.ErrInternal, op, "encode host telemetry: %v", marshalErr)
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO agent_state (node_id,host_telemetry_json) VALUES (?,?) ON CONFLICT(node_id) DO UPDATE SET host_telemetry_json=excluded.host_telemetry_json`, nodeID, string(telemetry)); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "record host telemetry: %v", err)
+		}
+	}
 	return nil
+}
+
+// Telemetry returns the latest optional Agent host observation.
+func (s *NodeService) Telemetry(ctx context.Context, nodeID string) (*agentproto.HostSnapshot, error) {
+	var raw sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT host_telemetry_json FROM agent_state WHERE node_id=?`, nodeID).Scan(&raw); errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if !raw.Valid || raw.String == "" {
+		return nil, nil
+	}
+	var out agentproto.HostSnapshot
+	if err := json.Unmarshal([]byte(raw.String), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // MarkOffline transitions online nodes without a recent heartbeat.

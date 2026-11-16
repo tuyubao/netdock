@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"netdock/internal/agentproto"
+	"netdock/internal/operations"
 )
 
 // Executor performs one fixed command. It must not reach the network except
@@ -134,6 +135,8 @@ func (r *Runner) pollOnce(ctx context.Context) (bool, error) {
 		NodeID: r.cfg.NodeID, AgentVersion: r.cfg.AgentVersion,
 		Capabilities: Capabilities(), TrafficBacklog: backlog,
 	}
+	host := operations.ObserveHost(ctx)
+	request.Host = &agentproto.HostSnapshot{Available: host.Available, ObservedAtMs: host.ObservedAtMs, CPUUsagePercent: host.CPUUsagePercent, MemoryUsedBytes: host.MemoryUsedBytes, MemoryTotalBytes: host.MemoryTotalBytes, StorageUsedBytes: host.StorageUsedBytes, StorageTotalBytes: host.StorageTotalBytes, NetworkUpBps: host.NetworkUpBps, NetworkDownBps: host.NetworkDownBps}
 	if last != nil {
 		request.LastResult = &agentproto.CommandResult{
 			CommandID: last.CommandID, NodeID: r.cfg.NodeID,

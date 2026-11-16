@@ -146,8 +146,12 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	if err != nil {
 		t.Fatalf("subscription.NewTokenService: %v", err)
 	}
+	subscriptionConfigs, err := subscription.NewConfigStore(db)
+	if err != nil {
+		t.Fatalf("subscription.NewConfigStore: %v", err)
+	}
 	subscriptionService, err := subscription.NewService(subscription.ServiceConfig{
-		Tokens: subscriptionTokens, Users: userRepo,
+		Tokens: subscriptionTokens, Users: userRepo, Configs: subscriptionConfigs,
 		PublicBaseURL: "https://panel.example.com",
 	})
 	if err != nil {
@@ -539,7 +543,10 @@ func TestCreateUserRejectsSmuggledFieldsAndRequiresIdempotency(t *testing.T) {
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("smuggled-field status = %d, want 400", response.Code)
 	}
-	valid := []byte(`{"node_id":"node-1","inbound_id":"ib-1","display_name":"bob","protocol":"TROJAN","secret":"bob-secret-value"}`)
+	// The control plane generates the protocol credential when the console
+	// omits it. It is not the user's login password and must not be requested
+	// by the add-user form.
+	valid := []byte(`{"node_id":"node-1","inbound_id":"ib-1","display_name":"bob","username":"bob","protocol":"TROJAN"}`)
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(valid))
 	request.Header.Set("Content-Type", "application/json")
 	request.AddCookie(login.cookie)
@@ -585,6 +592,41 @@ func TestCreateUserRejectsSmuggledFieldsAndRequiresIdempotency(t *testing.T) {
 	}
 	if response.Body.String() != first {
 		t.Fatalf("replay returned a different operation:\n%s\n%s", first, response.Body.String())
+	}
+}
+
+func TestArchiveUserWithoutProxyCredentials(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	if _, err := e.db.Exec(`INSERT INTO users
+		(id, display_name, username, password_hash, role, login_enabled, status, created_at_ms, updated_at_ms)
+		VALUES ('account-only-user','Account only','account-only','unused','USER',1,'ACTIVE',1,1)`); err != nil {
+		t.Fatalf("insert account-only user: %v", err)
+	}
+
+	response := e.do(t, http.MethodDelete, "/api/v1/users/account-only-user", nil, login.cookie, login.csrf)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("archive account-only user status = %d, body = %s", response.Code, response.Body.String())
+	}
+	var archivedAt sql.NullInt64
+	var loginEnabled int
+	if err := e.db.QueryRow(`SELECT archived_at_ms,login_enabled FROM users WHERE id='account-only-user'`).Scan(&archivedAt, &loginEnabled); err != nil {
+		t.Fatalf("read archived user: %v", err)
+	}
+	if !archivedAt.Valid || loginEnabled != 0 {
+		t.Fatalf("archived_at_ms=%v login_enabled=%d, want archived and login disabled", archivedAt, loginEnabled)
+	}
+
+	create := []byte(`{"node_id":"node-1","inbound_id":"ib-1","display_name":"Replacement","username":"account-only","protocol":"TROJAN"}`)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(create))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "recreate-archived-username")
+	request.Header.Set("X-CSRF-Token", login.csrf)
+	request.AddCookie(login.cookie)
+	response = httptest.NewRecorder()
+	e.engine.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("recreate archived username status = %d, body = %s", response.Code, response.Body.String())
 	}
 }
 

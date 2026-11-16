@@ -151,13 +151,7 @@ func (s *server) previewSubscription(c *gin.Context) {
 // not distinguish unknown, revoked, expired and inactive-user tokens.
 func (s *server) publicSubscription(c *gin.Context) {
 	rawToken := c.Param("token")
-	if s.cfg.SubscriptionIPLimiter != nil && !s.cfg.SubscriptionIPLimiter.Allow(c.ClientIP()) {
-		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many subscription requests")
-		return
-	}
-	tokenKey := sha256Hex(rawToken)
-	if s.cfg.SubscriptionTokenLimiter != nil && !s.cfg.SubscriptionTokenLimiter.Allow(tokenKey) {
-		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many subscription requests")
+	if !s.allowPublicSubscription(c, rawToken) {
 		return
 	}
 	format, err := subscription.ParseFormat(strings.TrimSpace(c.Query("format")))
@@ -179,7 +173,24 @@ func (s *server) publicSubscription(c *gin.Context) {
 	c.Header("X-Robots-Tag", "noindex")
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("X-NetDock-Warnings", itoaHeader(len(rendered.Warnings)))
+	c.Header("X-NetDock-Config-Revision", strconv.FormatInt(rendered.Revision, 10))
 	c.Data(http.StatusOK, rendered.ContentType, rendered.Content)
+}
+
+func (s *server) subscriptionLanding(c *gin.Context) {
+	c.Redirect(http.StatusFound, "/")
+}
+
+func (s *server) allowPublicSubscription(c *gin.Context, rawToken string) bool {
+	if s.cfg.SubscriptionIPLimiter != nil && !s.cfg.SubscriptionIPLimiter.Allow(c.ClientIP()) {
+		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many subscription requests")
+		return false
+	}
+	if s.cfg.SubscriptionTokenLimiter != nil && !s.cfg.SubscriptionTokenLimiter.Allow(sha256Hex(rawToken)) {
+		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many subscription requests")
+		return false
+	}
+	return true
 }
 
 func sha256Hex(value string) string {

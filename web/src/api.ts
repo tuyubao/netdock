@@ -1,4 +1,4 @@
-import type { Admin, AgentCertificate, AgentCommand, AuditEntry, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EnrollmentToken, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, PolicyAction, PolicyStatus, RemoteAccepted, Revision, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
+import type { Admin, AgentCertificate, AgentCommand, Announcement, AuditEntry, ClientDownload, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EnrollmentToken, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, NodeStatus, Overview, PolicyAction, PolicyStatus, PortalOverview, RemoteAccepted, Revision, SubscriptionConfig, SubscriptionFieldError, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -27,6 +27,18 @@ function loadCSRF(): string {
 
 let csrf = loadCSRF()
 let unauthorizedHandler: (() => void) | null = null
+const readCache = new Map<string, Promise<unknown>>()
+const prefetchedReads = new Map<string, Promise<unknown>>()
+
+export function invalidateReadCache(prefix?: string) {
+  if (!prefix) {
+    readCache.clear()
+    prefetchedReads.clear()
+    return
+  }
+  for (const key of readCache.keys()) if (key.startsWith(prefix)) readCache.delete(key)
+  for (const key of prefetchedReads.keys()) if (key.startsWith(prefix)) prefetchedReads.delete(key)
+}
 
 // setUnauthorizedHandler installs the console-wide 401 handler. Returning a
 // cleanup keeps React StrictMode double-mounts from stacking callbacks.
@@ -39,7 +51,7 @@ export class APIError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message) }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function requestNetwork<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase()
   const headers = new Headers(init.headers)
   if (init.body) headers.set('Content-Type', 'application/json')
@@ -52,6 +64,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
     if (response.status === 401) {
       clearCSRF()
+      invalidateReadCache()
       unauthorizedHandler?.()
     }
     throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
@@ -60,7 +73,65 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response.json() as Promise<T>
 }
 
+function cacheableRead(path: string, init: RequestInit): boolean {
+  const method = (init.method ?? 'GET').toUpperCase()
+  return method === 'GET' && (/^\/api\/v2\/nodes\/[^/]+\/(?:inbounds|users)$/.test(path) || path === '/api/v2/users' || path === '/api/v1/policies' || path.startsWith('/api/v1/traffic/series?') || path.startsWith('/api/v1/traffic/ranking?'))
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  if ((init.method ?? 'GET').toUpperCase() === 'GET') {
+    const prefetched = prefetchedReads.get(path) as Promise<T> | undefined
+    if (prefetched) {
+      return prefetched.finally(() => {
+        if (prefetchedReads.get(path) === prefetched) prefetchedReads.delete(path)
+      })
+    }
+  }
+  if (cacheableRead(path, init)) {
+    const cached = readCache.get(path) as Promise<T> | undefined
+    if (cached) return cached
+    const pending = requestNetwork<T>(path, init).catch((error) => {
+      if (readCache.get(path) === pending) readCache.delete(path)
+      throw error
+    })
+    readCache.set(path, pending)
+    return pending
+  }
+  const result = await requestNetwork<T>(path, init)
+  if ((init.method ?? 'GET').toUpperCase() !== 'GET') invalidateReadCache()
+  return result
+}
+
+function prefetchRead(path: string): Promise<unknown> {
+  const existing = prefetchedReads.get(path)
+  if (existing) return existing
+  const pending = requestNetwork(path).catch((error) => {
+    if (prefetchedReads.get(path) === pending) prefetchedReads.delete(path)
+    throw error
+  })
+  prefetchedReads.set(path, pending)
+  return pending
+}
+
+async function requestText(path: string, init: RequestInit = {}): Promise<SubscriptionPreview> {
+  const method = (init.method ?? 'GET').toUpperCase()
+  const headers = new Headers(init.headers)
+  if (init.body) headers.set('Content-Type', 'application/json')
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    if (csrf) headers.set('X-CSRF-Token', csrf)
+    headers.set('Idempotency-Key', crypto.randomUUID())
+  }
+  const response = await fetch(path, { ...init, headers, credentials: 'include' })
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
+    if (response.status === 401) { clearCSRF(); invalidateReadCache(); unauthorizedHandler?.() }
+    throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
+  }
+  return { contentType: response.headers.get('Content-Type') ?? '', warnings: Number(response.headers.get('X-NetDock-Warnings') ?? 0), text: await response.text() }
+}
+
 export const api = {
+	overview: (since: number, until: number) => request<Overview>(`/api/v2/overview?since_ms=${since}&until_ms=${until}`),
   async login(username: string, password: string) {
     const result = await request<{ admin: Admin; csrf_token: string }>('/api/v1/auth/login', {
       method: 'POST', body: JSON.stringify({ username, password }),
@@ -71,19 +142,33 @@ export const api = {
   },
   async me() { const result = await request<{ admin: Admin }>('/api/v1/auth/me'); return result.admin },
   async logout() {
-    try { await request<void>('/api/v1/auth/logout', { method: 'POST' }) } finally { clearCSRF() }
+    try { await request<void>('/api/v1/auth/logout', { method: 'POST' }) } finally { clearCSRF(); invalidateReadCache() }
   },
-  inbounds: (node = '') => request<{ inbounds: Inbound[] }>(`/api/v1/inbounds${node ? `?node_id=${encodeURIComponent(node)}` : ''}`),
-  createInbound: (value: unknown) => request<Inbound>('/api/v1/inbounds', { method: 'POST', body: JSON.stringify(value) }),
-  updateInbound: (id: string, value: unknown) => request<Inbound>(`/api/v1/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
-  deleteInbound: (id: string, revision: number) => request<void>(`/api/v1/inbounds/${encodeURIComponent(id)}?expected_revision=${revision}`, { method: 'DELETE' }),
+  portal: () => request<PortalOverview>('/api/v1/portal'),
+  portalSubscriptions: () => request<{subscriptions:SubscriptionToken[]}>('/api/v1/portal/subscriptions'),
+  createPortalSubscription: (label:string) => request<CreatedSubscription>('/api/v1/portal/subscriptions',{method:'POST',body:JSON.stringify({label})}),
+  rotatePortalSubscription: (id:string) => request<CreatedSubscription>(`/api/v1/portal/subscriptions/${encodeURIComponent(id)}/rotate`,{method:'POST'}),
+  revokePortalSubscription: (id:string) => request<void>(`/api/v1/portal/subscriptions/${encodeURIComponent(id)}`,{method:'DELETE'}),
+  changePassword: (currentPassword:string,newPassword:string) => request<void>('/api/v1/portal/change-password',{method:'POST',body:JSON.stringify({current_password:currentPassword,new_password:newPassword})}),
+  announcements: () => request<{announcements:Announcement[]}>('/api/v1/announcements'),
+  createAnnouncement: (value:unknown) => request('/api/v1/announcements',{method:'POST',body:JSON.stringify(value)}),
+  updateAnnouncement: (id:string,value:unknown) => request<void>(`/api/v1/announcements/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify(value)}),
+  deleteAnnouncement: (id:string) => request<void>(`/api/v1/announcements/${encodeURIComponent(id)}`,{method:'DELETE'}),
+  clientDownloads: () => request<{clients:ClientDownload[]}>('/api/v1/client-downloads'),
+  createClientDownload: (value:unknown) => request('/api/v1/client-downloads',{method:'POST',body:JSON.stringify(value)}),
+  updateClientDownload: (id:string,value:unknown) => request<void>(`/api/v1/client-downloads/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify(value)}),
+  deleteClientDownload: (id:string) => request<void>(`/api/v1/client-downloads/${encodeURIComponent(id)}`,{method:'DELETE'}),
+  inbounds: (node = '') => request<{ inbounds: Inbound[] }>(node ? `/api/v2/nodes/${encodeURIComponent(node)}/inbounds` : '/api/v1/inbounds'),
+  createInbound: (node: string, value: unknown) => request<Inbound>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds`, { method: 'POST', body: JSON.stringify(value) }),
+  updateInbound: (node: string, id: string, value: unknown) => request<Inbound>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
+  deleteInbound: (node: string, id: string, revision: number) => request<void>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}?expected_revision=${revision}`, { method: 'DELETE' }),
   status: () => request<SystemStatus>('/api/v1/system/status'),
   nodes: () => request<{ nodes: Node[] }>('/api/v1/nodes'),
-  controlNodes: () => request<{ nodes: Node[] }>('/api/v2/nodes'),
+  controlNodes: () => request<{ control_mode: boolean; nodes: Node[] }>('/api/v2/nodes'),
   createControlNode: (name: string, advertisedHost: string) => request<Node>('/api/v2/nodes', { method: 'POST', body: JSON.stringify({ name, advertised_host: advertisedHost }) }),
   updateControlNode: (id: string, value: unknown) => request<Node>(`/api/v2/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteControlNode: (id: string) => request<void>(`/api/v2/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  nodeStatus: (id: string) => request<{ node: Node; traffic: { open_gaps: number }; deployment?: Deployment }>(`/api/v2/nodes/${encodeURIComponent(id)}/status`),
+  nodeStatus: (id: string) => request<NodeStatus>(`/api/v2/nodes/${encodeURIComponent(id)}/status`),
   enrollmentTokens: (nodeID: string) => request<{ enrollments: EnrollmentToken[] }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/enrollment-tokens`),
   createEnrollmentToken: (nodeID: string, label: string, ttlSeconds: number) => request<{ enrollment: EnrollmentToken; token: string; expires_at_ms: number }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/enrollment-tokens`, { method: 'POST', body: JSON.stringify({ label, ttl_seconds: ttlSeconds }) }),
   revokeEnrollmentToken: (nodeID: string, tokenID: string) => request<void>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/enrollment-tokens/${encodeURIComponent(tokenID)}`, { method: 'DELETE' }),
@@ -99,6 +184,10 @@ export const api = {
   remoteDeployments: (nodeID: string) => request<{ deployments: Deployment[] }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/deployments`),
   updateNode: (id: string, advertisedHost: string) => request<Node>(`/api/v1/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ advertised_host: advertisedHost }) }),
   subscriptions: (userID: string) => request<{ subscriptions: SubscriptionToken[] }>(`/api/v1/subscriptions?user_id=${encodeURIComponent(userID)}`),
+  subscriptionConfig: () => request<SubscriptionConfig>('/api/v1/subscription-config'),
+  updateSubscriptionConfig: (value: unknown) => request<SubscriptionConfig>('/api/v1/subscription-config', { method: 'PUT', body: JSON.stringify(value) }),
+  validateSubscriptionConfig: (value: unknown) => request<{ valid:boolean;errors:SubscriptionFieldError[];config:SubscriptionConfig }>('/api/v1/subscription-config/validate', { method: 'POST', body: JSON.stringify(value) }),
+  previewSubscriptionConfig: (value: unknown, format: 'clash'|'surge') => requestText(`/api/v1/subscription-config/preview?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
   policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),
   policyActions: (userID: string) => request<{ actions: PolicyAction[] }>(`/api/v1/policies/${encodeURIComponent(userID)}/actions?limit=50`),
   updatePolicy: (userID: string, value: unknown) => request<PolicyStatus>(`/api/v1/users/${encodeURIComponent(userID)}/policy`, { method: 'PATCH', body: JSON.stringify(value) }),
@@ -125,7 +214,7 @@ export const api = {
     const response = await fetch(`/api/v1/subscriptions/${encodeURIComponent(id)}/preview?format=${encodeURIComponent(format)}`, { credentials: 'include' })
     if (!response.ok) {
       const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
-      if (response.status === 401) { clearCSRF(); unauthorizedHandler?.() }
+      if (response.status === 401) { clearCSRF(); invalidateReadCache(); unauthorizedHandler?.() }
       throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
     }
     return { contentType: response.headers.get('Content-Type') ?? '', warnings: Number(response.headers.get('X-NetDock-Warnings') ?? 0), text: await response.text() }
@@ -142,19 +231,45 @@ export const api = {
     if (params.outcome) query.set('outcome', params.outcome)
     return request<{ logs: AuditEntry[]; total: number; limit: number; offset: number }>(`/api/v1/audit-logs?${query.toString()}`)
   },
-  users: (node = '') => request<{ runtime_available: boolean; readiness_reason: string; users: ManagedUser[] }>(`/api/v1/users${node ? `?node_id=${encodeURIComponent(node)}` : ''}`),
-  createUser: (value: unknown) => request('/api/v1/users', { method: 'POST', body: JSON.stringify(value) }),
-  userAction: (id: string, action: 'suspend' | 'resume' | 'revoke' | 'rotate', body?: unknown) => request(`/api/v1/users/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+  users: (_node = '') => request<{ runtime_available: boolean; readiness_reason: string; users: ManagedUser[] }>('/api/v2/users'),
+  createUser: (_node: string, value: unknown) => request<{user_id:string;temporary_password?:string;operation:unknown}>('/api/v2/users', { method: 'POST', body: JSON.stringify(value) }),
+  userAction: (_node: string, id: string, action: 'suspend' | 'resume' | 'revoke' | 'rotate', body?: unknown) => request(`/api/v2/users/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+  updateUserAccount: (id:string,value:unknown) => request(`/api/v1/users/${encodeURIComponent(id)}/account`,{method:'PATCH',body:JSON.stringify(value)}),
+  resetUserPassword: (id:string,username:string) => request<{temporary_password:string}>(`/api/v1/users/${encodeURIComponent(id)}/reset-password`,{method:'POST',body:JSON.stringify({username})}),
+  archiveUser: (id:string) => request<void>(`/api/v1/users/${encodeURIComponent(id)}`,{method:'DELETE'}),
   revisions: (node: string) => request<{ revisions: Revision[] }>(`/api/v1/config/revisions?node_id=${encodeURIComponent(node)}`),
   revision: (id: string) => request<Revision>(`/api/v1/config/revisions/${encodeURIComponent(id)}`),
   deployments: (node: string) => request<{ deployments: Deployment[] }>(`/api/v1/deployments?node_id=${encodeURIComponent(node)}`),
   deploy: (nodeID: string, expectedActiveHash: string) => request<Deployment>('/api/v1/config/deploy', { method: 'POST', body: JSON.stringify({ node_id: nodeID, expected_active_hash: expectedActiveHash }) }),
   rollback: (nodeID: string, revisionID: string, expectedActiveHash: string) => request<Deployment>('/api/v1/config/rollback', { method: 'POST', body: JSON.stringify({ node_id: nodeID, revision_id: revisionID, expected_active_hash: expectedActiveHash }) }),
-  trafficSeries: (node: string, since: number, until: number) => request<TrafficReport>(`/api/v1/traffic/series?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&bucket_ms=3600000`),
+  trafficSeries: (node: string, since: number, until: number, bucketMs = 3600000) => request<TrafficReport>(`/api/v1/traffic/series?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&bucket_ms=${bucketMs}`),
   trafficRanking: (node: string, since: number, until: number) => request<TrafficReport>(`/api/v1/traffic/ranking?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&limit=50`),
   trafficExportURL: (node: string, since: number, until: number) => `/api/v1/traffic/export.csv?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&limit=100`,
   admins: () => request<{ admins: ManagedAdmin[] }>('/api/v1/admins'),
   createAdmin: (value: unknown) => request<ManagedAdmin>('/api/v1/admins', { method: 'POST', body: JSON.stringify(value) }),
   updateAdminRole: (id: string, role: string) => request<ManagedAdmin>(`/api/v1/admins/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ role }) }),
   deleteAdmin: (id: string) => request<void>(`/api/v1/admins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  prefetchNodeTables: async (node: string) => {
+    await Promise.allSettled([api.inbounds(node), api.users(node), api.policies()])
+  },
+  prefetchConsolePages: async (node: string, owner: boolean) => {
+    const id = encodeURIComponent(node)
+    const reads: Promise<unknown>[] = [
+      api.inbounds(node), api.users(node), api.policies(),
+      prefetchRead('/api/v1/subscription-config'),
+      prefetchRead(`/api/v1/monitor/events?limit=100&state=OPEN&node_id=${id}`),
+      prefetchRead('/api/v1/monitor/summary'),
+      prefetchRead('/api/v1/monitor/webhook'),
+      prefetchRead('/api/v1/audit-logs?limit=100'),
+      prefetchRead(`/api/v1/config/draft?node_id=${id}`),
+      prefetchRead(`/api/v1/config/revisions?node_id=${id}`),
+      prefetchRead(`/api/v1/deployments?node_id=${id}`),
+      prefetchRead(`/api/v2/nodes/${id}/certificates`),
+      prefetchRead(`/api/v2/nodes/${id}/commands?limit=50`),
+      prefetchRead('/api/v1/diagnostics/targets'),
+      prefetchRead(`/api/v1/diagnostics?limit=50&node_id=${id}`),
+    ]
+    if (owner) reads.push(prefetchRead('/api/v1/admins'))
+    await Promise.allSettled(reads)
+  },
 }

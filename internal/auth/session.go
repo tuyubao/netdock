@@ -108,15 +108,15 @@ func (m *SessionManager) Create(ctx context.Context, adminID string) (*Session, 
 	}
 	err = database.WithImmediateTx(ctx, m.db, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO admin_sessions
-				(id, admin_id, token_hash, csrf_hash, created_at_ms, expires_at_ms)
+			INSERT INTO user_sessions
+				(id, user_id, token_hash, csrf_hash, created_at_ms, expires_at_ms)
 			VALUES (?, ?, ?, ?, `+dbNow+`, `+dbNow+` + ?)`,
 			session.ID, session.AdminID, session.TokenHash, session.CSRFHash,
 			m.ttl.Milliseconds()); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx,
-			`SELECT expires_at_ms FROM admin_sessions WHERE id = ?`, session.ID).Scan(&session.ExpiresAtMs)
+			`SELECT expires_at_ms FROM user_sessions WHERE id = ?`, session.ID).Scan(&session.ExpiresAtMs)
 	})
 	if err != nil {
 		return nil, "", "", core.NewErrorf(core.ErrUnavailable, op, "insert session: %v", err)
@@ -137,9 +137,9 @@ func (m *SessionManager) Authenticate(ctx context.Context, token string) (*Sessi
 		current int64
 	)
 	err := m.db.QueryRowContext(ctx, `
-		SELECT id, admin_id, token_hash, csrf_hash, expires_at_ms, revoked_at_ms,
+		SELECT id, user_id, token_hash, csrf_hash, expires_at_ms, revoked_at_ms,
 		       `+dbNow+`
-		FROM admin_sessions WHERE token_hash = ?`, hashToken(token)).Scan(
+		FROM user_sessions WHERE token_hash = ?`, hashToken(token)).Scan(
 		&session.ID, &session.AdminID, &session.TokenHash, &session.CSRFHash,
 		&session.ExpiresAtMs, &revoked, &current)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -152,7 +152,7 @@ func (m *SessionManager) Authenticate(ctx context.Context, token string) (*Sessi
 		return nil, ErrSessionInvalid
 	}
 	if _, err := m.db.ExecContext(ctx, `
-		UPDATE admin_sessions SET last_seen_at_ms = `+dbNow+` WHERE id = ?`, session.ID); err != nil {
+		UPDATE user_sessions SET last_seen_at_ms = `+dbNow+` WHERE id = ?`, session.ID); err != nil {
 		return nil, core.NewErrorf(core.ErrUnavailable, op, "refresh session: %v", err)
 	}
 	return &session, nil
@@ -168,7 +168,7 @@ const RevokedSessionRetention = 24 * time.Hour
 func (m *SessionManager) Cleanup(ctx context.Context) (int64, error) {
 	const op = "auth.SessionManager.Cleanup"
 	result, err := m.db.ExecContext(ctx, `
-		DELETE FROM admin_sessions
+		DELETE FROM user_sessions
 		WHERE expires_at_ms <= `+dbNow+`
 		   OR (revoked_at_ms IS NOT NULL AND revoked_at_ms <= `+dbNow+` - ?)`,
 		RevokedSessionRetention.Milliseconds())
@@ -189,7 +189,7 @@ func (m *SessionManager) Revoke(ctx context.Context, token string) error {
 		return nil
 	}
 	if _, err := m.db.ExecContext(ctx, `
-		UPDATE admin_sessions SET revoked_at_ms = `+dbNow+`
+		UPDATE user_sessions SET revoked_at_ms = `+dbNow+`
 		WHERE token_hash = ? AND revoked_at_ms IS NULL`, hashToken(token)); err != nil {
 		return core.NewErrorf(core.ErrUnavailable, op, "revoke session: %v", err)
 	}

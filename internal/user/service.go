@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -241,28 +242,18 @@ func (s *Service) Rotate(ctx context.Context, userID, secret string) ([]*Operati
 		return nil, core.NewError(core.ErrInvalidArgument, op, "secret is required")
 	}
 
-	nodeID, err := s.nodeForUser(ctx, userID, op)
+	nodeIDs, err := s.nodesForUser(ctx, userID, op)
 	if err != nil {
 		return nil, err
 	}
-	lease, err := s.acquire(ctx, nodeID, op)
+	leases, err := s.acquireNodes(ctx, nodeIDs, op)
 	if err != nil {
 		return nil, err
 	}
-	defer s.release(lease, op)
-	if err := s.gate.AssertNodeMutable(ctx, nodeID); err != nil {
-		return nil, err
-	}
+	defer s.releaseNodes(leases, op)
 
 	var operations []*Operation
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
-		generation, err := s.repo.generationTx(ctx, tx, nodeID)
-		if err != nil {
-			return err
-		}
-		if err := lease.AssertCurrent(tx, generation); err != nil {
-			return err
-		}
 		credentials, err := s.repo.findCredentialsByUserTx(ctx, tx, userID)
 		if err != nil {
 			return err
@@ -270,11 +261,17 @@ func (s *Service) Rotate(ctx context.Context, userID, secret string) ([]*Operati
 		if len(credentials) == 0 {
 			return core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
 		}
-		newGeneration, err := s.repo.bumpGenerationTx(ctx, tx, nodeID)
+		credentialNodes, err := s.credentialNodesTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		generations, err := s.bumpNodeGenerationsTx(ctx, tx, nodeIDs, leases)
 		if err != nil {
 			return err
 		}
 		for _, cred := range credentials {
+			nodeID := credentialNodes[cred.ID]
+			newGeneration := generations[nodeID]
 			if err := s.repo.updateCredentialSecretTx(ctx, tx, cred.ID, []byte(secret), newGeneration); err != nil {
 				return err
 			}
@@ -312,28 +309,18 @@ func (s *Service) changeDesiredPresence(ctx context.Context, userID string, pres
 		return nil, core.NewError(core.ErrInternal, op, "the operation kind is missing")
 	}
 
-	nodeID, err := s.nodeForUser(ctx, userID, op)
+	nodeIDs, err := s.nodesForUser(ctx, userID, op)
 	if err != nil {
 		return nil, err
 	}
-	lease, err := s.acquire(ctx, nodeID, op)
+	leases, err := s.acquireNodes(ctx, nodeIDs, op)
 	if err != nil {
 		return nil, err
 	}
-	defer s.release(lease, op)
-	if err := s.gate.AssertNodeMutable(ctx, nodeID); err != nil {
-		return nil, err
-	}
+	defer s.releaseNodes(leases, op)
 
 	var operations []*Operation
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
-		generation, err := s.repo.generationTx(ctx, tx, nodeID)
-		if err != nil {
-			return err
-		}
-		if err := lease.AssertCurrent(tx, generation); err != nil {
-			return err
-		}
 		user, err := s.repo.findUserTx(ctx, tx, userID)
 		if err != nil {
 			return err
@@ -349,7 +336,11 @@ func (s *Service) changeDesiredPresence(ctx context.Context, userID string, pres
 		if len(credentials) == 0 {
 			return core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
 		}
-		newGeneration, err := s.repo.bumpGenerationTx(ctx, tx, nodeID)
+		credentialNodes, err := s.credentialNodesTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		generations, err := s.bumpNodeGenerationsTx(ctx, tx, nodeIDs, leases)
 		if err != nil {
 			return err
 		}
@@ -357,6 +348,8 @@ func (s *Service) changeDesiredPresence(ctx context.Context, userID string, pres
 			return err
 		}
 		for _, cred := range credentials {
+			nodeID := credentialNodes[cred.ID]
+			newGeneration := generations[nodeID]
 			if err := s.repo.setCredentialDesiredTx(ctx, tx, cred.ID, present, newGeneration); err != nil {
 				return err
 			}
@@ -383,21 +376,91 @@ func (s *Service) changeDesiredPresence(ctx context.Context, userID string, pres
 	return operations, nil
 }
 
-// nodeForUser resolves the node of a user through its credentials. A user
-// without credentials has no node and cannot be mutated.
-func (s *Service) nodeForUser(ctx context.Context, userID, op string) (string, error) {
-	var nodeID string
-	err := s.db.QueryRowContext(ctx, `
-		SELECT DISTINCT ib.node_id
-		FROM user_credentials c JOIN inbounds ib ON ib.id = c.inbound_id
-		WHERE c.user_id = ?`, userID).Scan(&nodeID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
-	}
+func (s *Service) nodesForUser(ctx context.Context, userID, op string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT ib.node_id FROM user_credentials c
+		JOIN inbounds ib ON ib.id=c.inbound_id WHERE c.user_id=? ORDER BY ib.node_id`, userID)
 	if err != nil {
-		return "", core.NewErrorf(core.ErrUnavailable, op, "resolve user node: %v", err)
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "resolve user nodes: %v", err)
 	}
-	return nodeID, nil
+	defer rows.Close()
+	var nodes []string
+	for rows.Next() {
+		var node string
+		if err := rows.Scan(&node); err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, node)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(nodes) == 0 {
+		return nil, core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
+	}
+	return nodes, nil
+}
+
+func (s *Service) acquireNodes(ctx context.Context, nodeIDs []string, op string) (map[string]*coordination.Lease, error) {
+	sorted := append([]string(nil), nodeIDs...)
+	sort.Strings(sorted)
+	leases := make(map[string]*coordination.Lease, len(sorted))
+	for _, nodeID := range sorted {
+		lease, err := s.acquire(ctx, nodeID, op)
+		if err != nil {
+			s.releaseNodes(leases, op)
+			return nil, err
+		}
+		if err := s.gate.AssertNodeMutable(ctx, nodeID); err != nil {
+			s.release(lease, op)
+			s.releaseNodes(leases, op)
+			return nil, err
+		}
+		leases[nodeID] = lease
+	}
+	return leases, nil
+}
+
+func (s *Service) releaseNodes(leases map[string]*coordination.Lease, op string) {
+	for _, lease := range leases {
+		s.release(lease, op)
+	}
+}
+
+func (s *Service) credentialNodesTx(ctx context.Context, tx *sql.Tx, userID string) (map[string]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT c.id, ib.node_id FROM user_credentials c
+		JOIN inbounds ib ON ib.id=c.inbound_id WHERE c.user_id=?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var credentialID, nodeID string
+		if err := rows.Scan(&credentialID, &nodeID); err != nil {
+			return nil, err
+		}
+		out[credentialID] = nodeID
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) bumpNodeGenerationsTx(ctx context.Context, tx *sql.Tx, nodeIDs []string, leases map[string]*coordination.Lease) (map[string]int64, error) {
+	out := make(map[string]int64, len(nodeIDs))
+	for _, nodeID := range nodeIDs {
+		generation, err := s.repo.generationTx(ctx, tx, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		if err := leases[nodeID].AssertCurrent(tx, generation); err != nil {
+			return nil, err
+		}
+		generation, err = s.repo.bumpGenerationTx(ctx, tx, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		out[nodeID] = generation
+	}
+	return out, nil
 }
 
 // acquire takes the short DESIRED_WRITE lease for a node. A concurrent

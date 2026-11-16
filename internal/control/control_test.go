@@ -269,4 +269,22 @@ func TestNodeCRUDAndHeartbeat(t *testing.T) {
 	}
 }
 
+func TestHeartbeatPersistsHostTelemetry(t *testing.T) {
+	f := newControlFixture(t)
+	if _, err := f.db.Exec(`UPDATE nodes SET agent_managed=1 WHERE id=?`, f.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	host := &agentproto.HostSnapshot{Available: true, ObservedAtMs: 1234, CPUUsagePercent: 12.5, MemoryUsedBytes: 10, MemoryTotalBytes: 20, StorageUsedBytes: 30, StorageTotalBytes: 40, NetworkUpBps: 50, NetworkDownBps: 60}
+	if err := f.nodes.RecordHeartbeat(context.Background(), f.nodeID, "1.2.3", map[string]any{"traffic": true}, host); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.nodes.Telemetry(context.Background(), f.nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.CPUUsagePercent != 12.5 || got.NetworkDownBps != 60 {
+		t.Fatalf("unexpected telemetry: %#v", got)
+	}
+}
+
 func ptrString(value string) *string { return &value }

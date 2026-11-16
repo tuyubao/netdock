@@ -120,7 +120,8 @@ func TestControlNodeEnrollmentAndCertificateAPIs(t *testing.T) {
 		t.Fatalf("revoke certificate status = %d, body = %s", response.Code, response.Body.String())
 	}
 	nodes := e.do(t, http.MethodGet, "/api/v2/nodes", nil, owner.cookie, "")
-	if nodes.Code != http.StatusOK || !strings.Contains(nodes.Body.String(), `"agent_status":"REVOKED"`) {
+	if nodes.Code != http.StatusOK || !strings.Contains(nodes.Body.String(), `"agent_status":"REVOKED"`) ||
+		!strings.Contains(nodes.Body.String(), `"control_mode":false`) {
 		t.Fatalf("revoked node status = %d %s", nodes.Code, nodes.Body.String())
 	}
 	if response := e.do(t, http.MethodDelete, "/api/v2/nodes/"+node.ID, nil, owner.cookie, owner.csrf); response.Code != http.StatusNoContent {
@@ -150,7 +151,7 @@ func TestControlAPIsRespectRBAC(t *testing.T) {
 	if response := e.do(t, http.MethodPost, "/api/v2/nodes", body, viewer.cookie, viewer.csrf); response.Code != http.StatusForbidden {
 		t.Fatalf("viewer create node status = %d, want 403", response.Code)
 	}
-	if response := e.do(t, http.MethodGet, "/api/v2/nodes", nil, viewer.cookie, ""); response.Code != http.StatusOK {
-		t.Fatalf("viewer list nodes status = %d", response.Code)
+	if response := e.do(t, http.MethodGet, "/api/v2/nodes", nil, viewer.cookie, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("user list nodes status = %d, want 403", response.Code)
 	}
 }

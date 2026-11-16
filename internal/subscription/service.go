@@ -18,6 +18,8 @@ type ServiceConfig struct {
 	Tokens *TokenService
 	// Users is the user repository that owns credential material.
 	Users *user.Repository
+	// Configs stores the instance-wide client configuration.
+	Configs *ConfigStore
 	// PublicBaseURL is the externally reachable management origin. It must be
 	// an https URL without userinfo, query or fragment. Empty yields relative
 	// URLs and marks them incomplete.
@@ -30,6 +32,7 @@ type ServiceConfig struct {
 type Service struct {
 	tokens  *TokenService
 	users   *user.Repository
+	configs *ConfigStore
 	baseURL *url.URL
 	now     func() time.Time
 }
@@ -41,6 +44,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	if cfg.Users == nil {
 		return nil, core.NewError(core.ErrInvalidArgument, "subscription.NewService", "user repository is required")
+	}
+	if cfg.Configs == nil {
+		return nil, core.NewError(core.ErrInvalidArgument, "subscription.NewService", "config store is required")
 	}
 	now := cfg.Now
 	if now == nil {
@@ -56,7 +62,49 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		}
 		base = parsed
 	}
-	return &Service{tokens: cfg.Tokens, users: cfg.Users, baseURL: base, now: now}, nil
+	return &Service{tokens: cfg.Tokens, users: cfg.Users, configs: cfg.Configs, baseURL: base, now: now}, nil
+}
+
+func (s *Service) Config(ctx context.Context) (*Config, error) {
+	return s.configs.Get(ctx)
+}
+
+func (s *Service) ValidateConfig(input Config) (Config, []FieldError) {
+	return NormalizeAndValidateConfig(input)
+}
+
+func (s *Service) UpdateConfig(ctx context.Context, expectedRevision int64, input Config, adminID string) (*Config, []FieldError, error) {
+	normalized, problems := NormalizeAndValidateConfig(input)
+	if len(problems) != 0 {
+		return nil, problems, nil
+	}
+	preview := &Profile{DisplayName: "Preview", GeneratedAt: s.now(), Proxies: []Proxy{{
+		Name: "Preview Trojan", Protocol: core.ProtocolTrojan, Host: "preview.example.com", Port: 443,
+		ServerName: "preview.example.com", Secret: "preview-credential",
+	}}}
+	for _, format := range []Format{FormatClash, FormatSurge} {
+		if _, _, err := RenderClient(preview, &normalized, format); err != nil {
+			return nil, []FieldError{{Path: "config", Code: "render", Message: err.Error()}}, nil
+		}
+	}
+	saved, err := s.configs.Replace(ctx, expectedRevision, normalized, adminID)
+	return saved, nil, err
+}
+
+func (s *Service) PreviewConfig(input Config, format Format) (*Rendered, []FieldError, error) {
+	normalized, problems := NormalizeAndValidateConfig(input)
+	if len(problems) != 0 {
+		return nil, problems, nil
+	}
+	profile := &Profile{DisplayName: "Preview", GeneratedAt: s.now(), Proxies: []Proxy{
+		{Name: "Preview Trojan", Protocol: core.ProtocolTrojan, Host: "preview.example.com", Port: 443,
+			ServerName: "preview.example.com", Secret: "preview-credential"},
+	}}
+	content, warnings, err := RenderClient(profile, &normalized, format)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &Rendered{Format: format, ContentType: format.ContentType(), Content: content, Warnings: warnings}, nil, nil
 }
 
 // Create issues a token and returns its one-time plaintext and URL.
@@ -125,12 +173,22 @@ func (s *Service) renderForUser(ctx context.Context, userID string, format Forma
 	if err != nil {
 		return nil, err
 	}
-	content, err := Render(profile, format)
+	cfg, err := s.configs.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var content []byte
+	warnings := append([]string(nil), profile.Warnings...)
+	if format == FormatClash || format == FormatSurge {
+		content, warnings, err = RenderClient(profile, cfg, format)
+	} else {
+		content, err = Render(profile, format)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &Rendered{Format: format, ContentType: format.ContentType(), Content: content,
-		Warnings: profile.Warnings}, nil
+		Warnings: warnings, Revision: cfg.Revision}, nil
 }
 
 func (s *Service) buildProfile(ctx context.Context, userID string) (*Profile, error) {
@@ -169,7 +227,7 @@ func (s *Service) buildProfile(ctx context.Context, userID string) (*Profile, er
 }
 
 func (s *Service) tokenURL(plaintext string) (string, bool) {
-	path := "/api/v1/subscriptions/public/" + url.PathEscape(plaintext)
+	path := "/s/" + url.PathEscape(plaintext)
 	if s.baseURL == nil {
 		return path, false
 	}

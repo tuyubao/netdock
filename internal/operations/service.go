@@ -177,6 +177,7 @@ type SystemStatus struct {
 	Deployment         *DeploymentState `json:"deployment,omitempty"`
 	Traffic            TrafficState     `json:"traffic"`
 	Workers            []WorkerState    `json:"workers"`
+	Host               HostState        `json:"host"`
 }
 
 // ServiceConfig configures a Service.
@@ -419,6 +420,7 @@ func (s *Service) Workers(context.Context) ([]WorkerState, error) {
 func (s *Service) Status(ctx context.Context) (*SystemStatus, error) {
 	const op = "operations.Service.Status"
 	status := &SystemStatus{NodeID: s.cfg.NodeID}
+	status.Host = ObserveHost(ctx)
 	status.Readiness.Ready, status.Readiness.Reason = s.cfg.Readiness.Ready(ctx)
 
 	pingCtx, cancel := context.WithTimeout(ctx, observeTimeout)

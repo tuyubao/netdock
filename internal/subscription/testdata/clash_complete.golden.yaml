@@ -1,0 +1,37 @@
+mixed-port: 7890
+mode: rule
+log-level: info
+proxies:
+  - name: edge
+    type: trojan
+    server: edge.example.com
+    port: 443
+    password: secret
+    sni: edge.example.com
+    alpn:
+      - h2
+    skip-cert-verify: false
+    udp: true
+  - name: 'edge #2'
+    type: vless
+    server: vless.example.com
+    port: 8443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    sni: vless.example.com
+    skip-cert-verify: false
+    udp: true
+proxy-groups:
+  - name: AUTO
+    type: select
+    proxies:
+      - edge
+      - 'edge #2'
+      - DIRECT
+rules:
+  - DOMAIN,api.example.com,AUTO
+  - DOMAIN-SUFFIX,example.com,AUTO
+  - DOMAIN-KEYWORD,example,REJECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,2001:db8::/32,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,AUTO

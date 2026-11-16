@@ -2,7 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,6 +17,52 @@ import (
 type trafficProbe struct {
 	identity core.CoreProcessIdentity
 	err      error
+}
+
+func TestUploadPendingDropsPermanentRejectionAndContinues(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "agent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	makeBatch := func(sequence int64) agentproto.TrafficBatch {
+		batch := agentproto.TrafficBatch{NodeID: "node-1", AgentEpochID: "epoch", Sequence: sequence, SampledAtMs: 1000 + sequence}
+		batch.SHA256 = agentproto.TrafficBatchDigest(batch)
+		return batch
+	}
+	for sequence := int64(1); sequence <= 2; sequence++ {
+		if _, err := store.EnqueueTrafficBatch(context.Background(), makeBatch(sequence), 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request agentproto.TrafficUploadRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if len(request.Batches) != 1 {
+			t.Fatalf("uploaded %d batches, want one-at-a-time", len(request.Batches))
+		}
+		batch := request.Batches[0]
+		if batch.Sequence == 1 {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"STALE_BATCH","message":"stale"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(agentproto.TrafficUploadResponse{Acks: []agentproto.TrafficAck{{AgentEpochID: batch.AgentEpochID, Sequence: batch.Sequence}}})
+	}))
+	defer server.Close()
+	sampler := &TrafficSampler{store: store, nodeID: "node-1"}
+	uploaded, err := sampler.UploadPending(context.Background(), &Client{baseURL: server.URL, http: server.Client()})
+	if err != nil {
+		t.Fatalf("UploadPending: %v", err)
+	}
+	if uploaded != 1 {
+		t.Fatalf("uploaded = %d, want 1", uploaded)
+	}
+	if backlog, _ := store.TrafficBacklog(context.Background()); backlog != 0 {
+		t.Fatalf("backlog = %d, want 0", backlog)
+	}
 }
 
 func (p trafficProbe) Probe(context.Context) (core.CoreProcessIdentity, error) {

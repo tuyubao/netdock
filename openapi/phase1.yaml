@@ -38,6 +38,19 @@ info:
 servers:
   - url: http://127.0.0.1:8080
 paths:
+  /s/{token}:
+    get:
+      summary: Public subscription client landing page
+      description: Returns a no-store, noindex HTML page for a valid active-user token.
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Self-contained subscription client page
+          content:
+            text/html: { schema: { type: string } }
+        "404": { description: Unknown, revoked, expired and inactive-user tokens share this response }
+        "429": { description: RATE_LIMITED }
   /health/live:
     get:
       summary: Process liveness only
@@ -395,6 +408,63 @@ paths:
         "400": { description: INVALID_REQUEST, INVALID_ACTION or INVALID_ARGUMENT }
         "403": { description: READ_ONLY }
         "404": { description: NOT_FOUND }
+  /api/v1/subscription-config:
+    get:
+      summary: Read the instance-wide subscription client configuration
+      security: [{ sessionCookie: [] }]
+      responses:
+        "200":
+          description: Current revisioned subscription configuration
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionConfig" }
+    put:
+      summary: Validate and replace the subscription client configuration
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionConfigUpdate" }
+      responses:
+        "200":
+          description: Updated configuration
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionConfig" }
+        "400": { description: INVALID_REQUEST or validation errors }
+        "403": { description: READ_ONLY }
+        "409": { description: REVISION_CONFLICT }
+  /api/v1/subscription-config/validate:
+    post:
+      summary: Validate and normalize a proposed subscription configuration
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionConfigUpdate" }
+      responses:
+        "200": { description: Validation result with field paths }
+        "403": { description: READ_ONLY }
+  /api/v1/subscription-config/preview:
+    post:
+      summary: Preview a proposed configuration with fixed fake credentials
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - name: format
+          in: query
+          required: true
+          schema: { type: string, enum: [clash, surge] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionConfigUpdate" }
+      responses:
+        "200": { description: Rendered credential-free preview }
+        "400": { description: INVALID_FORMAT or validation errors }
+        "403": { description: READ_ONLY }
   /api/v1/subscriptions:
     get:
       summary: List subscription token metadata
@@ -470,7 +540,7 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
         - name: format
           in: query
-          schema: { type: string, enum: [links, netdock, singbox, clash], default: links }
+          schema: { type: string, enum: [links, netdock, singbox, clash, surge], default: links }
       responses:
         "200":
           description: Rendered subscription; no-store; X-NetDock-Warnings counts omitted links
@@ -492,7 +562,7 @@ paths:
         - { name: token, in: path, required: true, schema: { type: string } }
         - name: format
           in: query
-          schema: { type: string, enum: [links, netdock, singbox, clash], default: links }
+          schema: { type: string, enum: [links, netdock, singbox, clash, surge], default: links }
       responses:
         "200":
           description: Rendered subscription
@@ -1132,6 +1202,20 @@ paths:
         "403": { description: Not OWNER }
         "404": { description: Not found }
         "409": { description: LAST_OWNER }
+  /api/v2/overview:
+    get:
+      summary: Read the aggregated management overview
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: since_ms, in: query, required: false, schema: { type: integer, format: int64 } }
+        - { name: until_ms, in: query, required: false, schema: { type: integer, format: int64 } }
+      responses:
+        "200":
+          description: Global totals, management host resources, node status, and user status
+          content:
+            application/json:
+              schema: { type: object }
+        "400": { description: Invalid time range }
   /api/v2/nodes:
     get:
       summary: List control nodes and Agent status
@@ -1323,6 +1407,20 @@ paths:
         - { name: node_id, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Only inbounds of the selected node }
+    post:
+      summary: Create an inbound in this node scope
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InboundCreate" }
+      responses:
+        "201": { description: Created inbound, content: { application/json: { schema: { $ref: "#/components/schemas/Inbound" } } } }
+        "400": { description: Invalid input or body/path node mismatch }
+        "409": { description: Duplicate, busy or degraded }
   /api/v2/nodes/{node_id}/inbounds/{id}:
     get:
       summary: Read one inbound inside the node scope
@@ -1333,6 +1431,32 @@ paths:
       responses:
         "200": { description: Inbound }
         "404": { description: NOT_FOUND (missing or belongs to another node) }
+    patch:
+      summary: Update an inbound in this node scope
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InboundUpdate" }
+      responses:
+        "200": { description: Updated inbound }
+        "404": { description: Missing or belongs to another node }
+        "409": { description: Revision conflict, busy or degraded }
+    delete:
+      summary: Delete an inbound in this node scope
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - { name: node_id, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: expected_revision, in: query, required: true, schema: { type: integer, format: int64, minimum: 1 } }
+      responses:
+        "204": { description: Deleted }
+        "404": { description: Missing or belongs to another node }
+        "409": { description: Revision conflict, in use, busy or degraded }
   /api/v2/nodes/{node_id}/users:
     get:
       summary: List users with credentials in this node scope
@@ -1628,6 +1752,85 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/RemoteAccepted" }
         "400": { description: INVALID_REQUEST or INVALID_KIND }
+  /api/v1/portal:
+    get: { summary: Get the signed-in user's portal, responses: { "200": { description: OK } } }
+  /api/v1/portal/change-password:
+    post: { summary: Change the signed-in user's password, responses: { "204": { description: Changed } } }
+  /api/v1/portal/subscriptions:
+    get: { summary: List the signed-in user's subscriptions, responses: { "200": { description: OK } } }
+    post: { summary: Create a subscription for the signed-in user, responses: { "201": { description: Created } } }
+  /api/v1/portal/subscriptions/{id}/rotate:
+    post:
+      summary: Rotate an owned subscription
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "201": { description: Rotated } }
+  /api/v1/portal/subscriptions/{id}:
+    delete:
+      summary: Revoke an owned subscription
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Revoked } }
+  /api/v1/users/{id}/account:
+    patch:
+      summary: Update a user account
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: Updated } }
+  /api/v1/users/{id}/reset-password:
+    post:
+      summary: Reset a user password
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: Reset } }
+  /api/v1/users/{id}:
+    delete:
+      summary: Archive a user
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Archived } }
+  /api/v1/announcements:
+    get: { summary: List announcements, responses: { "200": { description: OK } } }
+    post: { summary: Publish an announcement, responses: { "201": { description: Created } } }
+  /api/v1/announcements/{id}:
+    patch:
+      summary: Update an announcement
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Updated } }
+    delete:
+      summary: Delete an announcement
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Deleted } }
+  /api/v1/client-downloads:
+    get: { summary: List client download links, responses: { "200": { description: OK } } }
+    post: { summary: Add a client download link, responses: { "201": { description: Created } } }
+  /api/v1/client-downloads/{id}:
+    patch:
+      summary: Update a client download link
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Updated } }
+    delete:
+      summary: Delete a client download link
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Deleted } }
+  /api/v2/users:
+    get: { summary: List users across nodes, responses: { "200": { description: OK } } }
+    post: { summary: Create a user, responses: { "201": { description: Created } } }
+  /api/v2/users/{id}/suspend:
+    post:
+      summary: Suspend a user
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "202": { description: Accepted } }
+  /api/v2/users/{id}/resume:
+    post:
+      summary: Resume a user
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "202": { description: Accepted } }
+  /api/v2/users/{id}/revoke:
+    post:
+      summary: Revoke a user
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "202": { description: Accepted } }
+  /api/v2/users/{id}/rotate:
+    post:
+      summary: Rotate a user credential
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "202": { description: Accepted } }
 components:
   parameters:
     Id:
@@ -1729,6 +1932,18 @@ components:
         advertised_host: { type: string }
         desired_generation: { type: integer, format: int64 }
         observed_generation: { type: integer, format: int64 }
+        host:
+          type: object
+          properties:
+            available: { type: boolean }
+            cpu_usage_percent: { type: number, format: double }
+            memory_used_bytes: { type: integer, format: int64 }
+            memory_total_bytes: { type: integer, format: int64 }
+            storage_used_bytes: { type: integer, format: int64 }
+            storage_total_bytes: { type: integer, format: int64 }
+            swap_used_bytes: { type: integer, format: int64 }
+            swap_total_bytes: { type: integer, format: int64 }
+            uptime_seconds: { type: integer, format: int64 }
         status: { type: string }
         agent_managed: { type: boolean }
         agent_status: { type: string, enum: [UNKNOWN, ONLINE, OFFLINE, REVOKED, DEGRADED] }
@@ -1861,6 +2076,67 @@ components:
         url: { type: string }
         url_complete: { type: boolean }
         subscription: { $ref: "#/components/schemas/SubscriptionToken" }
+    SubscriptionConfig:
+      type: object
+      required: [revision, title, default_policy, clash_mixed_port, surge_log_level, client_cards, groups, rules]
+      properties:
+        revision: { type: integer, format: int64, minimum: 1 }
+        title: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, maxLength: 1000 }
+        default_policy: { type: string }
+        clash_mixed_port: { type: integer, minimum: 1, maximum: 65535 }
+        surge_log_level: { type: string, enum: [notify, info, verbose, warning] }
+        client_cards:
+          type: array
+          items:
+            type: object
+            required: [client, enabled, position]
+            properties:
+              client: { type: string, enum: [clash, surge, links, singbox, netdock] }
+              enabled: { type: boolean }
+              position: { type: integer, minimum: 0 }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [id, name, type, position, members]
+            properties:
+              id: { type: string }
+              name: { type: string }
+              type: { type: string, enum: [select, url_test, fallback] }
+              position: { type: integer, minimum: 0 }
+              test_url: { type: string }
+              interval_seconds: { type: integer, minimum: 0 }
+              members:
+                type: array
+                items:
+                  type: object
+                  required: [target, position]
+                  properties:
+                    target: { type: string }
+                    position: { type: integer, minimum: 0 }
+        rules:
+          type: array
+          items:
+            type: object
+            required: [id, enabled, type, value, policy, no_resolve, position]
+            properties:
+              id: { type: string }
+              enabled: { type: boolean }
+              type: { type: string, enum: [domain, domain_suffix, domain_keyword, ip_cidr, ip_cidr6, geoip] }
+              value: { type: string }
+              policy: { type: string }
+              no_resolve: { type: boolean }
+              position: { type: integer, minimum: 0 }
+        updated_at_ms: { type: integer, format: int64 }
+        updated_by_admin_id: { type: string }
+    SubscriptionConfigUpdate:
+      allOf:
+        - { $ref: "#/components/schemas/SubscriptionConfig" }
+        - type: object
+          required: [expected_revision]
+          properties:
+            expected_revision: { type: integer, format: int64, minimum: 1 }
     Node:
       type: object
       properties:

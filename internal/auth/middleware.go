@@ -182,6 +182,23 @@ func RequireRoles(roles ...Role) gin.HandlerFunc {
 	}
 }
 
+// RequirePasswordChangeCompleted confines temporary-password sessions to the
+// password-change endpoint. This is enforced server-side, not only by the UI.
+func RequirePasswordChangeCompleted() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		admin, ok := AdminFrom(c)
+		if !ok {
+			unauthorized(c, "authentication required")
+			return
+		}
+		if admin.MustChangePassword && c.Request.URL.Path != "/api/v1/portal/change-password" && c.Request.URL.Path != "/api/v1/auth/me" {
+			forbidden(c, "PASSWORD_CHANGE_REQUIRED", "the temporary password must be changed")
+			return
+		}
+		c.Next()
+	}
+}
+
 // ViewerReadOnly rejects unsafe methods for a VIEWER. Authentication, CSRF
 // and the administrator lookup run first, so this only narrows an already
 // authenticated request.

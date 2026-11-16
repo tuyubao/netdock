@@ -55,20 +55,27 @@ type LocalExecutorConfig struct {
 
 // LocalExecutor implements the fixed Agent commands against the local core.
 type LocalExecutor struct {
-	stateDir       string
-	tls            *inbound.TLSResolver
-	controller     core.ProcessController
-	users          core.RuntimeUserManager
-	stats          core.TrafficCounterReader
-	validator      PathValidator
-	version        VersionProbe
-	healthFactory  func(serverName string) HealthChecker
-	traffic        *TrafficSampler
-	allowedVersion string
-	now            func() time.Time
-	activePath     string
-	metaPath       string
+	stateDir            string
+	tls                 *inbound.TLSResolver
+	controller          core.ProcessController
+	users               core.RuntimeUserManager
+	stats               core.TrafficCounterReader
+	validator           PathValidator
+	version             VersionProbe
+	healthFactory       func(serverName string) HealthChecker
+	traffic             *TrafficSampler
+	allowedVersion      string
+	now                 func() time.Time
+	activePath          string
+	metaPath            string
+	healthRetryInterval time.Duration
+	healthRetryTimeout  time.Duration
 }
+
+const (
+	defaultAgentHealthRetryInterval = 200 * time.Millisecond
+	defaultAgentHealthRetryTimeout  = 10 * time.Second
+)
 
 type activeMeta struct {
 	TemplateSHA256     string                   `json:"template_sha256"`
@@ -137,7 +144,8 @@ func NewProductionExecutor(store *Store, dataDir, tlsDir, xrayBinaryPath, nodeID
 		checker, err := health.NewChecker(health.CheckerConfig{
 			Controller: controller, Version: version, AllowedVersions: xray.SupportedCoreVersions,
 			Users: adapter, Stats: adapter, Listeners: &health.ProcListenerInspector{},
-			Canary: health.NewTLSCanary(health.DefaultCanaryTimeout, serverName, nil),
+			Canary:                    health.NewTLSCanary(health.DefaultCanaryTimeout, serverName, nil),
+			AllowUIDOwnershipFallback: true,
 		})
 		if err != nil {
 			return failingHealthChecker{}
@@ -351,7 +359,7 @@ func (e *LocalExecutor) applyConfig(ctx context.Context, command agentproto.Comm
 	if err := e.controller.Restart(ctx); err != nil {
 		return e.rollback(ctx, payload, previousActive, previousMeta, result, "RESTART_FAILED")
 	}
-	report := e.healthFactory(firstServerName(payload.Inbounds)).Check(ctx, deploymentContext(localized, payload.Inbounds, statusBefore.PID))
+	report := e.checkHealth(ctx, firstServerName(payload.Inbounds), deploymentContext(localized, payload.Inbounds, statusBefore.PID))
 	if report.Healthy {
 		return result(agentproto.StateSucceeded, agentproto.ApplyConfigResult{
 			Generation: payload.Generation, ConfigSHA256: payload.ConfigSHA256,
@@ -384,7 +392,7 @@ func (e *LocalExecutor) rollback(ctx context.Context, payload agentproto.ApplyCo
 		_ = e.controller.Restart(ctx)
 		var previousHealth health.HealthReport
 		meta, _ := e.loadMeta()
-		previousHealth = e.healthFactory(firstServerName(meta.Inbounds)).Check(ctx,
+		previousHealth = e.checkHealth(ctx, firstServerName(meta.Inbounds),
 			deploymentContext(previousActive, meta.Inbounds, 0))
 		if previousHealth.Healthy {
 			return result(agentproto.StateFailed, agentproto.ApplyConfigResult{
@@ -399,6 +407,67 @@ func (e *LocalExecutor) rollback(ctx context.Context, payload agentproto.ApplyCo
 		Healthy: false, RolledBack: restored, Degraded: true,
 		ObservedAtMs: e.now().UnixMilli(),
 	}, "ROLLBACK_VERIFICATION_FAILED")
+}
+
+// checkHealth gives a freshly restarted core a bounded window to bind its
+// gRPC and inbound listeners. It retries connection-level startup races only;
+// process, version and certificate failures remain immediate failures.
+func (e *LocalExecutor) checkHealth(ctx context.Context, serverName string, dc health.DeploymentContext) health.HealthReport {
+	checker := e.healthFactory(serverName)
+	report := checker.Check(ctx, dc)
+	if report.Healthy || !transientAgentHealthFailure(report) {
+		return report
+	}
+	interval := e.healthRetryInterval
+	if interval <= 0 {
+		interval = defaultAgentHealthRetryInterval
+	}
+	timeout := e.healthRetryTimeout
+	if timeout <= 0 {
+		timeout = defaultAgentHealthRetryTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return report
+		}
+		wait := interval
+		if remaining < wait {
+			wait = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return report
+		case <-time.After(wait):
+		}
+		report = checker.Check(ctx, dc)
+		if report.Healthy || !transientAgentHealthFailure(report) {
+			return report
+		}
+	}
+}
+
+func transientAgentHealthFailure(report health.HealthReport) bool {
+	if len(report.Results) == 0 {
+		return true
+	}
+	for _, check := range report.Results {
+		if check.Passed {
+			continue
+		}
+		switch check.Name {
+		case "api", "stats", "runtime", "listeners":
+		case "canary":
+			detail := strings.ToLower(check.Detail)
+			if strings.Contains(detail, "certificate") || strings.Contains(detail, "x509") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (e *LocalExecutor) reconcileUsers(ctx context.Context, command agentproto.Command,

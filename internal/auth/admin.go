@@ -27,8 +27,12 @@ type Admin struct {
 	ID string
 	// Username is the login name.
 	Username string
+	// DisplayName is the account's human-readable name.
+	DisplayName string
 	// Role is OWNER, ADMIN or VIEWER.
 	Role Role
+	// MustChangePassword gates the application until a temporary password is replaced.
+	MustChangePassword bool
 	// DisabledAtMs is set when the account is disabled.
 	DisabledAtMs *int64
 	// CreatedAtMs and UpdatedAtMs come from the database clock.
@@ -111,10 +115,11 @@ func (r *AdminRepository) Authenticate(ctx context.Context, username, password s
 		role     string
 		disabled sql.NullInt64
 	)
+	var mustChange int
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, username, password_hash, role, disabled_at_ms
-		FROM admins WHERE username = ? COLLATE NOCASE`, strings.TrimSpace(username)).Scan(
-		&admin.ID, &admin.Username, &hash, &role, &disabled)
+		SELECT id, username, display_name, password_hash, role, archived_at_ms, must_change_password
+		FROM users WHERE username = ? COLLATE NOCASE AND login_enabled = 1`, strings.TrimSpace(username)).Scan(
+		&admin.ID, &admin.Username, &admin.DisplayName, &hash, &role, &disabled, &mustChange)
 	if errors.Is(err, sql.ErrNoRows) {
 		_ = r.hasher.Verify(password, r.dummyHash)
 		return nil, ErrInvalidCredentials
@@ -129,6 +134,7 @@ func (r *AdminRepository) Authenticate(ctx context.Context, username, password s
 		return nil, ErrInvalidCredentials
 	}
 	admin.Role = Role(role)
+	admin.MustChangePassword = mustChange != 0
 	return &admin, nil
 }
 

@@ -23,8 +23,6 @@ import (
 
 const subscriptionTokenInfo = "netdock/subscription/token/v1"
 
-const dbNow = `CAST(unixepoch('subsec')*1000 AS INTEGER)`
-
 const tokenColumns = `
 	SELECT id, user_id, label, created_at_ms, expires_at_ms, revoked_at_ms, last_used_at_ms
 	FROM subscription_tokens`
@@ -95,8 +93,8 @@ func (s *TokenService) Create(ctx context.Context, userID, label string, expires
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO subscription_tokens
 				(id, user_id, token_hmac, label, created_by_admin_id, created_at_ms, expires_at_ms)
-			VALUES (?, ?, ?, ?, ?, `+dbNow+`, ?)`,
-			token.ID, token.UserID, s.fingerprint(plaintext), token.Label, admin, expiresAt); err != nil {
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			token.ID, token.UserID, s.fingerprint(plaintext), token.Label, admin, now.UnixMilli(), expiresAt); err != nil {
 			return err
 		}
 		return scanToken(tx.QueryRowContext(ctx, tokenColumns+` WHERE id = ?`, token.ID), token)
@@ -110,6 +108,7 @@ func (s *TokenService) Create(ctx context.Context, userID, label string, expires
 // Rotate revokes the old token and issues a new one in one transaction.
 func (s *TokenService) Rotate(ctx context.Context, tokenID, adminID string) (*Token, string, error) {
 	const op = "subscription.TokenService.Rotate"
+	now := s.now()
 	var old Token
 	err := scanToken(s.db.QueryRowContext(ctx, tokenColumns+` WHERE id = ?`, tokenID), &old)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -118,7 +117,7 @@ func (s *TokenService) Rotate(ctx context.Context, tokenID, adminID string) (*To
 	if err != nil {
 		return nil, "", core.NewErrorf(core.ErrUnavailable, op, "read token: %v", err)
 	}
-	if old.Revoked() || old.Expired(s.now()) {
+	if old.Revoked() || old.Expired(now) {
 		return nil, "", ErrTokenNotFound
 	}
 	plaintext, err := randomToken()
@@ -132,8 +131,8 @@ func (s *TokenService) Rotate(ctx context.Context, tokenID, adminID string) (*To
 	}
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `
-			UPDATE subscription_tokens SET revoked_at_ms = `+dbNow+`
-			WHERE id = ? AND revoked_at_ms IS NULL`, tokenID)
+			UPDATE subscription_tokens SET revoked_at_ms = ?
+			WHERE id = ? AND revoked_at_ms IS NULL`, now.UnixMilli(), tokenID)
 		if err != nil {
 			return err
 		}
@@ -144,8 +143,8 @@ func (s *TokenService) Rotate(ctx context.Context, tokenID, adminID string) (*To
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO subscription_tokens
 				(id, user_id, token_hmac, label, created_by_admin_id, created_at_ms, expires_at_ms)
-			VALUES (?, ?, ?, ?, ?, `+dbNow+`, ?)`,
-			created.ID, created.UserID, s.fingerprint(plaintext), created.Label, admin, old.ExpiresAtMs); err != nil {
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			created.ID, created.UserID, s.fingerprint(plaintext), created.Label, admin, now.UnixMilli(), old.ExpiresAtMs); err != nil {
 			return err
 		}
 		return scanToken(tx.QueryRowContext(ctx, tokenColumns+` WHERE id = ?`, created.ID), created)
@@ -166,8 +165,8 @@ func (s *TokenService) Revoke(ctx context.Context, tokenID string) error {
 		return core.NewError(core.ErrInvalidArgument, op, "token id is required")
 	}
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE subscription_tokens SET revoked_at_ms = `+dbNow+`
-		WHERE id = ? AND revoked_at_ms IS NULL`, tokenID)
+		UPDATE subscription_tokens SET revoked_at_ms = ?
+		WHERE id = ? AND revoked_at_ms IS NULL`, s.now().UnixMilli(), tokenID)
 	if err != nil {
 		return core.NewErrorf(core.ErrUnavailable, op, "revoke token: %v", err)
 	}
@@ -280,8 +279,8 @@ func (s *TokenService) MarkUsed(ctx context.Context, tokenID, userAgent, clientI
 	}
 	digest := s.clientDigest(userAgent + "\n" + clientIP)
 	_, _ = s.db.ExecContext(ctx, `
-		UPDATE subscription_tokens SET last_used_at_ms = `+dbNow+`, last_client_hash = ?
-		WHERE id = ?`, digest, tokenID)
+		UPDATE subscription_tokens SET last_used_at_ms = ?, last_client_hash = ?
+		WHERE id = ?`, s.now().UnixMilli(), digest, tokenID)
 }
 
 func (s *TokenService) clientDigest(value string) string {

@@ -1,0 +1,108 @@
+package subscription
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"netdock/internal/core"
+)
+
+func rendererProfile() *Profile {
+	return &Profile{DisplayName: "alice", GeneratedAt: time.Unix(0, 0), Proxies: []Proxy{
+		{Name: "edge", Protocol: core.ProtocolTrojan, Host: "edge.example.com", Port: 443, ServerName: "edge.example.com", ALPN: []string{"h2"}, Secret: "secret"},
+		{Name: "edge", Protocol: core.ProtocolVLESS, Host: "vless.example.com", Port: 8443, ServerName: "vless.example.com", Secret: "b831381d-6324-4d53-ad4f-8cda48b30811"},
+	}}
+}
+
+func rendererConfig() Config {
+	return Config{
+		Title: "NetDock Subscription", DefaultPolicy: "group-auto", ClashMixedPort: 7890, SurgeLogLevel: "info",
+		ClientCards: []ClientCard{{Client: "clash", Enabled: true, Position: 0}},
+		Groups:      []PolicyGroup{{ID: "group-auto", Name: "AUTO", Type: GroupSelect, Position: 0, Members: []GroupMember{{Target: "ALL_PROXIES", Position: 0}, {Target: "DIRECT", Position: 1}}}},
+		Rules: []RoutingRule{
+			{ID: "domain", Enabled: true, Type: RuleDomain, Value: "api.example.com", Policy: "group-auto", Position: 0},
+			{ID: "suffix", Enabled: true, Type: RuleDomainSuffix, Value: "example.com", Policy: "group-auto", Position: 1},
+			{ID: "keyword", Enabled: true, Type: RuleDomainKeyword, Value: "example", Policy: "REJECT", Position: 2},
+			{ID: "cidr", Enabled: true, Type: RuleIPCIDR, Value: "10.0.0.0/8", Policy: "DIRECT", NoResolve: true, Position: 3},
+			{ID: "cidr6", Enabled: true, Type: RuleIPCIDR6, Value: "2001:db8::/32", Policy: "DIRECT", NoResolve: true, Position: 4},
+			{ID: "geoip", Enabled: true, Type: RuleGeoIP, Value: "CN", Policy: "DIRECT", NoResolve: true, Position: 5},
+		},
+	}
+}
+
+func TestParseFormatAcceptsSurge(t *testing.T) {
+	got, err := ParseFormat("surge")
+	if err != nil || got != FormatSurge || got.ContentType() != "text/plain; charset=utf-8" {
+		t.Fatalf("ParseFormat(surge) = %q, %v, content-type %q", got, err, got.ContentType())
+	}
+}
+
+func TestRenderCompleteClashMatchesGolden(t *testing.T) {
+	content, warnings, err := RenderClient(rendererProfile(), ptr(rendererConfig()), FormatClash)
+	if err != nil {
+		t.Fatalf("render Clash: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("Clash warnings = %v", warnings)
+	}
+	want, err := os.ReadFile("testdata/clash_complete.golden.yaml")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	if string(content) != string(want) {
+		t.Fatalf("Clash output:\n%s\nwant:\n%s", content, want)
+	}
+}
+
+func TestRenderCompleteSurgeMatchesGoldenAndWarnsForVLESS(t *testing.T) {
+	content, warnings, err := RenderClient(rendererProfile(), ptr(rendererConfig()), FormatSurge)
+	if err != nil {
+		t.Fatalf("render Surge: %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "VLESS") || strings.Contains(string(content), "vless.example.com") {
+		t.Fatalf("Surge warnings=%v content=%s", warnings, content)
+	}
+	want, err := os.ReadFile("testdata/surge_complete.golden.conf")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	if string(content) != string(want) {
+		t.Fatalf("Surge output:\n%s\nwant:\n%s", content, want)
+	}
+}
+
+func TestRenderClientRejectsUnsafeOrUnusableInputs(t *testing.T) {
+	t.Run("unsafe group name", func(t *testing.T) {
+		cfg := rendererConfig()
+		cfg.Groups[0].Name = "AUTO\n[Rule]"
+		if _, _, err := RenderClient(rendererProfile(), &cfg, FormatSurge); err == nil {
+			t.Fatal("unsafe group name was accepted")
+		}
+	})
+	t.Run("no proxies", func(t *testing.T) {
+		if _, _, err := RenderClient(&Profile{}, ptr(rendererConfig()), FormatClash); err == nil {
+			t.Fatal("empty profile was accepted")
+		}
+	})
+	t.Run("no Surge-compatible proxies", func(t *testing.T) {
+		profile := &Profile{Proxies: []Proxy{{Name: "vless", Protocol: core.ProtocolVLESS, Host: "vless.example.com", Port: 443, Secret: "uuid"}}}
+		if _, _, err := RenderClient(profile, ptr(rendererConfig()), FormatSurge); err == nil {
+			t.Fatal("Surge config without a usable proxy was accepted")
+		}
+	})
+}
+
+func TestRenderClientDisambiguatesProxyNamesFromPolicyGroups(t *testing.T) {
+	cfg := rendererConfig()
+	profile := rendererProfile()
+	profile.Proxies[0].Name = "AUTO"
+	content, _, err := RenderClient(profile, &cfg, FormatClash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "name: AUTO (proxy)") {
+		t.Fatalf("proxy name was not disambiguated:\n%s", content)
+	}
+}

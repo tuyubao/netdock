@@ -12,7 +12,8 @@
 #   never run against production.
 set -euo pipefail
 
-readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+readonly ROOT
 readonly DEPLOY="${ROOT}/deploy"
 readonly UNIT="${DEPLOY}/systemd/netdock.service"
 readonly XRAY_DROPIN="${DEPLOY}/systemd/xray.service.d/10-netdock.conf"

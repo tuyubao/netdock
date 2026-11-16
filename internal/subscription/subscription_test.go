@@ -82,8 +82,12 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatalf("token service: %v", err)
 	}
+	configs, err := NewConfigStore(db)
+	if err != nil {
+		t.Fatalf("config store: %v", err)
+	}
 	service, err := NewService(ServiceConfig{
-		Tokens: tokens, Users: repo, PublicBaseURL: "https://panel.example.com",
+		Tokens: tokens, Users: repo, Configs: configs, PublicBaseURL: "https://panel.example.com",
 		Now: func() time.Time { return f.now },
 	})
 	if err != nil {
@@ -138,6 +142,20 @@ func TestTokenLifecycleStoresOnlyHMACAndRotates(t *testing.T) {
 	}
 }
 
+func TestOrdinaryUserCanCreateOwnSubscription(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.db.Exec(`UPDATE users SET username='alice',role='USER',login_enabled=1 WHERE id=?`, f.userID); err != nil {
+		t.Fatalf("enable ordinary user login: %v", err)
+	}
+	created, plaintext, err := f.tokens.Create(context.Background(), f.userID, "default", nil, f.userID)
+	if err != nil {
+		t.Fatalf("ordinary user create subscription: %v", err)
+	}
+	if created.ID == "" || plaintext == "" {
+		t.Fatalf("created=%+v plaintext length=%d", created, len(plaintext))
+	}
+}
+
 func TestTokenExpiryAndUnknownCollapseToOneError(t *testing.T) {
 	f := newFixture(t)
 	expires := f.now.Add(time.Minute).UnixMilli()
@@ -165,10 +183,10 @@ func TestPublicServiceBuildsAllFormatsWithoutBindAddress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("service create: %v", err)
 	}
-	if !created.URLComplete || !strings.HasPrefix(created.URL, "https://panel.example.com/api/v1/subscriptions/public/") {
+	if !created.URLComplete || !strings.HasPrefix(created.URL, "https://panel.example.com/s/") {
 		t.Fatalf("url = %q complete=%v", created.URL, created.URLComplete)
 	}
-	formats := []Format{FormatLinks, FormatNetDock, FormatSingBox, FormatClash}
+	formats := []Format{FormatLinks, FormatNetDock, FormatSingBox, FormatClash, FormatSurge}
 	for _, format := range formats {
 		rendered, err := f.svc.Public(context.Background(), created.Plaintext, format, "client/1", "203.0.113.9")
 		if err != nil {
@@ -199,6 +217,10 @@ func TestPublicServiceBuildsAllFormatsWithoutBindAddress(t *testing.T) {
 			var parsed map[string]any
 			if err := yaml.Unmarshal(rendered.Content, &parsed); err != nil {
 				t.Fatalf("clash is not YAML: %v", err)
+			}
+		case FormatSurge:
+			if !strings.Contains(body, "[Proxy]") || !strings.Contains(body, "[Rule]") {
+				t.Fatalf("surge config is incomplete: %s", body)
 			}
 		}
 	}

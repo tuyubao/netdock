@@ -21,14 +21,16 @@ const (
 	// RoleAdmin performs normal management operations but cannot manage
 	// administrators.
 	RoleAdmin Role = "ADMIN"
-	// RoleViewer performs authenticated reads only.
-	RoleViewer Role = "VIEWER"
+	// RoleUser can access only its own portal data.
+	RoleUser Role = "USER"
+	// RoleViewer is retained as a source-compatible alias during migration.
+	RoleViewer Role = RoleUser
 )
 
 // Valid reports whether the role is one of the reviewed roles.
 func (r Role) Valid() bool {
 	switch r {
-	case RoleOwner, RoleAdmin, RoleViewer:
+	case RoleOwner, RoleAdmin, RoleUser:
 		return true
 	}
 	return false
@@ -49,13 +51,21 @@ func (r *AdminRepository) CreateWithRole(ctx context.Context, username, password
 	if err != nil {
 		return nil, core.NewErrorf(core.ErrInternal, op, "hash password: %v", err)
 	}
-	admin := &Admin{ID: ulid.Make().String(), Username: username, Role: role}
+	admin := &Admin{ID: ulid.Make().String(), Username: username, DisplayName: username, Role: role}
 	err = database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO admins (id, username, password_hash, role, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, `+dbNow+`, `+dbNow+`)`,
-			admin.ID, admin.Username, hash, string(role))
-		return err
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO users (id, display_name, status, username, password_hash, role, login_enabled, created_at_ms, updated_at_ms)
+			VALUES (?, ?, 'ACTIVE', ?, ?, ?, 1, `+dbNow+`, `+dbNow+`)`,
+			admin.ID, admin.DisplayName, admin.Username, hash, string(role)); err != nil {
+			return err
+		}
+		if role == RoleOwner || role == RoleAdmin {
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO admins (id, username, password_hash, role, created_at_ms, updated_at_ms)
+				VALUES (?, ?, ?, ?, `+dbNow+`, `+dbNow+`)`, admin.ID, admin.Username, hash, string(role))
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -71,8 +81,8 @@ func (r *AdminRepository) CreateWithRole(ctx context.Context, username, password
 }
 
 const adminColumns = `
-	SELECT id, username, role, disabled_at_ms, created_at_ms, updated_at_ms
-	FROM admins`
+	SELECT id, COALESCE(username,''), display_name, role, archived_at_ms, must_change_password, created_at_ms, updated_at_ms
+	FROM users`
 
 // Find returns one administrator without the password hash.
 func (r *AdminRepository) Find(ctx context.Context, id string) (*Admin, error) {
@@ -91,7 +101,7 @@ func (r *AdminRepository) Find(ctx context.Context, id string) (*Admin, error) {
 // List returns every administrator, bounded and sorted by username.
 func (r *AdminRepository) List(ctx context.Context) ([]Admin, error) {
 	const op = "auth.AdminRepository.List"
-	rows, err := r.db.QueryContext(ctx, adminColumns+` ORDER BY username ASC LIMIT 500`)
+	rows, err := r.db.QueryContext(ctx, adminColumns+` WHERE username IS NOT NULL AND archived_at_ms IS NULL ORDER BY username ASC LIMIT 500`)
 	if err != nil {
 		return nil, core.NewErrorf(core.ErrUnavailable, op, "read administrators: %v", err)
 	}
@@ -131,18 +141,20 @@ func (r *AdminRepository) UpdateRole(ctx context.Context, actorID, targetID stri
 			return nil
 		}
 		if target.Role == RoleOwner && role != RoleOwner {
-			owners, err := countActiveOwnersTx(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if owners <= 1 {
-				return ErrLastOwner
-			}
+			return ErrLastOwner
+		}
+		if role == RoleOwner && target.Role != RoleOwner {
+			return ErrLastOwner
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE admins SET role = ?, updated_at_ms = `+dbNow+` WHERE id = ?`,
+			UPDATE users SET role = ?, updated_at_ms = `+dbNow+` WHERE id = ?`,
 			string(role), targetID); err != nil {
 			return core.NewErrorf(core.ErrUnavailable, op, "update administrator role: %v", err)
+		}
+		if role == RoleAdmin {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO admins(id,username,password_hash,role,created_at_ms,updated_at_ms) SELECT id,username,password_hash,'ADMIN',created_at_ms,updated_at_ms FROM users WHERE id=?`, targetID); err != nil {
+				return core.NewErrorf(core.ErrUnavailable, op, "create compatibility identity: %v", err)
+			}
 		}
 		updated, err = findAdminTx(ctx, tx, targetID)
 		return err
@@ -163,17 +175,14 @@ func (r *AdminRepository) Delete(ctx context.Context, actorID, targetID string) 
 		if err != nil {
 			return err
 		}
-		if target.Role == RoleOwner {
-			owners, err := countActiveOwnersTx(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if owners <= 1 {
-				return ErrLastOwner
-			}
+		if target.Role == RoleOwner || target.ID == actorID {
+			return ErrLastOwner
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM admins WHERE id = ?`, targetID); err != nil {
-			return core.NewErrorf(core.ErrUnavailable, op, "delete administrator: %v", err)
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET archived_at_ms=`+dbNow+`, archived_by_user_id=?, login_enabled=0, updated_at_ms=`+dbNow+` WHERE id=?`, actorID, targetID); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "archive user: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE user_sessions SET revoked_at_ms=`+dbNow+` WHERE user_id=? AND revoked_at_ms IS NULL`, targetID); err != nil {
+			return core.NewErrorf(core.ErrUnavailable, op, "revoke sessions: %v", err)
 		}
 		return nil
 	})
@@ -194,8 +203,7 @@ func findAdminTx(ctx context.Context, tx *sql.Tx, id string) (*Admin, error) {
 
 func countActiveOwnersTx(ctx context.Context, tx *sql.Tx) (int, error) {
 	var count int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM admins WHERE role = 'OWNER' AND disabled_at_ms IS NULL`).Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role = 'OWNER' AND archived_at_ms IS NULL`).Scan(&count); err != nil {
 		return 0, core.NewErrorf(core.ErrUnavailable, "auth.countOwners", "count owners: %v", err)
 	}
 	return count, nil
@@ -203,15 +211,17 @@ func countActiveOwnersTx(ctx context.Context, tx *sql.Tx) (int, error) {
 
 func scanAdmin(row interface{ Scan(...any) error }) (*Admin, error) {
 	var (
-		admin    Admin
-		role     string
-		disabled sql.NullInt64
+		admin      Admin
+		role       string
+		disabled   sql.NullInt64
+		mustChange int
 	)
-	if err := row.Scan(&admin.ID, &admin.Username, &role, &disabled,
+	if err := row.Scan(&admin.ID, &admin.Username, &admin.DisplayName, &role, &disabled, &mustChange,
 		&admin.CreatedAtMs, &admin.UpdatedAtMs); err != nil {
 		return nil, err
 	}
 	admin.Role = Role(role)
+	admin.MustChangePassword = mustChange != 0
 	if disabled.Valid {
 		value := disabled.Int64
 		admin.DisabledAtMs = &value

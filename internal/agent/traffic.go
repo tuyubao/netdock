@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -135,16 +136,41 @@ func (s *TrafficSampler) UploadPending(ctx context.Context, client *Client) (int
 	if err != nil || len(batches) == 0 {
 		return 0, err
 	}
-	response, err := client.UploadTraffic(ctx, agentproto.TrafficUploadRequest{
-		NodeID: s.nodeID, Batches: batches,
-	})
-	if err != nil {
-		return 0, err
+	uploaded := 0
+	for _, batch := range batches {
+		response, err := client.UploadTraffic(ctx, agentproto.TrafficUploadRequest{
+			NodeID: s.nodeID, Batches: []agentproto.TrafficBatch{batch},
+		})
+		if err != nil {
+			var controlErr *ControlError
+			if !errors.As(err, &controlErr) || !permanentTrafficRejection(controlErr.Code) {
+				return uploaded, err
+			}
+			// A permanently rejected oldest batch must not head-of-line block
+			// all later samples. Removing it makes the next sequence expose an
+			// explicit AGENT_SEQUENCE_GAP at Control.
+			if err := s.store.MarkTrafficUploaded(ctx, []agentproto.TrafficAck{{
+				AgentEpochID: batch.AgentEpochID, Sequence: batch.Sequence,
+			}}); err != nil {
+				return uploaded, err
+			}
+			continue
+		}
+		if err := s.store.MarkTrafficUploaded(ctx, response.Acks); err != nil {
+			return uploaded, err
+		}
+		uploaded += len(response.Acks)
 	}
-	if err := s.store.MarkTrafficUploaded(ctx, response.Acks); err != nil {
-		return 0, err
+	return uploaded, nil
+}
+
+func permanentTrafficRejection(code string) bool {
+	switch code {
+	case "STALE_BATCH", "BATCH_DIGEST_MISMATCH", "INVALID_BATCH":
+		return true
+	default:
+		return false
 	}
-	return len(response.Acks), nil
 }
 
 // Backlog returns the pending batch count.

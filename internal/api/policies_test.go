@@ -77,8 +77,8 @@ func TestPolicyAPIUpdatesEvaluatesAndRespectsRBAC(t *testing.T) {
 		body, viewer.cookie, viewer.csrf); response.Code != http.StatusForbidden {
 		t.Fatalf("viewer policy update status = %d", response.Code)
 	}
-	if response := e.do(t, http.MethodGet, "/api/v1/policies?user_id="+userID, nil, viewer.cookie, ""); response.Code != http.StatusOK {
-		t.Fatalf("viewer policy read status = %d", response.Code)
+	if response := e.do(t, http.MethodGet, "/api/v1/policies?user_id="+userID, nil, viewer.cookie, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("user policy read status = %d, want 403", response.Code)
 	}
 
 	for _, invalid := range []string{

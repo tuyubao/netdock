@@ -396,8 +396,12 @@ func (a *App) composeStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	subscriptionConfigs, err := subscription.NewConfigStore(a.db)
+	if err != nil {
+		return err
+	}
 	a.subscriptions, err = subscription.NewService(subscription.ServiceConfig{
-		Tokens: subscriptionTokens, Users: a.users,
+		Tokens: subscriptionTokens, Users: a.users, Configs: subscriptionConfigs,
 		PublicBaseURL: a.cfg.PublicBaseURL,
 	})
 	if err != nil {
@@ -470,7 +474,7 @@ func (a *App) composeStep(ctx context.Context) error {
 			AllowedVersions: xray.SupportedCoreVersions,
 		}
 	}
-	gate := &ReadinessGate{State: a.state, Ping: a.db.PingContext, Base: base}
+	gate := &ReadinessGate{State: a.state, Ping: a.db.PingContext, Base: base, IgnoreCore: a.controlMode}
 	a.webhooks, err = monitoring.NewWebhookStore(a.db, keyring)
 	if err != nil {
 		return err
@@ -1028,6 +1032,7 @@ type controlSystemStatus struct {
 
 func (s *controlSystemStatus) Status(ctx context.Context) (*operations.SystemStatus, error) {
 	status := &operations.SystemStatus{
+		Host: operations.ObserveHost(ctx),
 		Readiness: operations.ReadyState{Ready: false,
 			Reason: "control mode: node runtime health is reported by /api/v2/nodes"},
 		Database: operations.DatabaseState{Available: s.DB.PingContext(ctx) == nil},

@@ -412,6 +412,30 @@ func (s *CommandService) Find(ctx context.Context, commandID string) (*Command, 
 	return command, nil
 }
 
+// LatestSuccessful returns the newest successful command of one type with its
+// decrypted result. A nil command means the node has not reported that
+// observation yet.
+func (s *CommandService) LatestSuccessful(ctx context.Context, nodeID string, kind agentproto.CommandType) (*Command, error) {
+	const op = "control.CommandService.LatestSuccessful"
+	command, err := scanCommand(s.db.QueryRowContext(ctx, commandColumns+`
+		WHERE node_id = ? AND type = ? AND state = 'SUCCEEDED'
+		ORDER BY finished_at_ms DESC, created_at_ms DESC LIMIT 1`, nodeID, string(kind)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, core.NewErrorf(core.ErrUnavailable, op, "read command: %v", err)
+	}
+	if command.ResultSHA256 != "" {
+		result, err := s.decrypt(command.ID, command.ResultSHA256, "result")
+		if err != nil {
+			return nil, err
+		}
+		command.Result = result
+	}
+	return command, nil
+}
+
 // List returns bounded command metadata without payload/result content.
 func (s *CommandService) List(ctx context.Context, nodeID, state string, limit int) ([]Command, error) {
 	const op = "control.CommandService.List"

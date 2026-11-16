@@ -101,15 +101,45 @@ func (fakeVersion) CoreVersion(context.Context) (string, error) { return "26.10.
 type fakeHealth struct {
 	healthy  bool
 	failNext int
+	reports  []health.HealthReport
 }
 
 func (f *fakeHealth) Check(context.Context, health.DeploymentContext) health.HealthReport {
+	if len(f.reports) > 0 {
+		report := f.reports[0]
+		f.reports = f.reports[1:]
+		return report
+	}
 	ok := f.healthy
 	if f.failNext > 0 {
 		f.failNext--
 		ok = false
 	}
 	return health.HealthReport{Healthy: ok, Results: []health.CheckResult{{Name: "process", Passed: ok}}}
+}
+
+func TestExecutorRetriesAStartupConnectionRaceWithoutRestartingAgain(t *testing.T) {
+	f := newExecutorFixture(t, true)
+	f.executor.healthRetryInterval = time.Millisecond
+	f.executor.healthRetryTimeout = 200 * time.Millisecond
+	f.health.reports = []health.HealthReport{
+		{Healthy: false, Results: []health.CheckResult{
+			{Name: "process", Passed: true}, {Name: "version", Passed: true},
+			{Name: "api", Passed: false, Detail: "dial tcp 127.0.0.1:10085: connect: connection refused"},
+			{Name: "listeners", Passed: false, Detail: "the listener is not bound yet"},
+			{Name: "canary", Passed: false, Detail: "dial tcp 127.0.0.1:8443: connect: connection refused"},
+		}},
+		{Healthy: true, Results: []health.CheckResult{{Name: "process", Passed: true}}},
+	}
+
+	result := f.executor.Execute(context.Background(), applyCommand(t, "cmd-startup-race", 1,
+		executorTemplate(18443), executorInbounds(18443), ""))
+	if result.State != agentproto.StateSucceeded {
+		t.Fatalf("apply result = %+v", result)
+	}
+	if f.control.runs != 1 {
+		t.Fatalf("restarts = %d, want one controlled restart", f.control.runs)
+	}
 }
 
 type executorFixture struct {

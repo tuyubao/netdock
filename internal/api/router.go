@@ -202,6 +202,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 
 	engine.GET("/health/live", liveHandler)
 	engine.GET("/health/ready", s.readyHandler)
+	engine.GET("/s/:token", s.subscriptionLanding)
 
 	api := engine.Group("/api/v1")
 	if cfg.ControlMode {
@@ -216,12 +217,26 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	api.POST("/auth/logout", auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions), s.logout)
 	api.GET("/subscriptions/public/:token", s.publicSubscription)
 
-	protected := api.Group("")
-	protected.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions),
-		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly(), idempotencyMiddleware(cfg.DB))
-	protected.GET("/auth/me", s.me)
+	authenticated := api.Group("")
+	authenticated.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions), auth.RequireAdmin(cfg.Admins), auth.RequirePasswordChangeCompleted())
+	authenticated.GET("/auth/me", s.me)
+	authenticated.GET("/portal", s.portalOverview)
+	authenticated.POST("/portal/change-password", s.changeOwnPassword)
+	authenticated.GET("/portal/subscriptions", s.portalSubscriptions)
+	authenticated.POST("/portal/subscriptions", s.createPortalSubscription)
+	authenticated.POST("/portal/subscriptions/:id/rotate", s.rotatePortalSubscription)
+	authenticated.DELETE("/portal/subscriptions/:id", s.revokePortalSubscription)
+	protected := authenticated.Group("")
+	protected.Use(auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), idempotencyMiddleware(cfg.DB))
+	if cfg.ControlMode {
+		protected.Use(rejectControlV1NodeMutations())
+	}
 	protected.GET("/nodes", s.listNodes)
 	protected.GET("/subscriptions", s.listSubscriptions)
+	protected.GET("/subscription-config", s.getSubscriptionConfig)
+	protected.PUT("/subscription-config", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.updateSubscriptionConfig)
+	protected.POST("/subscription-config/validate", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.validateSubscriptionConfig)
+	protected.POST("/subscription-config/preview", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.previewSubscriptionConfig)
 	protected.POST("/subscriptions", s.createSubscription)
 	protected.POST("/subscriptions/:id/rotate", s.rotateSubscription)
 	protected.DELETE("/subscriptions/:id", s.revokeSubscription)
@@ -229,12 +244,23 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 		auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.previewSubscription)
 	protected.PATCH("/nodes/:id", s.updateNode)
 	protected.GET("/users", s.listUsers)
+	protected.GET("/announcements", s.listAnnouncements)
+	protected.POST("/announcements", s.createAnnouncement)
+	protected.PATCH("/announcements/:id", s.updateAnnouncement)
+	protected.DELETE("/announcements/:id", s.deleteAnnouncement)
+	protected.GET("/client-downloads", s.listClientDownloads)
+	protected.POST("/client-downloads", s.createClientDownload)
+	protected.PATCH("/client-downloads/:id", s.updateClientDownload)
+	protected.DELETE("/client-downloads/:id", s.deleteClientDownload)
 	protected.POST("/users", s.createUser)
 	protected.POST("/users/:id/suspend", s.suspendUser)
 	protected.POST("/users/:id/resume", s.resumeUser)
 	protected.POST("/users/:id/revoke", s.revokeUser)
 	protected.POST("/users/:id/rotate", s.rotateUser)
 	protected.PATCH("/users/:id/policy", s.updateUserPolicy)
+	protected.PATCH("/users/:id/account", s.updateUserAccount)
+	protected.POST("/users/:id/reset-password", s.resetUserPassword)
+	protected.DELETE("/users/:id", s.archiveUser)
 	protected.GET("/policies", s.listPolicies)
 	protected.GET("/policies/:user_id/actions", s.listPolicyActions)
 	protected.GET("/monitor/events", s.listMonitorEvents)
@@ -275,12 +301,22 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 
 	v2 := engine.Group("/api/v2")
 	v2.Use(auth.Middleware(cfg.Sessions), auth.RequireCSRF(cfg.Sessions),
-		auth.RequireAdmin(cfg.Admins), auth.ViewerReadOnly(), idempotencyMiddleware(cfg.DB))
+		auth.RequireAdmin(cfg.Admins), auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), idempotencyMiddleware(cfg.DB))
 	v2.GET("/nodes", s.listControlNodes)
+	v2.GET("/overview", s.overview)
+	v2.GET("/users", s.listUsers)
+	v2.POST("/users", s.createUser)
+	v2.POST("/users/:id/suspend", s.suspendUser)
+	v2.POST("/users/:id/resume", s.resumeUser)
+	v2.POST("/users/:id/revoke", s.revokeUser)
+	v2.POST("/users/:id/rotate", s.rotateUser)
 	v2.GET("/nodes/:node_id/commands", s.listAgentCommands)
 	v2.GET("/nodes/:node_id/status", s.nodeStatus)
 	v2.GET("/nodes/:node_id/inbounds", scopeNodeQuery(), s.listInbounds)
 	v2.GET("/nodes/:node_id/inbounds/:id", s.getScopedInbound)
+	v2.POST("/nodes/:node_id/inbounds", s.createScopedInbound)
+	v2.PATCH("/nodes/:node_id/inbounds/:id", s.updateScopedInbound)
+	v2.DELETE("/nodes/:node_id/inbounds/:id", s.deleteScopedInbound)
 	v2.GET("/nodes/:node_id/users", scopeNodeQuery(), s.listUsers)
 	v2.POST("/nodes/:node_id/users", s.createNodeScopedUser)
 	v2.POST("/nodes/:node_id/users/:id/suspend", s.suspendNodeScopedUser)
@@ -319,6 +355,42 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	adminRoutes.PATCH("/:id", s.updateAdminRole)
 	adminRoutes.DELETE("/:id", s.deleteAdmin)
 	return engine, nil
+}
+
+func rejectControlV1NodeMutations() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead || c.Request.Method == http.MethodOptions {
+			c.Next()
+			return
+		}
+		path := c.Request.URL.Path
+		blocked := strings.HasPrefix(path, "/api/v1/inbounds") ||
+			strings.HasPrefix(path, "/api/v1/runtime/") ||
+			strings.HasPrefix(path, "/api/v1/operations/") ||
+			strings.HasPrefix(path, "/api/v1/config/") ||
+			strings.HasPrefix(path, "/api/v1/nodes/") ||
+			(path == "/api/v1/users" && c.Request.Method == http.MethodPost) ||
+			isLegacyUserRuntimeMutation(path) ||
+			(path == "/api/v1/diagnostics" && c.Request.Method == http.MethodPost)
+		if blocked {
+			writeError(c, http.StatusGone, "V1_NODE_MUTATION_REMOVED", "use the node-scoped /api/v2 endpoint")
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+func isLegacyUserRuntimeMutation(path string) bool {
+	if !strings.HasPrefix(path, "/api/v1/users/") {
+		return false
+	}
+	for _, suffix := range []string{"/suspend", "/resume", "/revoke", "/rotate"} {
+		if strings.HasSuffix(path, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // securityHeaders sets conservative response headers for every route.
@@ -373,7 +445,7 @@ func (s *server) login(c *gin.Context) {
 		"username": admin.Username, "admin_id": admin.ID, "session_id": session.ID,
 	})
 	c.JSON(http.StatusOK, gin.H{
-		"admin":         gin.H{"id": admin.ID, "username": admin.Username, "role": admin.Role},
+		"admin":         gin.H{"id": admin.ID, "username": admin.Username, "display_name": admin.DisplayName, "role": admin.Role, "must_change_password": admin.MustChangePassword},
 		"role":          admin.Role,
 		"csrf_token":    csrf,
 		"expires_at_ms": session.ExpiresAtMs,
@@ -406,7 +478,7 @@ func (s *server) me(c *gin.Context) {
 		"expires_at_ms": sessionExpiry(session),
 	}
 	if admin != nil {
-		response["admin"] = gin.H{"id": admin.ID, "username": admin.Username, "role": admin.Role}
+		response["admin"] = gin.H{"id": admin.ID, "username": admin.Username, "display_name": admin.DisplayName, "role": admin.Role, "must_change_password": admin.MustChangePassword}
 		response["role"] = admin.Role
 	}
 	c.JSON(http.StatusOK, response)

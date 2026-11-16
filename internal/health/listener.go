@@ -79,10 +79,56 @@ func parseProcNetTCP(content []byte, ipv6 bool) []Listener {
 			continue
 		}
 		listener := Listener{Address: address, Port: port, Listening: true}
+		uid, err := strconv.ParseUint(fields[7], 10, 32)
+		if err != nil {
+			continue
+		}
+		listener.OwnerUID = uint32(uid)
 		listener.socketInode = fields[9]
 		listeners = append(listeners, listener)
 	}
 	return listeners
+}
+
+// ProcessUID reads the effective UID of one process from procfs. Unlike its
+// fd directory, status is readable across the dedicated netdock/xray service
+// accounts on supported deployment hosts.
+func (i *ProcListenerInspector) ProcessUID(ctx context.Context, pid int) (uint32, error) {
+	if pid <= 0 {
+		return 0, fmt.Errorf("health: invalid process PID")
+	}
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	default:
+	}
+	root := i.Root
+	if root == "" {
+		root = "/proc"
+	}
+	readFile := os.ReadFile
+	if i.Files != nil {
+		readFile = i.Files.ReadFile
+	}
+	content, err := readFile(filepath.Join(root, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, fmt.Errorf("health: read process status: %w", err)
+	}
+	for _, line := range strings.Split(string(content), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+		if len(fields) < 2 {
+			break
+		}
+		uid, parseErr := strconv.ParseUint(fields[1], 10, 32)
+		if parseErr != nil || uid == 0 {
+			break
+		}
+		return uint32(uid), nil
+	}
+	return 0, fmt.Errorf("health: process effective UID is unavailable")
 }
 
 // parseProcAddress parses the "HEXADDR:HEXPORT" local address column.

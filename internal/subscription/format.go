@@ -35,6 +35,75 @@ func Render(profile *Profile, format Format) ([]byte, error) {
 	}
 }
 
+// RenderClient builds a complete managed client configuration. Both inputs
+// are copied/validated so the pure renderer never relies on frontend checks.
+func RenderClient(profile *Profile, cfg *Config, format Format) ([]byte, []string, error) {
+	if profile == nil || len(profile.Proxies) == 0 {
+		return nil, nil, fmt.Errorf("subscription: at least one proxy is required")
+	}
+	if cfg == nil {
+		return nil, nil, fmt.Errorf("subscription: client configuration is required")
+	}
+	normalized, problems := NormalizeAndValidateConfig(*cfg)
+	if len(problems) > 0 {
+		return nil, nil, fmt.Errorf("subscription: invalid client configuration at %s: %s", problems[0].Path, problems[0].Message)
+	}
+	prepared, err := prepareClientProfile(profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	disambiguateProxyNames(prepared, &normalized)
+	switch format {
+	case FormatClash:
+		content, err := renderManagedClash(prepared, &normalized)
+		return content, append([]string(nil), profile.Warnings...), err
+	case FormatSurge:
+		return renderManagedSurge(prepared, &normalized)
+	default:
+		content, err := Render(prepared, format)
+		return content, append([]string(nil), profile.Warnings...), err
+	}
+}
+
+func disambiguateProxyNames(profile *Profile, cfg *Config) {
+	used := map[string]bool{"direct": true, "reject": true}
+	for _, group := range cfg.Groups {
+		used[strings.ToLower(group.Name)] = true
+	}
+	for index := range profile.Proxies {
+		base := profile.Proxies[index].Name
+		candidate := base
+		if used[strings.ToLower(candidate)] {
+			candidate = base + " (proxy)"
+		}
+		for suffix := 2; used[strings.ToLower(candidate)]; suffix++ {
+			candidate = base + " (proxy " + strconv.Itoa(suffix) + ")"
+		}
+		profile.Proxies[index].Name = candidate
+		used[strings.ToLower(candidate)] = true
+	}
+}
+
+func prepareClientProfile(profile *Profile) (*Profile, error) {
+	prepared := *profile
+	prepared.Proxies = make([]Proxy, len(profile.Proxies))
+	seen := map[string]int{}
+	for index, proxy := range profile.Proxies {
+		proxy.ALPN = append([]string(nil), proxy.ALPN...)
+		proxy.Name = strings.TrimSpace(proxy.Name)
+		if proxy.Name == "" || unsafeText(proxy.Name) || proxy.Host == "" || proxy.Port == 0 || proxy.Secret == "" || strings.ContainsAny(proxy.Host, "\r\n,=[]") {
+			return nil, fmt.Errorf("subscription: proxy %d contains unsafe or incomplete fields", index)
+		}
+		seen[proxy.Name]++
+		if seen[proxy.Name] > 1 {
+			proxy.Name += " #" + strconv.Itoa(seen[proxy.Name])
+		}
+		prepared.Proxies[index] = proxy
+	}
+	prepared.Warnings = append([]string(nil), profile.Warnings...)
+	return &prepared, nil
+}
+
 func renderLinks(profile *Profile) ([]byte, error) {
 	var out strings.Builder
 	for _, proxy := range profile.Proxies {

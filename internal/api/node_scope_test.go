@@ -2,13 +2,71 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"netdock/internal/agentproto"
 	"netdock/internal/auth"
+	"netdock/internal/control"
 	"netdock/internal/monitoring"
 )
+
+func TestNodeStatusUsesTheLatestAgentRuntimeObservation(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	if _, err := e.db.Exec(`UPDATE nodes SET agent_managed = 1, agent_status = 'ONLINE' WHERE id = 'node-1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	command, err := e.commands.Enqueue(context.Background(), control.EnqueueRequest{
+		NodeID: "node-1", Type: agentproto.CommandObserveStatus,
+		Payload: agentproto.ObserveStatusPayload{}, Deadline: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.commands.Lease(context.Background(), "node-1", time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	result, err := json.Marshal(agentproto.ObserveStatusResult{
+		CoreObserved: true, CoreRunning: true, PID: 4242,
+		Version: "26.10.21", VersionVerified: true,
+		ActiveConfigSHA256: strings.Repeat("a", 64), ObservedAtMs: 1700000000123,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.commands.RecordResult(context.Background(), "node-1", agentproto.CommandResult{
+		CommandID: command.ID, NodeID: "node-1", State: agentproto.StateSucceeded,
+		Result: result, ResultSHA256: agentproto.Digest(result),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	response := e.do(t, http.MethodGet, "/api/v2/nodes/node-1/status", nil, login.cookie, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d %s", response.Code, response.Body.String())
+	}
+	var body struct {
+		Runtime struct {
+			Known        bool   `json:"known"`
+			CoreRunning  bool   `json:"core_running"`
+			PID          int    `json:"pid"`
+			Version      string `json:"version"`
+			ObservedAtMs int64  `json:"observed_at_ms"`
+		} `json:"runtime"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.Runtime.Known || !body.Runtime.CoreRunning || body.Runtime.PID != 4242 ||
+		body.Runtime.Version != "26.10.21" || body.Runtime.ObservedAtMs != 1700000000123 {
+		t.Fatalf("runtime = %+v", body.Runtime)
+	}
+}
 
 func TestNodeScopedReadsNeverLeakAnotherNode(t *testing.T) {
 	e := newAPIEnv(t)
@@ -58,7 +116,32 @@ func TestNodeScopedReadsNeverLeakAnotherNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	viewer := e.loginAs(t, "viewer-scope", "viewer correct horse battery")
-	if response := e.do(t, http.MethodGet, "/api/v2/nodes/node-1/inbounds", nil, viewer.cookie, ""); response.Code != http.StatusOK {
-		t.Fatalf("viewer scoped read = %d", response.Code)
+	if response := e.do(t, http.MethodGet, "/api/v2/nodes/node-1/inbounds", nil, viewer.cookie, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("user scoped read = %d, want 403", response.Code)
+	}
+}
+
+func TestNodeScopedInboundMutationsBindThePathNode(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	body := []byte(`{"node_id":"node-other","tag":"v2-inbound","protocol":"VLESS","listen_address":"0.0.0.0","listen_port":9444,"enabled":true,"tls":{"server_name":"example.com","certificate_ref":"example.com.crt","key_ref":"example.com.key","alpn":["h2"]}}`)
+	if response := e.do(t, http.MethodPost, "/api/v2/nodes/node-1/inbounds", body, login.cookie, login.csrf); response.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched create = %d, want 400", response.Code)
+	}
+	body = []byte(`{"tag":"v2-inbound","protocol":"VLESS","listen_address":"0.0.0.0","listen_port":9444,"enabled":true,"tls":{"server_name":"example.com","certificate_ref":"example.com.crt","key_ref":"example.com.key","alpn":["h2"]}}`)
+	created := e.do(t, http.MethodPost, "/api/v2/nodes/node-1/inbounds", body, login.cookie, login.csrf)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", created.Code, created.Body.String())
+	}
+	var inbound inboundResponse
+	if err := json.Unmarshal(created.Body.Bytes(), &inbound); err != nil {
+		t.Fatal(err)
+	}
+	update := []byte(`{"expected_revision":1,"tag":"v2-updated"}`)
+	if response := e.do(t, http.MethodPatch, "/api/v2/nodes/node-other/inbounds/"+inbound.ID, update, login.cookie, login.csrf); response.Code != http.StatusNotFound {
+		t.Fatalf("cross-node update = %d, want 404", response.Code)
+	}
+	if response := e.do(t, http.MethodDelete, "/api/v2/nodes/node-1/inbounds/"+inbound.ID+"?expected_revision=1", nil, login.cookie, login.csrf); response.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", response.Code, response.Body.String())
 	}
 }

@@ -1,11 +1,13 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
+	"netdock/internal/agentproto"
 	"netdock/internal/audit"
 	"netdock/internal/core"
 	"netdock/internal/user"
@@ -34,6 +36,48 @@ func (s *server) getScopedInbound(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, toInboundDTO(*item))
+}
+
+func (s *server) createScopedInbound(c *gin.Context) {
+	var req inboundCreateRequest
+	if err := decodeJSON(c, &req); err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "the request body is invalid")
+		return
+	}
+	nodeID := c.Param("node_id")
+	if req.NodeID != "" && req.NodeID != nodeID {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "the body node does not match the path")
+		return
+	}
+	req.NodeID = nodeID
+	s.createInboundRequest(c, req)
+}
+
+func (s *server) updateScopedInbound(c *gin.Context) {
+	if !s.scopedInboundExists(c) {
+		return
+	}
+	s.updateInbound(c)
+}
+
+func (s *server) deleteScopedInbound(c *gin.Context) {
+	if !s.scopedInboundExists(c) {
+		return
+	}
+	s.deleteInbound(c)
+}
+
+func (s *server) scopedInboundExists(c *gin.Context) bool {
+	item, err := s.cfg.InboundQuery.Find(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		mapError(c, err)
+		return false
+	}
+	if item.NodeID != c.Param("node_id") {
+		writeError(c, http.StatusNotFound, "NOT_FOUND", "the inbound does not belong to this node")
+		return false
+	}
+	return true
 }
 
 func (s *server) getScopedRevision(c *gin.Context) {
@@ -69,6 +113,22 @@ func (s *server) nodeStatus(c *gin.Context) {
 	response := gin.H{
 		"node":    toControlNodeDTO(*node),
 		"traffic": gin.H{"open_gaps": openGaps},
+		"runtime": gin.H{"known": false},
+	}
+	if command, commandErr := s.cfg.Commands.LatestSuccessful(c.Request.Context(), nodeID, agentproto.CommandObserveStatus); commandErr != nil {
+		mapError(c, commandErr)
+		return
+	} else if command != nil && len(command.Result) > 0 {
+		var observed agentproto.ObserveStatusResult
+		if json.Unmarshal(command.Result, &observed) == nil {
+			response["runtime"] = gin.H{
+				"known": true, "core_observed": observed.CoreObserved,
+				"core_running": observed.CoreRunning, "pid": observed.PID,
+				"version": observed.Version, "version_verified": observed.VersionVerified,
+				"active_config_sha256": observed.ActiveConfigSHA256,
+				"observed_at_ms":       observed.ObservedAtMs,
+			}
+		}
 	}
 	if latest != nil {
 		response["deployment"] = toDeploymentDTO(latest)
@@ -96,6 +156,10 @@ func (s *server) createNodeScopedUser(c *gin.Context) {
 	var req createUserRequest
 	if err := decodeJSON(c, &req); err != nil {
 		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "the request body is invalid")
+		return
+	}
+	if err := ensureProxyCredential(&req); err != nil {
+		mapError(c, err)
 		return
 	}
 	nodeID := c.Param("node_id")

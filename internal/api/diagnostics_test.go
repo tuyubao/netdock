@@ -113,7 +113,7 @@ func TestDiagnosticsAreReadOnlyForViewers(t *testing.T) {
 	if response := e.do(t, http.MethodPost, "/api/v1/diagnostics", body, viewer.cookie, viewer.csrf); response.Code != http.StatusForbidden {
 		t.Fatalf("viewer diagnostic status = %d", response.Code)
 	}
-	if response := e.do(t, http.MethodGet, "/api/v1/diagnostics/targets", nil, viewer.cookie, ""); response.Code != http.StatusOK {
-		t.Fatalf("viewer targets status = %d", response.Code)
+	if response := e.do(t, http.MethodGet, "/api/v1/diagnostics/targets", nil, viewer.cookie, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("user targets status = %d, want 403", response.Code)
 	}
 }

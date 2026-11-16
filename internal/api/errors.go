@@ -57,6 +57,8 @@ func mapError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, core.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", "the request is invalid"
+	case errors.Is(err, core.ErrPermissionDenied):
+		status, code, message = http.StatusForbidden, "FORBIDDEN", "the operation is not permitted"
 	case errors.Is(err, core.ErrNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "the requested resource does not exist"
 	case errors.Is(err, core.ErrAlreadyExists):
@@ -146,6 +148,8 @@ func mapError(c *gin.Context, err error) {
 		status, code, message = http.StatusConflict, "SUBSCRIPTION_USER_INACTIVE", "the user cannot receive a subscription"
 	case errors.Is(err, subscription.ErrInvalidExpiry):
 		status, code, message = http.StatusBadRequest, "INVALID_EXPIRY", "the subscription expiry must be in the future"
+	case errors.Is(err, subscription.ErrConfigRevisionConflict):
+		status, code, message = http.StatusConflict, "REVISION_CONFLICT", "the subscription configuration changed"
 	case errors.Is(err, nodes.ErrNodeNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "the node does not exist"
 	case errors.Is(err, nodes.ErrInvalidHost):

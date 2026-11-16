@@ -76,6 +76,26 @@ func TestWrongPasswordAndUnknownUserAreIndistinguishable(t *testing.T) {
 	}
 }
 
+func TestOrdinaryUnifiedUserCanAuthenticate(t *testing.T) {
+	db := testDB(t)
+	hasher := secret.NewHasher()
+	hash, err := hasher.Hash("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO users (id,display_name,status,username,password_hash,role,login_enabled,must_change_password,created_at_ms,updated_at_ms) VALUES ('u1','Alice','ACTIVE','alice',?,'USER',1,1,1,1)`, hash); err != nil {
+		t.Fatal(err)
+	}
+	repo := newAdminRepo(t, db)
+	account, err := repo.Authenticate(context.Background(), "alice", "correct horse battery staple")
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if account.ID != "u1" || account.Role != RoleUser || !account.MustChangePassword {
+		t.Fatalf("account = %+v", account)
+	}
+}
+
 func TestDisabledAdminCannotAuthenticate(t *testing.T) {
 	db := testDB(t)
 	repo := newAdminRepo(t, db)
@@ -83,7 +103,7 @@ func TestDisabledAdminCannotAuthenticate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := db.Exec(`UPDATE admins SET disabled_at_ms = 1 WHERE id = ?`, admin.ID); err != nil {
+	if _, err := db.Exec(`UPDATE users SET archived_at_ms = 1, login_enabled = 0 WHERE id = ?`, admin.ID); err != nil {
 		t.Fatalf("disable admin: %v", err)
 	}
 	if _, err := repo.Authenticate(context.Background(), "alice", "correct horse battery staple"); !errors.Is(err, ErrInvalidCredentials) {
@@ -128,7 +148,7 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 	sum := sha256.Sum256([]byte(token))
 	var stored string
-	if err := db.QueryRow(`SELECT token_hash FROM admin_sessions WHERE id = ?`, session.ID).Scan(&stored); err != nil {
+	if err := db.QueryRow(`SELECT token_hash FROM user_sessions WHERE id = ?`, session.ID).Scan(&stored); err != nil {
 		t.Fatalf("read stored token: %v", err)
 	}
 	if stored != hex.EncodeToString(sum[:]) {
@@ -180,7 +200,7 @@ func TestExpiredSessionIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session Create: %v", err)
 	}
-	if _, err := db.Exec(`UPDATE admin_sessions
+	if _, err := db.Exec(`UPDATE user_sessions
 		SET created_at_ms = created_at_ms - 7200000, expires_at_ms = expires_at_ms - 7200000
 		WHERE id = ?`, session.ID); err != nil {
 		t.Fatalf("expire session: %v", err)
@@ -253,12 +273,12 @@ func TestSessionCleanupRemovesExpiredAndOldRevoked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("revoked session: %v", err)
 	}
-	if _, err := db.Exec(`UPDATE admin_sessions
+	if _, err := db.Exec(`UPDATE user_sessions
 		SET created_at_ms = created_at_ms - 7200000, expires_at_ms = expires_at_ms - 7200000
 		WHERE id = ?`, expired.ID); err != nil {
 		t.Fatalf("expire session: %v", err)
 	}
-	if _, err := db.Exec(`UPDATE admin_sessions
+	if _, err := db.Exec(`UPDATE user_sessions
 		SET revoked_at_ms = `+dbNow+` - 172800000
 		WHERE id = ?`, oldRevoked.ID); err != nil {
 		t.Fatalf("revoke session: %v", err)
@@ -271,7 +291,7 @@ func TestSessionCleanupRemovesExpiredAndOldRevoked(t *testing.T) {
 		t.Fatalf("deleted = %d sessions, want the expired and old revoked ones", deleted)
 	}
 	var remaining int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM admin_sessions WHERE id = ?`, active.ID).Scan(&remaining); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM user_sessions WHERE id = ?`, active.ID).Scan(&remaining); err != nil {
 		t.Fatalf("count active: %v", err)
 	}
 	if remaining != 1 {

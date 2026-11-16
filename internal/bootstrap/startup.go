@@ -81,6 +81,9 @@ type ReadinessGate struct {
 	State *StartupState
 	Ping  func(ctx context.Context) error
 	Base  ReadinessProvider
+	// IgnoreCore is true for the Control process, which does not own a local
+	// Xray runtime. Agent runtime readiness is reported per node instead.
+	IgnoreCore bool
 }
 
 // Ready implements the API readiness provider.
@@ -100,7 +103,7 @@ func (g *ReadinessGate) Ready(ctx context.Context) (bool, string) {
 			return false, "the database is not writable"
 		}
 	}
-	if !snapshot.CoreKnown {
+	if !g.IgnoreCore && !snapshot.CoreKnown {
 		return false, "the core state is not known"
 	}
 	if g.Base != nil {

@@ -125,3 +125,13 @@ func TestReadinessGateFailsClosed(t *testing.T) {
 		t.Fatal("readiness is true with an unwritable database")
 	}
 }
+
+func TestControlReadinessDoesNotRequireALocalCore(t *testing.T) {
+	state := NewStartupState()
+	state.SetStartupComplete(true)
+	state.SetWorkersHealthy(true)
+	gate := &ReadinessGate{State: state, Ping: func(context.Context) error { return nil }, IgnoreCore: true}
+	if ready, reason := gate.Ready(context.Background()); !ready {
+		t.Fatalf("control readiness = false, reason=%q", reason)
+	}
+}

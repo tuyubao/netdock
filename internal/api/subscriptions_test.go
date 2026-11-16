@@ -81,7 +81,7 @@ func TestSubscriptionLifecycleAndPublicFormats(t *testing.T) {
 		t.Fatalf("parse created: %v", err)
 	}
 	if created.Token == "" || created.Subscription.ID == "" || !created.URLComplete ||
-		!strings.HasPrefix(created.URL, "https://panel.example.com/api/v1/subscriptions/public/") {
+		!strings.HasPrefix(created.URL, "https://panel.example.com/s/") {
 		t.Fatalf("created = %+v", created)
 	}
 	if strings.Contains(response.Body.String(), "token_hmac") {
@@ -109,7 +109,7 @@ func TestSubscriptionLifecycleAndPublicFormats(t *testing.T) {
 		t.Fatalf("list status=%d body=%s", list.Code, list.Body.String())
 	}
 
-	for _, format := range []string{"links", "netdock", "singbox", "clash"} {
+	for _, format := range []string{"links", "netdock", "singbox", "clash", "surge"} {
 		public := e.do(t, http.MethodGet,
 			"/api/v1/subscriptions/public/"+created.Token+"?format="+format, nil, nil, "")
 		if public.Code != http.StatusOK {
@@ -182,6 +182,48 @@ func TestSubscriptionLifecycleAndPublicFormats(t *testing.T) {
 	if response := e.do(t, http.MethodGet,
 		"/api/v1/subscriptions/public/"+rotatedBody.Token+"?format=bogus", nil, nil, ""); response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid format status = %d", response.Code)
+	}
+}
+
+func TestSubscriptionLandingAndRefreshUseCurrentConfigRevision(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	userID := subscriptionUserID(t, e)
+	publishSubscriptionEndpoint(t, e, login)
+	body, _ := json.Marshal(map[string]any{"user_id": userID, "label": "refresh"})
+	response := e.do(t, http.MethodPost, "/api/v1/subscriptions", body, login.cookie, login.csrf)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", response.Code, response.Body.String())
+	}
+	var created createdSubscription
+	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	landing := e.do(t, http.MethodGet, "/s/"+created.Token, nil, nil, "")
+	if landing.Code != http.StatusFound || landing.Header().Get("Location") != "/" {
+		t.Fatalf("landing status=%d location=%q body=%s", landing.Code, landing.Header().Get("Location"), landing.Body.String())
+	}
+	if landing.Header().Get("Referrer-Policy") != "no-referrer" || landing.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("landing security headers: referrer=%q cache=%q", landing.Header().Get("Referrer-Policy"), landing.Header().Get("Cache-Control"))
+	}
+
+	before := e.do(t, http.MethodGet, "/api/v1/subscriptions/public/"+created.Token+"?format=clash", nil, nil, "")
+	if before.Code != http.StatusOK || before.Header().Get("X-NetDock-Config-Revision") != "1" || strings.Contains(before.Body.String(), "DOMAIN-SUFFIX,example.org") {
+		t.Fatalf("before status=%d revision=%q body=%s", before.Code, before.Header().Get("X-NetDock-Config-Revision"), before.Body.String())
+	}
+	config := validSubscriptionConfigBody(1)
+	config["rules"] = []map[string]any{{"id": "refresh-rule", "enabled": true, "type": "domain_suffix", "value": "example.org", "policy": "group-auto", "no_resolve": false, "position": 0}}
+	body, _ = json.Marshal(config)
+	updated := e.do(t, http.MethodPut, "/api/v1/subscription-config", body, login.cookie, login.csrf)
+	if updated.Code != http.StatusOK {
+		t.Fatalf("update status=%d body=%s", updated.Code, updated.Body.String())
+	}
+	after := e.do(t, http.MethodGet, "/api/v1/subscriptions/public/"+created.Token+"?format=clash", nil, nil, "")
+	if after.Code != http.StatusOK || after.Header().Get("X-NetDock-Config-Revision") != "2" || !strings.Contains(after.Body.String(), "DOMAIN-SUFFIX,example.org,AUTO") {
+		t.Fatalf("after status=%d revision=%q body=%s", after.Code, after.Header().Get("X-NetDock-Config-Revision"), after.Body.String())
+	}
+	if after.Header().Get("Cache-Control") != "no-store" || after.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("format cache headers=%v", after.Header())
 	}
 }
 

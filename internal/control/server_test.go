@@ -78,6 +78,11 @@ func (e *runnerExecutor) Execute(_ context.Context, command agentproto.Command) 
 
 func TestAgentServerEnrollmentMTLSCommandAndRevocation(t *testing.T) {
 	f := newControlFixture(t)
+	// TLS verifies certificates against wall-clock time. Keep this integration
+	// fixture aligned with it so its 24-hour enrollment certificate cannot age
+	// out merely because the suite's deterministic default date has passed.
+	f.now = time.Now().UTC()
+	*f.clock = f.now
 	dir := t.TempDir()
 	certFile, keyFile, caFile := writeTestServerCertificate(t, dir)
 	audits := audit.NewRepository(f.db, secret.NewRedactor())

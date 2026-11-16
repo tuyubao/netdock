@@ -92,6 +92,21 @@ type Capabilities struct {
 	TLSVersion   string        `json:"tls_version"`
 }
 
+// HostSnapshot is optional point-in-time host telemetry attached to a poll.
+// Rates describe non-loopback interfaces and resource values contain no host
+// identifiers or interface names.
+type HostSnapshot struct {
+	Available         bool    `json:"available"`
+	ObservedAtMs      int64   `json:"observed_at_ms"`
+	CPUUsagePercent   float64 `json:"cpu_usage_percent"`
+	MemoryUsedBytes   uint64  `json:"memory_used_bytes"`
+	MemoryTotalBytes  uint64  `json:"memory_total_bytes"`
+	StorageUsedBytes  uint64  `json:"storage_used_bytes"`
+	StorageTotalBytes uint64  `json:"storage_total_bytes"`
+	NetworkUpBps      uint64  `json:"network_up_bps"`
+	NetworkDownBps    uint64  `json:"network_down_bps"`
+}
+
 // PollRequest is the Agent heartbeat/claim request. LastResult is the durable
 // result of the previously leased command, if any.
 type PollRequest struct {
@@ -101,6 +116,7 @@ type PollRequest struct {
 	LastResult       *CommandResult `json:"last_result,omitempty"`
 	LastFencingToken int64          `json:"last_fencing_token"`
 	TrafficBacklog   int            `json:"traffic_backlog"`
+	Host             *HostSnapshot  `json:"host,omitempty"`
 }
 
 // Command is the leased unit of work. Payload must be hashed byte-for-byte

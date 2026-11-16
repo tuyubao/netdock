@@ -562,6 +562,47 @@ func TestSuspendAndResumeCreateOperations(t *testing.T) {
 	}
 }
 
+func TestSuspendGlobalUserGroupsOperationsByCredentialNode(t *testing.T) {
+	e := newEnv(t)
+	created, err := e.service.Create(context.Background(), createReq("alice-secret-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID := credentialUserID(t, e.db, created.CredentialID)
+	insertNode(t, e.db, "node-2")
+	insertInbound(t, e.db, "node-2", "ib-2", "trojan-two", "trojan")
+	if err := e.repo.insertCredentialRaw(context.Background(), "cred-node-2", userID,
+		"ib-2", "nd:node-2", []byte("alice-secret-2"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	operations, err := e.service.Suspend(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if len(operations) != 2 {
+		t.Fatalf("operations = %d, want 2", len(operations))
+	}
+	byNode := map[string]*Operation{}
+	for _, operation := range operations {
+		byNode[operation.NodeID] = operation
+	}
+	for _, nodeID := range []string{"node-1", "node-2"} {
+		operation := byNode[nodeID]
+		if operation == nil || operation.TargetGeneration != 2 && nodeID == "node-1" ||
+			operation.TargetGeneration != 1 && nodeID == "node-2" {
+			t.Fatalf("operation for %s = %+v", nodeID, operation)
+		}
+		var generation int64
+		if err := e.db.QueryRow(`SELECT desired_generation FROM nodes WHERE id=?`, nodeID).Scan(&generation); err != nil {
+			t.Fatal(err)
+		}
+		if generation != operation.TargetGeneration {
+			t.Fatalf("%s generation = %d, operation = %d", nodeID, generation, operation.TargetGeneration)
+		}
+	}
+}
+
 // RESTART_CORE_DROP_ALL queues a REMOVE that performs a controlled whole-core
 // restart instead of a HandlerService removal. The checkpoint still precedes
 // the restart, and all connections on the node are affected.

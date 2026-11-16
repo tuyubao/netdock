@@ -22,6 +22,8 @@ const (
 	FormatSingBox Format = "singbox"
 	// FormatClash is a Clash Meta YAML document.
 	FormatClash Format = "clash"
+	// FormatSurge is a Surge 5 configuration document.
+	FormatSurge Format = "surge"
 )
 
 // ParseFormat validates a format name. An empty value means links.
@@ -29,7 +31,7 @@ func ParseFormat(value string) (Format, error) {
 	switch Format(value) {
 	case "", FormatLinks:
 		return FormatLinks, nil
-	case FormatNetDock, FormatSingBox, FormatClash:
+	case FormatNetDock, FormatSingBox, FormatClash, FormatSurge:
 		return Format(value), nil
 	default:
 		return "", ErrInvalidFormat
@@ -43,6 +45,8 @@ func (f Format) ContentType() string {
 		return "application/json; charset=utf-8"
 	case FormatClash:
 		return "application/yaml; charset=utf-8"
+	case FormatSurge:
+		return "text/plain; charset=utf-8"
 	default:
 		return "text/plain; charset=utf-8"
 	}
@@ -108,6 +112,13 @@ type Rendered struct {
 	ContentType string
 	Content     []byte
 	Warnings    []string
+	Revision    int64
+}
+
+type LandingPage struct {
+	Content  []byte
+	Revision int64
+	Nonce    string
 }
 
 // Created is the one-time result of token creation or rotation. Plaintext is

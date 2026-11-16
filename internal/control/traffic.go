@@ -47,12 +47,14 @@ func (t *TrafficIngest) Ingest(ctx context.Context, nodeID string, batches []age
 		return nil, ErrTrafficBatchSize
 	}
 	for _, batch := range batches {
-		if len(batches) == 0 {
+		if batch.NodeID != nodeID || batch.AgentEpochID == "" || batch.Sequence <= 0 ||
+			batch.SampledAtMs <= 0 || batch.SampledAtMs > t.now().Add(5*time.Minute).UnixMilli() || len(batch.Counters) > 20000 {
 			return nil, ErrTrafficBatchSize
 		}
-		if batch.NodeID != nodeID || batch.AgentEpochID == "" || batch.Sequence <= 0 ||
-			batch.SampledAtMs <= 0 || len(batch.Counters) > 20000 {
-			return nil, ErrTrafficBatchSize
+		for _, counter := range batch.Counters {
+			if strings.TrimSpace(counter.RuntimeKey) == "" || counter.Uplink < 0 || counter.Downlink < 0 {
+				return nil, ErrTrafficBatchSize
+			}
 		}
 		if agentproto.TrafficBatchDigest(batch) != batch.SHA256 {
 			return nil, ErrTrafficDigest
@@ -69,6 +71,11 @@ func (t *TrafficIngest) Ingest(ctx context.Context, nodeID string, batches []age
 			continue
 		}
 		if err := t.applyBatch(ctx, nodeID, batch); err != nil {
+			if errors.Is(err, ErrStaleTrafficBatch) {
+				if discardErr := t.discardPendingBatch(ctx, nodeID, batch); discardErr != nil {
+					return nil, discardErr
+				}
+			}
 			return nil, err
 		}
 	}
@@ -77,6 +84,13 @@ func (t *TrafficIngest) Ingest(ctx context.Context, nodeID string, batches []age
 		acks = append(acks, agentproto.TrafficAck{AgentEpochID: batch.AgentEpochID, Sequence: batch.Sequence})
 	}
 	return &agentproto.TrafficUploadResponse{Acks: acks}, nil
+}
+
+func (t *TrafficIngest) discardPendingBatch(ctx context.Context, nodeID string, batch agentproto.TrafficBatch) error {
+	_, err := t.db.ExecContext(ctx, `DELETE FROM agent_traffic_batches
+		WHERE node_id=? AND agent_epoch_id=? AND sequence=? AND state='PENDING'`,
+		nodeID, batch.AgentEpochID, batch.Sequence)
+	return err
 }
 
 func (t *TrafficIngest) recordBatch(ctx context.Context, nodeID string, batch agentproto.TrafficBatch, payload []byte) (bool, error) {
@@ -218,7 +232,7 @@ func (t *TrafficIngest) applyBatch(ctx context.Context, nodeID string, batch age
 				core.UserCounter{RuntimeKey: counter.RuntimeKey, Direction: core.DirectionUplink, Bytes: uint64(counter.Uplink)},
 				core.UserCounter{RuntimeKey: counter.RuntimeKey, Direction: core.DirectionDownlink, Bytes: uint64(counter.Downlink)})
 		}
-		if _, err := t.repo.ApplySample(ctx, nodeID, epoch, counters); err != nil {
+		if _, err := t.repo.ApplySampleAt(ctx, nodeID, epoch, counters, batch.SampledAtMs); err != nil {
 			return err
 		}
 	}

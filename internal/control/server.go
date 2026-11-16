@@ -183,7 +183,7 @@ func (s *AgentServer) poll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.cfg.Nodes.RecordHeartbeat(r.Context(), identity.NodeID,
-		request.AgentVersion, request.Capabilities); err != nil {
+		request.AgentVersion, request.Capabilities, request.Host); err != nil {
 		if errors.Is(err, ErrAgentUnauthorized) {
 			writeAgentError(w, http.StatusForbidden, "NODE_UNAUTHORIZED", "the node is not authorized")
 			return
