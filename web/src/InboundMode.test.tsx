@@ -5,9 +5,10 @@ import { InboundForm, Inbounds } from './App'
 
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
   inbounds: vi.fn(),
-  createInbound: vi.fn(async (_node: string, value: unknown) => value),
-  updateInbound: vi.fn(),
-  deleteInbound: vi.fn(),
+  createInbound: vi.fn(async (_node: string, value: unknown) => ({ inbound: value, operation: { id: 'apply-1' } })),
+  updateInbound: vi.fn(async () => ({ operation: { id: 'apply-1' } })),
+  deleteInbound: vi.fn(async () => ({ operation: { id: 'apply-1' } })),
+  configApply: vi.fn(async () => ({ id: 'apply-1', state: 'SUCCEEDED' })),
 } }))
 
 vi.mock('./api', async () => {
@@ -33,7 +34,7 @@ describe('inbound multi-node view', () => {
     fireEvent.change(screen.getByLabelText('Server name (SNI)'), { target: { value: 'proxy.example.com' } })
     fireEvent.change(screen.getByLabelText('证书引用（tls_dir 内文件名）'), { target: { value: 'cert.pem' } })
     fireEvent.change(screen.getByLabelText('私钥引用（tls_dir 内文件名）'), { target: { value: 'key.pem' } })
-    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
     await waitFor(() => expect(apiMock.createInbound).toHaveBeenCalledWith('node-2', expect.objectContaining({ node_id: 'node-2' })))
   })
 

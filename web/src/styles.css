@@ -124,6 +124,9 @@ tbody tr:hover{background:#fafafa}
 
 .editor-panel{margin-top:20px}
 .editor-toolbar{height:50px;padding:0 14px}
+.json-editor.readonly{margin:0;overflow:auto;background:#eef1f4;color:#59616b;white-space:pre;height:540px}
+.managed-config .editor-toolbar{background:#f3f4f6;color:#606874}
+.managed-paths{color:var(--muted);font-size:12px}
 .json-editor{height:520px;padding:18px;border-top:0;background:#fbfbfb;color:#202124;font-size:12px;line-height:1.65}
 .validation-result{padding:12px 15px;border-top:1px solid var(--line);background:#f4faf6;color:#176b3a}
 .subscription-preview{border:1px solid var(--line);background:#fbfbfb;color:#202124}

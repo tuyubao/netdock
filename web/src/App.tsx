@@ -4,13 +4,22 @@ import { api, APIError, setUnauthorizedHandler } from './api'
 import { errorText, say, t } from './i18n'
 import { DataTable, type TableAction, type TableColumn } from './DataTable'
 import type { Admin, Locale, Page } from './types'
-import { EventsPage, NodesPage, OverviewPage, RevisionPanel, UsersPage } from './PhasePages'
+import { EventsPage, NodesPage, OverviewPage, UsersPage } from './PhasePages'
 import { SubscriptionConfigPage } from './SubscriptionConfigPage'
 import { AnnouncementAdminPage, ClientDownloadAdminPage, ForcedPassword, PortalPage } from './PortalPages'
 
 type BootState = 'checking' | 'ready' | 'offline'
 type AppNotice = { id: number; message: string }
 let noticeSequence = 0
+
+async function waitForConfigApply(node: string, operationID: string): Promise<import('./types').ConfigApplyOperation> {
+  for (;;) {
+    const operation = await api.configApply(node, operationID)
+    if (operation.state === 'SUCCEEDED') return operation
+    if (operation.state === 'FAILED') throw new Error(operation.error_message || operation.error_code || 'Configuration apply failed')
+    await new Promise((resolve) => window.setTimeout(resolve, 500))
+  }
+}
 
 export function App() {
   const [locale, setLocale] = useState<Locale>('zh-CN')
@@ -319,7 +328,8 @@ export function Inbounds({ locale, nodes, role, fail }: { locale: Locale; nodes:
 
   async function remove(item: import('./types').Inbound) {
     if (!window.confirm(say(locale, `删除入站 ${item.tag}？`, `Delete inbound ${item.tag}?`))) return
-    try { await api.deleteInbound(item.node_id, item.id, item.revision); load() } catch (cause) { fail(errorText(locale, cause)) }
+    setBusy(true)
+    try { const result = await api.deleteInbound(item.node_id, item.id, item.revision); await waitForConfigApply(item.node_id, result.operation.id); load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy(false) }
   }
   const columns: TableColumn<import('./types').Inbound>[] = [
     { id: 'name', label: say(locale, '名称', 'Name'), width: 260, minWidth: 190, hideable: false, sortValue: (item) => item.tag, render: (item) => <strong>{item.tag}</strong> },
@@ -373,17 +383,19 @@ export function InboundForm({ locale, nodes, value, close, saved, fail }: { loca
     try {
       if (value) {
         // protocol is immutable; sending it would be rejected as an unknown field.
-        await api.updateInbound(node, value.id, {
+        const result = await api.updateInbound(node, value.id, {
           expected_revision: value.revision, tag: form.tag.trim(), listen_address: form.listen_address.trim(),
           listen_port: Number(form.listen_port), enabled: form.enabled,
           ...(form.advertised_port ? { advertised_port: Number(form.advertised_port) } : {}), tls,
         })
+        await waitForConfigApply(node, result.operation.id)
       } else {
-        await api.createInbound(node, {
+        const result = await api.createInbound(node, {
           ...(node ? { node_id: node } : {}), tag: form.tag.trim(), protocol: form.protocol,
           listen_address: form.listen_address.trim(), listen_port: Number(form.listen_port), enabled: form.enabled,
           ...(form.advertised_port ? { advertised_port: Number(form.advertised_port) } : {}), tls,
         })
+        await waitForConfigApply(node, result.operation.id)
       }
       saved()
     } catch (cause) {
@@ -407,91 +419,79 @@ export function InboundForm({ locale, nodes, value, close, saved, fail }: { loca
       <label className="check"><input type="checkbox" checked={form.enabled} onChange={(event) => set('enabled', event.target.checked)} />{say(locale, '启用', 'Enabled')}</label>
     </div>
     {error && <div className="form-error modal-error" role="alert">{error}</div>}
-    <footer><button type="button" onClick={close}>{c.cancel}</button><button className="primary" disabled={busy}>{busy ? c.loading : c.save}</button></footer>
+    <footer><button type="button" onClick={close} disabled={busy}>{c.cancel}</button><button className="primary" disabled={busy}>{busy ? say(locale, '正在发布…', 'Applying…') : say(locale, '保存并应用', 'Save & apply')}</button></footer>
   </form></div>
 }
 
 function ConfigWithRevisions({ locale, node, role, agentManaged, fail }: { locale: Locale; node: string; role: Admin['role']; agentManaged: boolean; fail: (message: string) => void }) {
-  return <><Config locale={locale} node={node} role={role} agentManaged={agentManaged} fail={fail} /><RevisionPanel locale={locale} node={node} role={role} agentManaged={agentManaged} fail={fail} /></>
+  return <Config locale={locale} node={node} role={role} agentManaged={agentManaged} fail={fail} />
 }
 
-function Config({ locale, node, role, agentManaged, fail }: { locale: Locale; node: string; role: Admin['role']; agentManaged: boolean; fail: (message: string) => void }) {
+export function Config({ locale, node, role, agentManaged: _agentManaged, fail }: { locale: Locale; node: string; role: Admin['role']; agentManaged: boolean; fail: (message: string) => void }) {
   const c = t(locale)
-  const canWrite = role !== 'USER' && !agentManaged
-  const [content, setContent] = useState('')
-  const [draft, setDraft] = useState<import('./types').Draft | null>(null)
+  const canWrite = role !== 'USER'
+  const [document, setDocument] = useState<import('./types').EffectiveConfig | null>(null)
+  const [editable, setEditable] = useState('')
   const [message, setMessage] = useState('')
   const [errors, setErrors] = useState<string[]>([])
-  const [busy, setBusy] = useState<'' | 'load' | 'save' | 'validate'>('')
-  const canRead = canWrite && !!node
+  const [busy, setBusy] = useState<'' | 'load' | 'apply'>('')
 
-  useEffect(() => {
-    if (!canRead) return
+  const load = useCallback(() => {
+    if (!node) return () => undefined
     let cancelled = false
     setBusy('load'); setMessage(''); setErrors([])
-    api.draft(node).then((next) => {
+    api.effectiveConfig(node).then((next) => {
       if (cancelled) return
-      setDraft(next)
-      setContent(JSON.stringify(next.content, null, 2))
+      setDocument(next)
+      setEditable(JSON.stringify(next.editable_content, null, 2))
     }).catch((cause) => {
       if (cancelled) return
-      if (cause instanceof APIError && cause.status === 404) {
-        setDraft(null); setContent(''); setMessage(say(locale, '该节点尚无草稿。保存一个完整的 Xray JSON 对象即可创建。', 'No draft exists for this node yet. Save a complete Xray JSON object to create one.'))
-        return
-      }
       fail(errorText(locale, cause))
     }).finally(() => { if (!cancelled) setBusy('') })
     return () => { cancelled = true }
-  }, [canRead, node, fail, locale])
+  }, [node, fail, locale])
+  useEffect(load, [load])
 
-  async function save() {
+  async function saveAndApply() {
     let parsed: unknown
-    try { parsed = JSON.parse(content) } catch (cause) {
+    try { parsed = JSON.parse(editable) } catch (cause) {
       setErrors([say(locale, `JSON 解析失败：${(cause as Error).message}`, `JSON parse failed: ${(cause as Error).message}`)])
       return
     }
-    setBusy('save'); setMessage(''); setErrors([])
+    if (!document) return
+    setBusy('apply'); setMessage(say(locale, '正在校验并应用配置，请勿关闭页面…', 'Validating and applying configuration…')); setErrors([])
     try {
-      const saved = await api.saveDraft(node, parsed)
-      setDraft((current) => ({ ...(current ?? {}), node_id: node, content: parsed, content_sha256: saved.content_sha256, updated_at_ms: saved.updated_at_ms }))
-      setMessage(say(locale, '草稿已加密保存。原始草稿不等于已发布配置。', 'Draft encrypted and saved. A draft is not a published configuration.'))
+      const operation = await api.applyEffectiveConfig(node, parsed, document.desired_sha256, document.applied_sha256)
+      await waitForConfigApply(node, operation.id)
+      setMessage(say(locale, '配置已应用，Xray 健康检查通过。', 'Configuration applied and Xray health checks passed.'))
+      const next = await api.effectiveConfig(node)
+      setDocument(next); setEditable(JSON.stringify(next.editable_content, null, 2))
     } catch (cause) {
-      fail(errorText(locale, cause))
-    } finally { setBusy('') }
-  }
-
-  async function validate() {
-    setBusy('validate'); setMessage(''); setErrors([])
-    try {
-      const report = await api.validateDraft(node)
-      setMessage(report.valid
-        ? say(locale, `校验通过（${report.validator}，含 pinned Xray 检查）。`, `Validation passed (${report.validator}, pinned Xray checked).`)
-        : say(locale, `校验未通过（${report.validator}）。`, `Validation failed (${report.validator}).`))
-      setErrors(report.errors ?? [])
-    } catch (cause) {
-      fail(errorText(locale, cause))
+      const text = errorText(locale, cause); setErrors([text]); setMessage(''); fail(text)
     } finally { setBusy('') }
   }
 
   return <>
-    <Header eyebrow={`${c.node} / ${c.config}`} title={say(locale, '原始 Xray JSON 草稿', 'Raw Xray JSON draft')}
-      subtitle={say(locale, '草稿加密保存并通过语义与 pinned Xray 校验；正式发布仍通过受控 desired-state 流程。', 'Drafts are encrypted and checked semantically and with the pinned Xray binary; publishing still uses the controlled desired-state path.')} />
-    {agentManaged && <div className="read-only-note">{say(locale, 'Agent 节点的原始配置由 Control 以节点无关模板生成；TLS 私钥只存在于 Agent。请通过入站/用户期望状态与远程发布管理，不使用 Control 本地文件草稿。', 'For Agent nodes, Control renders node-independent templates and TLS private keys stay on the Agent. Manage desired state and use remote publishing instead of a local file draft.')}</div>}
-    {!agentManaged && !canWrite && <div className="read-only-note">{say(locale, '原始配置草稿仅 OWNER / ADMIN 可读；你仍可查看下方不可变 Revision 与发布记录。', 'Raw drafts are readable by OWNER / ADMIN only; immutable revisions and deployment history remain visible below.')}</div>}
-    {canWrite && <>
-      {!node && <div className="inline-warning">{say(locale, '正在等待节点标识…', 'Waiting for the node identifier…')}</div>}
-      {node && <section className="editor-panel">
+    <Header eyebrow={`${c.node} / ${c.config}`} title={say(locale, '完整 Xray 配置', 'Full Xray configuration')}
+      subtitle={say(locale, '入站、用户和 NetDock 管理段由系统生成并只读；其余原始 JSON 可编辑，点击“保存并应用”后立即生效。', 'Inbounds, users, and NetDock-managed sections are generated and read-only. Edit the remaining raw JSON and use Save & apply to activate it.')} />
+    {!canWrite && <div className="read-only-note">{c.readOnly}</div>}
+    {node && <>
+      <section className="editor-panel">
         <div className="editor-toolbar">
-          <div><Code2 size={17} /><span>{node}.draft.json</span></div>
+          <div><Code2 size={17} /><span>{node}.editable.json</span></div>
           <div>
-            <button onClick={() => { void validate() }} disabled={!!busy}>{busy === 'validate' ? <RefreshCw className="spin" size={16} /> : <CheckCircle2 size={16} />}{say(locale, '校验', 'Validate')}</button>
-            <button className="primary" onClick={() => { void save() }} disabled={!!busy}>{busy === 'save' ? c.loading : c.save}</button>
+            <button onClick={load} disabled={!!busy}><RefreshCw className={busy === 'load' ? 'spin' : ''} size={16} />{c.refresh}</button>
+            {canWrite && <button className="primary" onClick={() => { void saveAndApply() }} disabled={!!busy || !document}>{busy === 'apply' ? <RefreshCw className="spin" size={16} /> : <CheckCircle2 size={16} />}{busy === 'apply' ? say(locale, '正在应用…', 'Applying…') : say(locale, '保存并应用', 'Save & apply')}</button>}
           </div>
         </div>
-        <textarea className="json-editor" spellCheck={false} value={content} onChange={(event) => setContent(event.target.value)} disabled={busy === 'load'} placeholder={busy === 'load' ? c.loading : '{}'} />
+        <textarea className="json-editor" aria-label={say(locale, '可编辑配置', 'Editable configuration')} spellCheck={false} value={editable} onChange={(event) => setEditable(event.target.value)} disabled={!canWrite || busy === 'load'} placeholder={busy === 'load' ? c.loading : '{}'} />
         {message && <div className="save-note">{message}</div>}
         {errors.length > 0 && <ul className="validation-errors">{errors.map((item, index) => <li key={index}>{item}</li>)}</ul>}
-      </section>}
+      </section>
+      <section className="editor-panel managed-config">
+        <div className="editor-toolbar"><div><Code2 size={17} /><span>{say(locale, '系统生成的完整配置（只读）', 'Generated full configuration (read-only)')}</span></div><span className="managed-paths">{document?.protected.map((item) => item.path).join(' · ')}</span></div>
+        <pre className="json-editor readonly" aria-label={say(locale, '完整配置只读预览', 'Read-only full configuration')}>{document ? JSON.stringify(document.content, null, 2) : c.loading}</pre>
+      </section>
     </>}
   </>
 }

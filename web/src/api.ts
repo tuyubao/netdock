@@ -1,4 +1,4 @@
-import type { Admin, AgentCertificate, AgentCommand, Announcement, AuditEntry, ClientDownload, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EnrollmentToken, Inbound, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, NodeStatus, Overview, PolicyAction, PolicyStatus, PortalOverview, RemoteAccepted, Revision, SubscriptionConfig, SubscriptionFieldError, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
+import type { Admin, AgentCertificate, AgentCommand, Announcement, AuditEntry, ClientDownload, ConfigApplyOperation, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EffectiveConfig, EnrollmentToken, Inbound, InboundApplyResult, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, NodeStatus, Overview, PolicyAction, PolicyStatus, PortalOverview, RemoteAccepted, Revision, SubscriptionConfig, SubscriptionFieldError, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -159,9 +159,12 @@ export const api = {
   updateClientDownload: (id:string,value:unknown) => request<void>(`/api/v1/client-downloads/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify(value)}),
   deleteClientDownload: (id:string) => request<void>(`/api/v1/client-downloads/${encodeURIComponent(id)}`,{method:'DELETE'}),
   inbounds: (node = '') => request<{ inbounds: Inbound[] }>(node ? `/api/v2/nodes/${encodeURIComponent(node)}/inbounds` : '/api/v1/inbounds'),
-  createInbound: (node: string, value: unknown) => request<Inbound>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds`, { method: 'POST', body: JSON.stringify(value) }),
-  updateInbound: (node: string, id: string, value: unknown) => request<Inbound>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
-  deleteInbound: (node: string, id: string, revision: number) => request<void>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}?expected_revision=${revision}`, { method: 'DELETE' }),
+  createInbound: (node: string, value: unknown) => request<InboundApplyResult>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds`, { method: 'POST', body: JSON.stringify(value) }),
+  updateInbound: (node: string, id: string, value: unknown) => request<InboundApplyResult>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
+  deleteInbound: (node: string, id: string, revision: number) => request<InboundApplyResult>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}?expected_revision=${revision}`, { method: 'DELETE' }),
+  effectiveConfig: (node: string) => request<EffectiveConfig>(`/api/v2/nodes/${encodeURIComponent(node)}/config/effective`),
+  applyEffectiveConfig: (node: string, editable: unknown, desired: string, applied: string) => request<ConfigApplyOperation>(`/api/v2/nodes/${encodeURIComponent(node)}/config/apply`, { method: 'POST', body: JSON.stringify({ editable, expected_desired_sha256: desired, expected_applied_sha256: applied }) }),
+  configApply: (node: string, operation: string) => request<ConfigApplyOperation>(`/api/v2/nodes/${encodeURIComponent(node)}/config/applies/${encodeURIComponent(operation)}`),
   status: () => request<SystemStatus>('/api/v1/system/status'),
   nodes: () => request<{ nodes: Node[] }>('/api/v1/nodes'),
   controlNodes: () => request<{ control_mode: boolean; nodes: Node[] }>('/api/v2/nodes'),

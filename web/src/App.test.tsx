@@ -31,9 +31,10 @@ const { apiMock } = vi.hoisted(() => ({ apiMock: {
     id: `inbound-${node}`, node_id: node, tag: node === 'node-1' ? 'primary-inbound' : 'backup-inbound', protocol: 'TROJAN' as const,
     enabled: true, listen_address: '0.0.0.0', listen_port: node === 'node-1' ? 443 : 8443, revision: 1, tls: {},
   }] })),
-  createInbound: vi.fn(async (_node: string, value: unknown) => value),
-  updateInbound: vi.fn(async (_node: string, _id: string, value: unknown) => value),
-  deleteInbound: vi.fn(async () => undefined),
+  createInbound: vi.fn(async (_node: string, value: unknown) => ({ inbound: value, operation: { id: 'apply-1' } })),
+  updateInbound: vi.fn(async (_node: string, _id: string, value: unknown) => ({ inbound: value, operation: { id: 'apply-1' } })),
+  deleteInbound: vi.fn(async () => ({ operation: { id: 'apply-1' } })),
+  configApply: vi.fn(async () => ({ id: 'apply-1', state: 'SUCCEEDED' })),
   users: vi.fn(async () => ({ runtime_available: true, readiness_reason: '', users: [] })),
   policies: vi.fn(async () => ({ policies: [] })),
   trafficSeries: vi.fn(async (_node: string, _since: number, _until: number) => ({ integrity: 'COMPLETE', gaps: [], points: [] })),
@@ -174,7 +175,7 @@ describe('application chrome', () => {
     fireEvent.change(screen.getByLabelText('Server name (SNI)'), { target: { value: 'proxy.example.com' } })
     fireEvent.change(screen.getByLabelText('证书引用（tls_dir 内文件名）'), { target: { value: 'cert.pem' } })
     fireEvent.change(screen.getByLabelText('私钥引用（tls_dir 内文件名）'), { target: { value: 'key.pem' } })
-    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
     await waitFor(() => expect(apiMock.createInbound).toHaveBeenCalledWith('node-2', expect.objectContaining({ node_id: 'node-2', tag: 'new-inbound' })))
 
     fireEvent.click(screen.getByRole('button', { name: '操作 node-2:inbound-node-2' }))

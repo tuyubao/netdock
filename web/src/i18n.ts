@@ -4,7 +4,7 @@ import type { Locale } from './types'
 const copy = {
   'zh-CN': {
     overview: '概述', inbounds: '入站', users: '用户',
-    config: '配置与版本', subscriptionConfig: '订阅配置', health: '服务健康', audit: '审计日志', admins: '管理员',
+    config: '完整配置', subscriptionConfig: '订阅配置', health: '服务健康', audit: '审计日志', admins: '管理员',
     node: '本机节点', singleNode: '单节点', loading: '加载中…', empty: '暂无数据',
     retry: '重试', refresh: '刷新', cancel: '取消', save: '保存', submit: '保存',
     add: '添加', edit: '编辑', remove: '删除', search: '搜索', logout: '退出登录',
@@ -15,7 +15,7 @@ const copy = {
   },
   en: {
     overview: 'Overview', inbounds: 'Inbounds', users: 'Users',
-    config: 'Config & revisions', subscriptionConfig: 'Subscription config', health: 'Service health', audit: 'Audit logs',
+    config: 'Full configuration', subscriptionConfig: 'Subscription config', health: 'Service health', audit: 'Audit logs',
     admins: 'Administrators', node: 'Local node', singleNode: 'Single node',
     loading: 'Loading…', empty: 'No data', retry: 'Retry', refresh: 'Refresh',
     cancel: 'Cancel', save: 'Save', submit: 'Save', add: 'Add', edit: 'Edit',
