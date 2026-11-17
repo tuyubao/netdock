@@ -224,7 +224,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	authenticated.GET("/auth/me", s.me)
 	authenticated.GET("/portal", s.portalOverview)
 	authenticated.POST("/portal/change-password", s.changeOwnPassword)
-	authenticated.GET("/portal/subscriptions", s.portalSubscriptions)
+	authenticated.POST("/portal/subscriptions/current", s.portalSubscriptions)
 	authenticated.POST("/portal/subscriptions", s.createPortalSubscription)
 	authenticated.POST("/portal/subscriptions/:id/rotate", s.rotatePortalSubscription)
 	authenticated.DELETE("/portal/subscriptions/:id", s.revokePortalSubscription)

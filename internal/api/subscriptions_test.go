@@ -227,6 +227,37 @@ func TestSubscriptionLandingAndRefreshUseCurrentConfigRevision(t *testing.T) {
 	}
 }
 
+func TestPortalSubscriptionsReturnsRecoverableCurrentURLsAndCreationTime(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	created := e.do(t, http.MethodPost, "/api/v1/portal/subscriptions", []byte(`{"label":"default"}`), login.cookie, login.csrf)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", created.Code, created.Body.String())
+	}
+	withoutCSRF := e.do(t, http.MethodPost, "/api/v1/portal/subscriptions/current", nil, login.cookie, "")
+	if withoutCSRF.Code != http.StatusForbidden {
+		t.Fatalf("current subscription without CSRF status = %d, want 403: %s", withoutCSRF.Code, withoutCSRF.Body.String())
+	}
+	current := e.do(t, http.MethodPost, "/api/v1/portal/subscriptions/current", nil, login.cookie, login.csrf)
+	if current.Code != http.StatusOK {
+		t.Fatalf("current status=%d body=%s", current.Code, current.Body.String())
+	}
+	var body struct {
+		Current *struct {
+			CreatedAtMs int64             `json:"created_at_ms"`
+			URLs        map[string]string `json:"urls"`
+		} `json:"current"`
+	}
+	if err := json.Unmarshal(current.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Current == nil || body.Current.CreatedAtMs == 0 ||
+		!strings.Contains(body.Current.URLs["clash"], "format=clash") ||
+		!strings.Contains(body.Current.URLs["surge"], "format=surge") {
+		t.Fatalf("current body=%s", current.Body.String())
+	}
+}
+
 func TestSubscriptionPublicHidesInactiveUserAndRateLimits(t *testing.T) {
 	e := newAPIEnv(t)
 	login := e.login(t)

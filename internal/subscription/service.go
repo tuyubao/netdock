@@ -137,6 +137,18 @@ func (s *Service) List(ctx context.Context, userID string) ([]Token, error) {
 	return s.tokens.List(ctx, userID)
 }
 
+// Current returns the authenticated owner's current token metadata and format URLs.
+func (s *Service) Current(ctx context.Context, userID, actorID string) (*OwnerCurrent, error) {
+	token, plaintext, err := s.tokens.Current(ctx, userID, actorID)
+	if err != nil {
+		return nil, err
+	}
+	return &OwnerCurrent{Token: *token, URLs: map[Format]string{
+		FormatClash: s.formatURL(plaintext, string(FormatClash), s.baseURL),
+		FormatSurge: s.formatURL(plaintext, string(FormatSurge), s.baseURL),
+	}}, nil
+}
+
 // Preview renders a token for an authenticated administrator. It never
 // requires the plaintext token.
 func (s *Service) Preview(ctx context.Context, tokenID string, format Format) (*Rendered, error) {

@@ -25,6 +25,7 @@ export type OverviewNode = { id:string;name:string;advertised_host?:string;onlin
 export type OverviewUser = { id:string;display_name:string;status:string;expires_at_ms?:number;traffic_limit_bytes?:number;used_bytes:number;bandwidth_up_bps:number;bandwidth_down_bps:number;node_count:number;protocols:string[] }
 export type Overview = { since_ms:number;until_ms:number;summary:{nodes_online:number;nodes_total:number;active_users:number;inbounds:number;traffic_bytes:number};management:HostTelemetry;nodes:OverviewNode[];users:OverviewUser[] }
 export type SubscriptionToken = { id:string;user_id:string;label:string;created_at_ms:number;expires_at_ms?:number;revoked_at_ms?:number;last_used_at_ms?:number }
+export type CurrentSubscription = { id:string;label:string;created_at_ms:number;urls:{clash:string;surge:string} }
 export type SubscriptionClientCard = { client:'clash'|'surge'|'links'|'singbox'|'netdock';enabled:boolean;position:number }
 export type SubscriptionGroupMember = { target:string;position:number }
 export type SubscriptionPolicyGroup = { id:string;name:string;type:'select'|'url_test'|'fallback';position:number;test_url:string;interval_seconds:number;members:SubscriptionGroupMember[] }

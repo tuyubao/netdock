@@ -129,3 +129,9 @@ type Created struct {
 	URL         string
 	URLComplete bool
 }
+
+// OwnerCurrent is the recoverable current subscription returned only to its authenticated owner.
+type OwnerCurrent struct {
+	Token Token
+	URLs  map[Format]string
+}

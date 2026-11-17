@@ -19,6 +19,7 @@ import (
 
 	"netdock/internal/core"
 	"netdock/internal/database"
+	"netdock/internal/secret"
 )
 
 const subscriptionTokenInfo = "netdock/subscription/token/v1"
@@ -33,6 +34,7 @@ type TokenService struct {
 	db        *sql.DB
 	macKey    []byte
 	clientKey []byte
+	cipher    *secret.Cipher
 	now       func() time.Time
 }
 
@@ -55,7 +57,15 @@ func NewTokenService(db *sql.DB, masterKey []byte, now func() time.Time) (*Token
 	if err != nil {
 		return nil, err
 	}
-	return &TokenService{db: db, macKey: macKey, clientKey: clientKey, now: now}, nil
+	encryptionKey, err := deriveKey(masterKey, subscriptionTokenInfo+"/encrypt")
+	if err != nil {
+		return nil, err
+	}
+	tokenCipher, err := secret.NewCipher(encryptionKey, 1)
+	if err != nil {
+		return nil, err
+	}
+	return &TokenService{db: db, macKey: macKey, clientKey: clientKey, cipher: tokenCipher, now: now}, nil
 }
 
 // Create issues a token for an existing user. The plaintext is returned once.
@@ -85,6 +95,10 @@ func (s *TokenService) Create(ctx context.Context, userID, label string, expires
 		return nil, "", core.NewErrorf(core.ErrInternal, op, "generate token: %v", err)
 	}
 	token := &Token{ID: ulid.Make().String(), UserID: userID, Label: label}
+	ciphertext, nonce, err := s.cipher.Seal([]byte(plaintext), tokenAAD(token.ID))
+	if err != nil {
+		return nil, "", core.NewErrorf(core.ErrInternal, op, "encrypt token: %v", err)
+	}
 	var admin any
 	if strings.TrimSpace(adminID) != "" {
 		admin = adminID
@@ -92,9 +106,9 @@ func (s *TokenService) Create(ctx context.Context, userID, label string, expires
 	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO subscription_tokens
-				(id, user_id, token_hmac, label, created_by_admin_id, created_at_ms, expires_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			token.ID, token.UserID, s.fingerprint(plaintext), token.Label, admin, now.UnixMilli(), expiresAt); err != nil {
+				(id, user_id, token_hmac, token_ciphertext, token_nonce, token_key_version, label, created_by_admin_id, created_at_ms, expires_at_ms)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			token.ID, token.UserID, s.fingerprint(plaintext), ciphertext, nonce, s.cipher.KeyVersion(), token.Label, admin, now.UnixMilli(), expiresAt); err != nil {
 			return err
 		}
 		return scanToken(tx.QueryRowContext(ctx, tokenColumns+` WHERE id = ?`, token.ID), token)
@@ -125,6 +139,10 @@ func (s *TokenService) Rotate(ctx context.Context, tokenID, adminID string) (*To
 		return nil, "", core.NewErrorf(core.ErrInternal, op, "generate token: %v", err)
 	}
 	created := &Token{ID: ulid.Make().String(), UserID: old.UserID, Label: old.Label}
+	ciphertext, nonce, err := s.cipher.Seal([]byte(plaintext), tokenAAD(created.ID))
+	if err != nil {
+		return nil, "", core.NewErrorf(core.ErrInternal, op, "encrypt token: %v", err)
+	}
 	var admin any
 	if strings.TrimSpace(adminID) != "" {
 		admin = adminID
@@ -142,9 +160,9 @@ func (s *TokenService) Rotate(ctx context.Context, tokenID, adminID string) (*To
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO subscription_tokens
-				(id, user_id, token_hmac, label, created_by_admin_id, created_at_ms, expires_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			created.ID, created.UserID, s.fingerprint(plaintext), created.Label, admin, now.UnixMilli(), old.ExpiresAtMs); err != nil {
+				(id, user_id, token_hmac, token_ciphertext, token_nonce, token_key_version, label, created_by_admin_id, created_at_ms, expires_at_ms)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			created.ID, created.UserID, s.fingerprint(plaintext), ciphertext, nonce, s.cipher.KeyVersion(), created.Label, admin, now.UnixMilli(), old.ExpiresAtMs); err != nil {
 			return err
 		}
 		return scanToken(tx.QueryRowContext(ctx, tokenColumns+` WHERE id = ?`, created.ID), created)
@@ -156,6 +174,55 @@ func (s *TokenService) Rotate(ctx context.Context, tokenID, adminID string) (*To
 		return nil, "", core.NewErrorf(core.ErrUnavailable, op, "rotate token: %v", err)
 	}
 	return created, plaintext, nil
+}
+
+// Current returns the newest active token and its owner-recoverable plaintext.
+// A legacy active row without ciphertext is rotated once so future reads are recoverable.
+func (s *TokenService) Current(ctx context.Context, userID, actorID string) (*Token, string, error) {
+	const op = "subscription.TokenService.Current"
+	for attempt := 0; attempt < 2; attempt++ {
+		var token Token
+		var ciphertext, nonce []byte
+		var keyVersion sql.NullInt64
+		var expires, revoked, used sql.NullInt64
+		err := s.db.QueryRowContext(ctx, `SELECT id,user_id,label,created_at_ms,expires_at_ms,revoked_at_ms,last_used_at_ms,
+			token_ciphertext,token_nonce,token_key_version FROM subscription_tokens
+			WHERE user_id=? AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?)
+			ORDER BY created_at_ms DESC LIMIT 1`, strings.TrimSpace(userID), s.now().UnixMilli()).Scan(
+			&token.ID, &token.UserID, &token.Label, &token.CreatedAtMs,
+			&expires, &revoked, &used, &ciphertext, &nonce, &keyVersion)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, "", ErrTokenNotFound
+		}
+		if err != nil {
+			return nil, "", core.NewErrorf(core.ErrUnavailable, op, "read current token: %v", err)
+		}
+		if expires.Valid {
+			token.ExpiresAtMs = &expires.Int64
+		}
+		if used.Valid {
+			token.LastUsedAtMs = &used.Int64
+		}
+		if len(ciphertext) == 0 || len(nonce) == 0 || !keyVersion.Valid {
+			rotated, plaintext, rotateErr := s.Rotate(ctx, token.ID, actorID)
+			if rotateErr == nil {
+				return rotated, plaintext, nil
+			}
+			if errors.Is(rotateErr, ErrTokenNotFound) {
+				continue
+			}
+			return nil, "", rotateErr
+		}
+		if int(keyVersion.Int64) != s.cipher.KeyVersion() {
+			return nil, "", core.NewError(core.ErrUnavailable, op, "token encryption key version is unavailable")
+		}
+		plaintext, err := s.cipher.Open(ciphertext, nonce, tokenAAD(token.ID))
+		if err != nil {
+			return nil, "", core.NewError(core.ErrUnavailable, op, "decrypt current token")
+		}
+		return &token, string(plaintext), nil
+	}
+	return nil, "", core.NewError(core.ErrUnavailable, op, "current token changed concurrently")
 }
 
 // Revoke invalidates a token. Revoking an already revoked token is a no-op.
@@ -293,6 +360,10 @@ func (s *TokenService) fingerprint(plaintext string) string {
 	mac := hmac.New(sha256.New, s.macKey)
 	mac.Write([]byte(plaintext))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func tokenAAD(tokenID string) []byte {
+	return []byte("netdock/subscription/token-cipher/v1\x00" + tokenID)
 }
 
 func scanToken(row interface{ Scan(...any) error }, token *Token) error {

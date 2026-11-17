@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { PortalPage } from './PortalPages'
 
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
-  portal: vi.fn(), portalSubscriptions: vi.fn(), createPortalSubscription: vi.fn(),
+  portal: vi.fn(), portalSubscriptions: vi.fn(), createPortalSubscription: vi.fn(), rotatePortalSubscription: vi.fn(),
 } }))
 
 vi.mock('./api', async () => {
@@ -22,7 +22,7 @@ describe('PortalPage', () => {
       announcements: [],
       clients: [{ id: 'client-1', name: 'Surge', platform: 'macOS', url: 'https://dl.nssurge.com/mac/v6/Surge-latest.zip', subscription_format: 'surge' }],
     })
-    apiMock.portalSubscriptions.mockResolvedValue({ subscriptions: [] })
+    apiMock.portalSubscriptions.mockResolvedValue({ current: null })
 
     render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
 
@@ -36,7 +36,7 @@ describe('PortalPage', () => {
       user: { id: 'user-1', username: 'alice', display_name: 'Alice', role: 'USER', status: 'ACTIVE', must_change_password: false },
       traffic: { uplink_bytes: 0, downlink_bytes: 0, used_bytes: 0 }, announcements: [], clients: [],
     })
-    apiMock.portalSubscriptions.mockResolvedValue({ subscriptions: [] })
+    apiMock.portalSubscriptions.mockResolvedValue({ current: null })
     apiMock.createPortalSubscription.mockReturnValue(new Promise(() => undefined))
 
     render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
@@ -45,5 +45,50 @@ describe('PortalPage', () => {
 
     expect((await screen.findByRole('button', { name: '生成中…' }) as HTMLButtonElement).disabled).toBe(true)
     expect(apiMock.createPortalSubscription).toHaveBeenCalledTimes(1)
+  })
+
+  test('shows the current masked subscription with creation time and copy actions', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    apiMock.portal.mockResolvedValue({
+      user: { id: 'user-1', username: 'alice', display_name: 'Alice', role: 'USER', status: 'ACTIVE', must_change_password: false },
+      traffic: { uplink_bytes: 0, downlink_bytes: 0, used_bytes: 0 }, announcements: [], clients: [],
+    })
+    apiMock.portalSubscriptions.mockResolvedValue({ current: {
+      id: 'token-1', label: 'default', created_at_ms: Date.UTC(2026, 10, 17),
+      urls: { clash: '/api/token?format=clash', surge: '/api/token?format=surge' },
+    } })
+
+    render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
+
+    expect(await screen.findAllByText('2026/11/17')).toHaveLength(2)
+    expect(screen.queryByText(/panel\.example/)).toBeNull()
+    const copies = screen.getAllByRole('button', { name: '复制' })
+    fireEvent.click(copies[0])
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('http://localhost:3000/api/token?format=clash'))
+  })
+
+  test('replaces revoked copy targets immediately after regeneration', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    apiMock.portal.mockResolvedValue({
+      user: { id: 'user-1', username: 'alice', display_name: 'Alice', role: 'USER', status: 'ACTIVE', must_change_password: false },
+      traffic: { uplink_bytes: 0, downlink_bytes: 0, used_bytes: 0 }, announcements: [], clients: [],
+    })
+    apiMock.portalSubscriptions.mockResolvedValue({ current: {
+      id: 'old-id', label: 'default', created_at_ms: Date.UTC(2026, 10, 16),
+      urls: { clash: '/api/old?format=clash', surge: '/api/old?format=surge' },
+    } })
+    apiMock.rotatePortalSubscription.mockResolvedValue({
+      token: 'new secret', url: '/s/new', url_complete: false,
+      subscription: { id: 'new-id', user_id: 'user-1', label: 'default', created_at_ms: Date.UTC(2026, 10, 17) },
+    })
+
+    render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: '重新生成' }))
+    await waitFor(() => expect(apiMock.rotatePortalSubscription).toHaveBeenCalledWith('old-id'))
+    const copies = screen.getAllByRole('button', { name: '复制' })
+    fireEvent.click(copies[0])
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('http://localhost:3000/api/v1/subscriptions/public/new%20secret?format=clash'))
   })
 })

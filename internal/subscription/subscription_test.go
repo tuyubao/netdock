@@ -142,6 +142,49 @@ func TestTokenLifecycleStoresOnlyHMACAndRotates(t *testing.T) {
 	}
 }
 
+func TestCurrentTokenIsEncryptedAndRecoverableForOwner(t *testing.T) {
+	f := newFixture(t)
+	created, plaintext, err := f.tokens.Create(context.Background(), f.userID, "default", nil, f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ciphertext, nonce []byte
+	if err := f.db.QueryRow(`SELECT token_ciphertext,token_nonce FROM subscription_tokens WHERE id=?`, created.ID).Scan(&ciphertext, &nonce); err != nil {
+		t.Fatal(err)
+	}
+	if len(ciphertext) == 0 || len(nonce) == 0 || strings.Contains(string(ciphertext), plaintext) {
+		t.Fatal("token was not encrypted at rest")
+	}
+	current, recovered, err := f.tokens.Current(context.Background(), f.userID, f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.ID != created.ID || recovered != plaintext {
+		t.Fatalf("current=%+v recovered_match=%v", current, recovered == plaintext)
+	}
+}
+
+func TestCurrentTokenUpgradesLegacyActiveToken(t *testing.T) {
+	f := newFixture(t)
+	legacy, plaintext, err := f.tokens.Create(context.Background(), f.userID, "default", nil, f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE subscription_tokens SET token_ciphertext=NULL,token_nonce=NULL,token_key_version=NULL WHERE id=?`, legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, recovered, err := f.tokens.Current(context.Background(), f.userID, f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.ID == legacy.ID || recovered == "" || recovered == plaintext {
+		t.Fatalf("legacy token was not replaced: current=%s", current.ID)
+	}
+	if _, err := f.tokens.Resolve(context.Background(), plaintext); !errors.Is(err, ErrTokenNotFound) {
+		t.Fatalf("legacy token still resolves: %v", err)
+	}
+}
+
 func TestOrdinaryUserCanCreateOwnSubscription(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.db.Exec(`UPDATE users SET username='alice',role='USER',login_enabled=1 WHERE id=?`, f.userID); err != nil {

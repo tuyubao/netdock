@@ -1,4 +1,4 @@
-import type { Admin, AgentCertificate, AgentCommand, Announcement, AuditEntry, ClientDownload, ConfigApplyOperation, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EffectiveConfig, EnrollmentToken, Inbound, InboundApplyResult, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, NodeStatus, Overview, PolicyAction, PolicyStatus, PortalOverview, RemoteAccepted, Revision, SubscriptionConfig, SubscriptionFieldError, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
+import type { Admin, AgentCertificate, AgentCommand, Announcement, AuditEntry, ClientDownload, ConfigApplyOperation, CreatedSubscription, CurrentSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EffectiveConfig, EnrollmentToken, Inbound, InboundApplyResult, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, NodeStatus, Overview, PolicyAction, PolicyStatus, PortalOverview, RemoteAccepted, Revision, SubscriptionConfig, SubscriptionFieldError, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -145,7 +145,7 @@ export const api = {
     try { await request<void>('/api/v1/auth/logout', { method: 'POST' }) } finally { clearCSRF(); invalidateReadCache() }
   },
   portal: () => request<PortalOverview>('/api/v1/portal'),
-  portalSubscriptions: () => request<{subscriptions:SubscriptionToken[]}>('/api/v1/portal/subscriptions'),
+  portalSubscriptions: () => request<{current:CurrentSubscription|null}>('/api/v1/portal/subscriptions/current',{method:'POST'}),
   createPortalSubscription: (label:string) => request<CreatedSubscription>('/api/v1/portal/subscriptions',{method:'POST',body:JSON.stringify({label})}),
   rotatePortalSubscription: (id:string) => request<CreatedSubscription>(`/api/v1/portal/subscriptions/${encodeURIComponent(id)}/rotate`,{method:'POST'}),
   revokePortalSubscription: (id:string) => request<void>(`/api/v1/portal/subscriptions/${encodeURIComponent(id)}`,{method:'DELETE'}),

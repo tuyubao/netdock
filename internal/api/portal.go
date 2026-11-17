@@ -2,11 +2,13 @@ package api
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
 	"netdock/internal/auth"
+	"netdock/internal/subscription"
 )
 
 type portalAnnouncement struct {
@@ -80,16 +82,19 @@ func (s *server) portalSubscriptions(c *gin.Context) {
 		writeError(c, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
 		return
 	}
-	tokens, err := s.cfg.Subscriptions.List(c.Request.Context(), account.ID)
+	current, err := s.cfg.Subscriptions.Current(c.Request.Context(), account.ID, account.ID)
+	if errors.Is(err, subscription.ErrTokenNotFound) {
+		c.JSON(http.StatusOK, gin.H{"current": nil})
+		return
+	}
 	if err != nil {
 		mapError(c, err)
 		return
 	}
-	out := make([]subscriptionTokenDTO, 0, len(tokens))
-	for _, token := range tokens {
-		out = append(out, toSubscriptionTokenDTO(token))
-	}
-	c.JSON(http.StatusOK, gin.H{"subscriptions": out})
+	c.JSON(http.StatusOK, gin.H{"current": gin.H{
+		"id": current.Token.ID, "label": current.Token.Label,
+		"created_at_ms": current.Token.CreatedAtMs, "urls": current.URLs,
+	}})
 }
 
 func (s *server) createPortalSubscription(c *gin.Context) {

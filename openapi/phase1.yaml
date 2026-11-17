@@ -1797,8 +1797,9 @@ paths:
   /api/v1/portal/change-password:
     post: { summary: Change the signed-in user's password, responses: { "204": { description: Changed } } }
   /api/v1/portal/subscriptions:
-    get: { summary: List the signed-in user's subscriptions, responses: { "200": { description: OK } } }
     post: { summary: Create a subscription for the signed-in user, responses: { "201": { description: Created } } }
+  /api/v1/portal/subscriptions/current:
+    post: { summary: Get or securely upgrade the signed-in user's current subscription, responses: { "200": { description: OK } } }
   /api/v1/portal/subscriptions/{id}/rotate:
     post:
       summary: Rotate an owned subscription

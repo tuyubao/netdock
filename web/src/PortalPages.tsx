@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useState } from 'react'
 import { api } from './api'
 import { errorText, say } from './i18n'
-import type { Announcement, ClientDownload, CreatedSubscription, Locale, PortalOverview, SubscriptionToken } from './types'
+import type { Announcement, ClientDownload, CreatedSubscription, CurrentSubscription, Locale, PortalOverview } from './types'
 
 const bytes = (value?: number) => {
   if (!value) return '0 B'
@@ -17,16 +17,20 @@ export function ForcedPassword({ locale, onChanged }: { locale: Locale; onChange
 }
 
 export function PortalPage({ locale, fail }: { locale: Locale; fail: (message: string) => void }) {
-  const [data, setData] = useState<PortalOverview>(); const [tokens, setTokens] = useState<SubscriptionToken[]>([]); const [created, setCreated] = useState<CreatedSubscription>(); const [busy, setBusy] = useState(true); const [creating, setCreating] = useState(false)
-  const load = async () => { setBusy(true); try { const [overview, subscriptions] = await Promise.all([api.portal(), api.portalSubscriptions()]); setData(overview); setTokens(subscriptions.subscriptions) } catch (e) { fail(errorText(locale, e)) } finally { setBusy(false) } }
+  const [data, setData] = useState<PortalOverview>(); const [current, setCurrent] = useState<CurrentSubscription | null>(null); const [busy, setBusy] = useState(true); const [creating, setCreating] = useState(false)
+  const load = async () => { setBusy(true); try { const [overview, subscriptions] = await Promise.all([api.portal(), api.portalSubscriptions()]); setData(overview); setCurrent(subscriptions.current) } catch (e) { fail(errorText(locale, e)) } finally { setBusy(false) } }
   useEffect(() => { void load() }, [])
-  async function create() { if (creating) return; setCreating(true); try { const active = tokens.find(item => !item.revoked_at_ms); const value = active ? await api.rotatePortalSubscription(active.id) : await api.createPortalSubscription('default'); setCreated(value); await load() } catch (e) { fail(errorText(locale, e)) } finally { setCreating(false) } }
-  const url = (format: string) => created ? `${location.origin}/api/v1/subscriptions/public/${created.token}?format=${format}` : ''
+  const fromCreated = (created: CreatedSubscription): CurrentSubscription => ({
+    id: created.subscription.id, label: created.subscription.label, created_at_ms: created.subscription.created_at_ms,
+    urls: { clash: `/api/v1/subscriptions/public/${encodeURIComponent(created.token)}?format=clash`, surge: `/api/v1/subscriptions/public/${encodeURIComponent(created.token)}?format=surge` },
+  })
+  async function create() { if (creating) return; setCreating(true); try { const created = current ? await api.rotatePortalSubscription(current.id) : await api.createPortalSubscription('default'); setCurrent(fromCreated(created)) } catch (e) { fail(errorText(locale, e)) } finally { setCreating(false) } }
+  async function copy(value: string) { try { await navigator.clipboard.writeText(new URL(value, location.origin).toString()) } catch (e) { fail(errorText(locale, e)) } }
   if (busy && !data) return <div className="center-screen">{say(locale, '加载中…', 'Loading…')}</div>
   if (!data) return null
   return <div className="page portal-page"><div className="page-header"><h1>{say(locale, '我的订阅', 'My subscription')}</h1></div>
     <section className="portal-stats"><div><span>{say(locale, '已用流量', 'Traffic used')}</span><strong>{bytes(data.traffic.used_bytes)}{data.traffic_limit_bytes ? ` / ${bytes(data.traffic_limit_bytes)}` : ''}</strong></div><div><span>{say(locale, '上行', 'Upload')}</span><strong>{bytes(data.traffic.uplink_bytes)}</strong></div><div><span>{say(locale, '下行', 'Download')}</span><strong>{bytes(data.traffic.downlink_bytes)}</strong></div><div><span>{say(locale, '到期时间', 'Expires')}</span><strong>{data.expires_at_ms ? new Date(data.expires_at_ms).toLocaleDateString() : '∞'}</strong></div></section>
-    <section className="portal-section"><div className="section-title"><h2>{say(locale, '订阅地址', 'Subscription URLs')}</h2><button className="primary" disabled={creating} onClick={() => void create()}>{creating ? say(locale, '生成中…', 'Generating…') : tokens.length ? say(locale, '重新生成', 'Regenerate') : say(locale, '生成订阅', 'Generate')}</button></div>{created ? <div className="subscription-links">{['clash', 'surge'].map(format => <div key={format}><strong>{format === 'clash' ? 'Clash' : 'Surge'}</strong><code>{url(format)}</code><button onClick={() => void navigator.clipboard.writeText(url(format))}>{say(locale, '复制', 'Copy')}</button></div>)}</div> : <p>{tokens.length ? say(locale, '出于安全原因，原订阅密钥不会再次显示，可重新生成。', 'Existing secrets are hidden. Regenerate to obtain new URLs.') : say(locale, '暂无订阅。', 'No subscription yet.')}</p>}</section>
+    <section className="portal-section"><div className="section-title"><h2>{say(locale, '订阅地址', 'Subscription URLs')}</h2><button className="primary" disabled={creating} onClick={() => void create()}>{creating ? say(locale, '生成中…', 'Generating…') : current ? say(locale, '重新生成', 'Regenerate') : say(locale, '生成订阅', 'Generate')}</button></div>{current ? <div className="subscription-links subscription-table"><div className="subscription-table-head"><span>{say(locale, '格式', 'Format')}</span><span>{say(locale, '订阅地址', 'URL')}</span><span>{say(locale, '创建时间', 'Created')}</span><span>{say(locale, '操作', 'Action')}</span></div>{(['clash', 'surge'] as const).map(format => <div key={format}><strong>{format === 'clash' ? 'Clash' : 'Surge'}</strong><code>{say(locale, '已隐藏', 'Hidden')}</code><time>{new Date(current.created_at_ms).toLocaleDateString(locale === 'zh-CN' ? 'zh-CN' : 'en')}</time><button disabled={creating} onClick={() => void copy(current.urls[format])}>{say(locale, '复制', 'Copy')}</button></div>)}</div> : <p>{say(locale, '暂无订阅。', 'No subscription yet.')}</p>}</section>
     <section className="portal-section"><h2>{say(locale, '公告', 'Announcements')}</h2><div className="announcement-list">{data.announcements.map(item => <article key={item.id}><strong>{item.title}</strong><p>{item.body}</p></article>)}{!data.announcements.length && <p>{say(locale, '暂无公告', 'No announcements')}</p>}</div></section>
     <section className="portal-section"><h2>{say(locale, '客户端下载', 'Client downloads')}</h2><div className="client-grid">{data.clients.map(item => <a key={item.id} href={item.url}><strong>{item.name}</strong><span>{item.platform}</span></a>)}</div></section>
   </div>
