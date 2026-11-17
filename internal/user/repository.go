@@ -188,15 +188,19 @@ func (r *Repository) insertCredentialTx(ctx context.Context, tx *sql.Tx, cred *C
 	if cred.DesiredPresent {
 		desiredPresent = 1
 	}
+	assigned := 0
+	if cred.Assigned {
+		assigned = 1
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO user_credentials
 			(id, user_id, inbound_id, protocol, runtime_key, secret_ciphertext,
 			 secret_nonce, key_version, desired_present, sync_state,
-			 credential_fingerprint, generation, created_at_ms, updated_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, `+dbNow+`, `+dbNow+`)`,
+			 credential_fingerprint, generation, assigned, created_at_ms, updated_at_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, `+dbNow+`, `+dbNow+`)`,
 		cred.ID, cred.UserID, cred.InboundID, protocolToDB(cred.Protocol), cred.RuntimeKey,
 		ciphertext, nonce, r.cipher.KeyVersion(), desiredPresent, string(cred.SyncState),
-		fingerprint, generation)
+		fingerprint, generation, assigned)
 	if err != nil {
 		if isUniqueViolation(err, "user_credentials.runtime_key") {
 			return core.NewErrorf(core.ErrAlreadyExists, "user.Repository.insertCredential",
@@ -215,7 +219,7 @@ func (r *Repository) insertCredentialTx(ctx context.Context, tx *sql.Tx, cred *C
 func (r *Repository) insertCredentialRaw(ctx context.Context, id, userID, inboundID, runtimeKey string, secret []byte, generation int64) error {
 	cred := &Credential{
 		ID: id, UserID: userID, InboundID: inboundID, Protocol: core.ProtocolTrojan,
-		RuntimeKey: runtimeKey, DesiredPresent: true, SyncState: SyncPending,
+		RuntimeKey: runtimeKey, DesiredPresent: true, Assigned: true, SyncState: SyncPending,
 	}
 	return database.WithImmediateTx(ctx, r.db, func(tx *sql.Tx) error {
 		return r.insertCredentialTx(ctx, tx, cred, secret, generation)
@@ -240,6 +244,7 @@ func scanCredential(row interface{ Scan(...any) error }, cred *Credential, wantS
 		syncState      string
 		verified       string
 		desiredPresent int
+		assigned       int
 		observed       sql.NullInt64
 		fingerprint    sql.NullString
 		ciphertext     []byte
@@ -250,7 +255,7 @@ func scanCredential(row interface{ Scan(...any) error }, cred *Credential, wantS
 		&cred.ID, &cred.UserID, &cred.InboundID, &protocol, &cred.RuntimeKey,
 		&ciphertext, &nonce, &keyVersion, &desiredPresent, &syncState,
 		&fingerprint, &verified, &observed, &cred.Generation,
-		&cred.CreatedAtMs, &cred.UpdatedAtMs)
+		&assigned, &cred.CreatedAtMs, &cred.UpdatedAtMs)
 	if err != nil {
 		return err
 	}
@@ -258,6 +263,7 @@ func scanCredential(row interface{ Scan(...any) error }, cred *Credential, wantS
 	cred.SyncState = SyncState(syncState)
 	cred.Verified = VerifiedState(verified)
 	cred.DesiredPresent = desiredPresent == 1
+	cred.Assigned = assigned == 1
 	cred.Fingerprint = fingerprint.String
 	if observed.Valid {
 		present := observed.Int64 == 1
@@ -270,7 +276,7 @@ const credentialColumns = `
 	SELECT id, user_id, inbound_id, protocol, runtime_key, secret_ciphertext,
 	       secret_nonce, key_version, desired_present, sync_state,
 	       COALESCE(credential_fingerprint, ''), credential_verified, observed_present,
-	       generation, created_at_ms, updated_at_ms
+	       generation, assigned, created_at_ms, updated_at_ms
 	FROM user_credentials`
 
 func (r *Repository) findCredentialTx(ctx context.Context, tx *sql.Tx, id string) (*Credential, error) {
@@ -401,6 +407,23 @@ func (r *Repository) setCredentialDesiredTx(ctx context.Context, tx *sql.Tx, id 
 		       generation = ?, updated_at_ms = `+dbNow+`
 		WHERE id = ?`, value, generation, id); err != nil {
 		return core.NewErrorf(core.ErrUnavailable, "user.Repository.setCredentialDesired", "update credential: %v", err)
+	}
+	return nil
+}
+
+func (r *Repository) setCredentialAssignmentTx(ctx context.Context, tx *sql.Tx, id string, assigned, present bool, generation int64) error {
+	assignedValue, presentValue := 0, 0
+	if assigned {
+		assignedValue = 1
+	}
+	if present {
+		presentValue = 1
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE user_credentials SET assigned=?, desired_present=?, sync_state='PENDING',
+		credential_verified='UNKNOWN', observed_present=NULL, last_error_code=NULL, last_error_message=NULL,
+		generation=?, updated_at_ms=`+dbNow+` WHERE id=?`, assignedValue, presentValue, generation, id)
+	if err != nil {
+		return core.NewErrorf(core.ErrUnavailable, "user.Repository.setCredentialAssignment", "update credential: %v", err)
 	}
 	return nil
 }

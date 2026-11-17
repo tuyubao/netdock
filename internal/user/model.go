@@ -223,6 +223,7 @@ type Credential struct {
 	// DesiredPresent reports whether the desired state contains the
 	// credential.
 	DesiredPresent bool
+	Assigned       bool
 	// SyncState is the synchronization state.
 	SyncState SyncState
 	// Verified is the credential content comparison state.

@@ -88,6 +88,7 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const canWrite = role !== 'USER'
+  const assignedCredentials = (user: ManagedUser) => user.credentials.filter((credential) => credential.assigned)
   const load = useCallback(() => {
     setLoading(true); setError('')
     api.users(node)
@@ -121,19 +122,19 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
     { id: 'role', label: say(locale, '角色', 'Role'), width: 110, sortValue: (user) => user.role, render: (user) => <Badge value={user.role} /> },
     { id: 'login', label: say(locale, '登录', 'Login'), width: 130, sortValue: (user) => user.login_enabled ? 'ENABLED' : 'PENDING', render: (user) => <Badge value={user.login_enabled ? 'ENABLED' : 'PENDING'} /> },
     { id: 'status', label: say(locale, '状态', 'Status'), width: 130, sortValue: (user) => user.status, render: (user) => <Badge value={user.status} /> },
-    { id: 'credentials', label: say(locale, '入站', 'Inbound'), width: 280, render: (user) => user.credentials.length === 0 ? '—' : <ul className="cred-list">{user.credentials.map((credential) => <li key={credential.id}><strong>{inbounds.find((inbound) => inbound.id === credential.inbound_id)?.tag || credential.inbound_id}</strong></li>)}</ul> },
-    { id: 'sync', label: say(locale, '同步', 'Sync'), width: 150, sortValue: (user) => user.credentials[0]?.sync_state ?? '', render: (user) => user.credentials.length === 0 ? '—' : user.credentials.map((credential) => <div key={credential.id}><Badge value={credential.sync_state} /></div>) },
-    { id: 'verification', label: say(locale, '验证', 'Verification'), width: 150, render: (user) => user.credentials.length === 0 ? '—' : user.credentials.map((credential) => <div key={credential.id}><Badge value={credential.credential_verified} /></div>) },
+    { id: 'credentials', label: say(locale, '入站', 'Inbound'), width: 280, render: (user) => assignedCredentials(user).length === 0 ? '—' : <ul className="cred-list">{assignedCredentials(user).map((credential) => <li key={credential.id}><strong>{inbounds.find((inbound) => inbound.id === credential.inbound_id)?.tag || credential.inbound_id}</strong></li>)}</ul> },
+    { id: 'sync', label: say(locale, '同步', 'Sync'), width: 150, sortValue: (user) => assignedCredentials(user)[0]?.sync_state ?? '', render: (user) => assignedCredentials(user).length === 0 ? '—' : assignedCredentials(user).map((credential) => <div key={credential.id}><Badge value={credential.sync_state} /></div>) },
+    { id: 'verification', label: say(locale, '验证', 'Verification'), width: 150, render: (user) => assignedCredentials(user).length === 0 ? '—' : assignedCredentials(user).map((credential) => <div key={credential.id}><Badge value={credential.credential_verified} /></div>) },
     { id: 'policy', label: say(locale, '策略', 'Policy'), width: 190, render: (user) => <PolicySummary locale={locale} policy={policies[user.id]} /> },
   ]
   const actions: TableAction<ManagedUser>[] = canWrite ? [
     { label: say(locale, '编辑账号', 'Edit account'), disabled: () => !!busy, onClick: setEditingUser },
     { label: say(locale, '重置密码', 'Reset password'), disabled: () => !!busy, onClick: setResetUser },
-    { label: (user) => user.status === 'ACTIVE' ? say(locale, '暂停', 'Suspend') : say(locale, '恢复', 'Resume'), disabled: (user) => !!busy || user.credentials.length === 0, onClick: (user) => { void action(user, user.status === 'ACTIVE' ? 'suspend' : 'resume') } },
-    { label: say(locale, '轮换凭据', 'Rotate credential'), disabled: (user) => !!busy || user.credentials.length === 0, onClick: setRotatingUser },
+    { label: (user) => user.status === 'ACTIVE' ? say(locale, '暂停', 'Suspend') : say(locale, '恢复', 'Resume'), disabled: (user) => !!busy || assignedCredentials(user).length === 0, onClick: (user) => { void action(user, user.status === 'ACTIVE' ? 'suspend' : 'resume') } },
+    { label: say(locale, '轮换凭据', 'Rotate credential'), disabled: (user) => !!busy || assignedCredentials(user).length === 0, onClick: setRotatingUser },
     { label: say(locale, '订阅', 'Subscription'), disabled: () => !!busy, onClick: setSubscriptionUser },
     { label: say(locale, '策略', 'Policy'), disabled: () => !!busy, onClick: setPolicyUser },
-    { label: say(locale, '撤销', 'Revoke'), danger: true, disabled: (user) => !!busy || user.credentials.length === 0 || user.status === 'REVOKED', onClick: (user) => { void action(user, 'revoke') } },
+    { label: say(locale, '撤销', 'Revoke'), danger: true, disabled: (user) => !!busy || assignedCredentials(user).length === 0 || user.status === 'REVOKED', onClick: (user) => { void action(user, 'revoke') } },
     { label: say(locale, '删除用户', 'Delete user'), danger: true, disabled: (user) => !!busy || user.role === 'OWNER', onClick: (user) => { void archive(user) } },
   ] : []
 
@@ -143,9 +144,9 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
     {!canWrite && <div className="read-only-note">{say(locale, '只读角色不能创建、暂停、恢复、轮换或撤销用户。', 'A viewer cannot create, suspend, resume, rotate or revoke users.')}</div>}
     {!runtime && <div className="inline-warning">{say(locale, '权威运行状态不可用：', 'Authoritative runtime unavailable: ')}{reason || say(locale, '未提供原因', 'no reason provided')}</div>}
     {error && <ErrorBlock message={error} retry={load} locale={locale} />}
-    <section className="panel"><DataTable rows={items} rowKey={(user) => user.id} columns={columns} actions={actions} loading={loading} searchValue={(user) => `${user.display_name} ${user.id} ${user.status} ${user.credentials.map((credential) => `${credential.protocol} ${credential.inbound_id}`).join(' ')}`} searchPlaceholder={say(locale, '搜索用户、状态或入站', 'Search users, status or inbound')} empty={say(locale, '暂无用户。', 'No users yet.')} labels={tableLabels(locale)} /></section>
+    <section className="panel"><DataTable rows={items} rowKey={(user) => user.id} columns={columns} actions={actions} loading={loading} searchValue={(user) => `${user.display_name} ${user.id} ${user.status} ${assignedCredentials(user).map((credential) => `${credential.protocol} ${credential.inbound_id}`).join(' ')}`} searchPlaceholder={say(locale, '搜索用户、状态或入站', 'Search users, status or inbound')} empty={say(locale, '暂无用户。', 'No users yet.')} labels={tableLabels(locale)} /></section>
     {form && <UserForm locale={locale} node={node} inbounds={inbounds} close={() => setForm(false)} saved={() => { setForm(false); load() }} fail={fail} />}
-    {editingUser && <UserAccountForm locale={locale} user={editingUser} actorRole={role} close={() => setEditingUser(null)} saved={() => { setEditingUser(null); void load() }} fail={fail} />}
+    {editingUser && <UserAccountForm locale={locale} node={node} inbounds={inbounds} user={editingUser} actorRole={role} close={() => setEditingUser(null)} saved={() => { setEditingUser(null); void load() }} fail={fail} />}
     {resetUser && <PasswordResetForm locale={locale} user={resetUser} close={() => setResetUser(null)} saved={() => { void load() }} fail={fail} />}
     {rotatingUser && <CredentialRotateForm locale={locale} node={node} user={rotatingUser} close={() => setRotatingUser(null)} saved={() => { setRotatingUser(null); void load() }} fail={fail} />}
     {subscriptionUser && <SubscriptionModal locale={locale} user={subscriptionUser} close={() => setSubscriptionUser(null)} fail={fail} />}
@@ -153,18 +154,41 @@ export function UsersPage({ locale, node, role, fail }: { locale: Locale; node: 
   </>
 }
 
-function UserAccountForm({ locale, user, actorRole, close, saved, fail }: { locale: Locale; user: ManagedUser; actorRole: Admin['role']; close: () => void; saved: () => void; fail: (message: string) => void }) {
+async function waitForUserInbounds(node: string, userID: string, inboundIDs: string[], trackedInboundIDs: string[]): Promise<void> {
+  const wanted = [...inboundIDs].sort().join('\u0000')
+  for (let attempt = 0; attempt < 120; attempt++) {
+    invalidateReadCache(`/api/v2/nodes/${encodeURIComponent(node)}/users`)
+    const result = await api.users(node)
+    const user = result.users.find((item) => item.id === userID)
+    if (!user) throw new Error('the updated user is unavailable')
+    const assigned = (user.credentials ?? []).filter((item) => item.assigned)
+    const actual = assigned.map((item) => item.inbound_id).sort().join('\u0000')
+    const tracked = (user.credentials ?? []).filter((item) => trackedInboundIDs.includes(item.inbound_id))
+    if (actual === wanted && tracked.length === trackedInboundIDs.length && tracked.every((item) => item.sync_state === 'IN_SYNC')) return
+    if (tracked.some((item) => item.sync_state === 'ERROR' || item.sync_state === 'DRIFTED')) throw new Error('Xray credential synchronization failed')
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  throw new Error('Xray credential synchronization timed out')
+}
+
+function UserAccountForm({ locale, node, inbounds, user, actorRole, close, saved, fail }: { locale: Locale; node: string; inbounds: Inbound[]; user: ManagedUser; actorRole: Admin['role']; close: () => void; saved: () => void; fail: (message: string) => void }) {
   const [username, setUsername] = useState(user.username || user.display_name)
   const [displayName, setDisplayName] = useState(user.display_name)
   const [accountRole, setAccountRole] = useState(user.role)
   const [expires, setExpires] = useState(user.expires_at_ms ? new Date(user.expires_at_ms).toISOString().slice(0, 16) : '')
   const [limitGB, setLimitGB] = useState(user.traffic_limit_bytes ? String(user.traffic_limit_bytes / 1073741824) : '')
+  const originalInboundIDs = user.credentials.filter((item) => item.assigned).map((item) => item.inbound_id)
+  const unresolvedRemovalIDs = user.credentials.filter((item) => !item.assigned && item.sync_state !== 'IN_SYNC').map((item) => item.inbound_id)
+  const [selectedInbounds, setSelectedInbounds] = useState(() => new Set(originalInboundIDs))
   const [busy, setBusy] = useState(false); const [error, setError] = useState('')
   async function submit(event: FormEvent) { event.preventDefault(); setBusy(true); setError(''); try {
     await api.updateUserAccount(user.id, { username: username.trim(), display_name: displayName.trim(), role: accountRole })
     const expiry = expires ? new Date(expires).getTime() : undefined
     const limit = limitGB ? Math.round(Number(limitGB) * 1073741824) : undefined
     await api.updatePolicy(user.id, { ...(expiry ? { expires_at_ms: expiry } : { clear_expiry: true }), ...(limit ? { traffic_limit_bytes: limit } : { clear_limit: true }), expiry_action: user.expiry_action || 'NONE', quota_action: user.quota_action || 'NONE' })
+    const inboundIDs = [...selectedInbounds]
+    const result = await api.replaceUserInbounds(user.id, node, inboundIDs)
+    await waitForUserInbounds(node, user.id, inboundIDs, [...new Set([...originalInboundIDs, ...unresolvedRemovalIDs, ...inboundIDs])])
     saved()
   } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy(false) } }
   return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}><header><h2>{say(locale, '编辑用户', 'Edit user')}</h2><button type="button" onClick={close}><X /></button></header><div className="form-stack">
@@ -173,8 +197,9 @@ function UserAccountForm({ locale, user, actorRole, close, saved, fail }: { loca
     <label>{say(locale, '角色', 'Role')}<select value={accountRole} disabled={actorRole !== 'OWNER' || user.role === 'OWNER'} onChange={event => setAccountRole(event.target.value as ManagedUser['role'])}>{user.role === 'OWNER' && <option value="OWNER">OWNER</option>}<option value="USER">USER</option><option value="ADMIN">ADMIN</option></select></label>
     <label>{say(locale, '到期时间', 'Expiration')}<input type="datetime-local" value={expires} onChange={event => setExpires(event.target.value)} /></label>
     <label>{say(locale, '流量额度（GiB）', 'Traffic quota (GiB)')}<input type="number" min="0" step="0.1" value={limitGB} onChange={event => setLimitGB(event.target.value)} /></label>
+    <fieldset className="inbound-picker"><legend>{say(locale, '入站（可多选）', 'Inbounds (multiple)')}</legend>{inbounds.map((inbound) => <label key={inbound.id}><input type="checkbox" checked={selectedInbounds.has(inbound.id)} onChange={() => setSelectedInbounds((current) => { const next = new Set(current); next.has(inbound.id) ? next.delete(inbound.id) : next.add(inbound.id); return next })} /><span><strong>{inbound.tag}</strong><em>{inbound.protocol}</em></span></label>)}</fieldset>
     {error && <div className="form-error" role="alert">{error}</div>}
-  </div><footer><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{say(locale, '保存', 'Save')}</button></footer></form></div>
+  </div><footer><button type="button" onClick={close} disabled={busy}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{busy ? say(locale, '正在保存并应用…', 'Saving & applying…') : say(locale, '保存并应用', 'Save & apply')}</button></footer></form></div>
 }
 
 function PasswordResetForm({ locale, user, close, saved, fail }: { locale: Locale; user: ManagedUser; close: () => void; saved: () => void; fail: (message: string) => void }) {

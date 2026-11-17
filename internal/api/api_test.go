@@ -484,6 +484,58 @@ func TestProtectedEndpointsRequireSessionAndCSRF(t *testing.T) {
 	}
 }
 
+func TestReplaceUserInboundsRequiresAuthorizationAndReturnsOperations(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	var userID string
+	if err := e.db.QueryRow(`SELECT user_id FROM user_credentials LIMIT 1`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"node_id":"node-1","inbound_ids":[]}`)
+	if response := e.do(t, http.MethodPut, "/api/v2/users/"+userID+"/inbounds", body, login.cookie, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("without CSRF status = %d, want 403: %s", response.Code, response.Body.String())
+	}
+	response := e.do(t, http.MethodPut, "/api/v2/users/"+userID+"/inbounds", body, login.cookie, login.csrf)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("replace status = %d, want 202: %s", response.Code, response.Body.String())
+	}
+	var parsed struct {
+		Operations []operationDTO `json:"operations"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Operations) != 1 || parsed.Operations[0].Kind != string(user.OperationKindRemove) {
+		t.Fatalf("operations = %+v, want one REMOVE", parsed.Operations)
+	}
+}
+
+func TestReplaceUserInboundsRejectsUnknownFieldsAndCrossNodeInbound(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	var userID string
+	if err := e.db.QueryRow(`SELECT user_id FROM user_credentials LIMIT 1`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	bad := []byte(`{"node_id":"node-1","inbound_ids":[],"secret":"must-not-be-accepted"}`)
+	if response := e.do(t, http.MethodPut, "/api/v2/users/"+userID+"/inbounds", bad, login.cookie, login.csrf); response.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field status = %d, want 400: %s", response.Code, response.Body.String())
+	}
+	if _, err := e.db.Exec(`INSERT INTO nodes (id,name,core_type,grpc_endpoint,status,created_at_ms,updated_at_ms)
+		VALUES ('node-2','node-2','xray','127.0.0.1:10086','ACTIVE',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`INSERT INTO inbounds
+		(id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+		VALUES ('ib-2','node-2','other','trojan',1,'0.0.0.0',8444,'{}','{}',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	cross := []byte(`{"node_id":"node-1","inbound_ids":["ib-2"]}`)
+	if response := e.do(t, http.MethodPut, "/api/v2/users/"+userID+"/inbounds", cross, login.cookie, login.csrf); response.Code != http.StatusNotFound {
+		t.Fatalf("cross-node status = %d, want 404: %s", response.Code, response.Body.String())
+	}
+}
+
 func TestUsersListNeverClaimsInSyncWithoutRuntime(t *testing.T) {
 	e := newAPIEnv(t)
 	if _, err := e.db.Exec(`UPDATE user_credentials SET sync_state='IN_SYNC', credential_verified='UNVERIFIABLE'`); err != nil {
@@ -744,6 +796,9 @@ type noopUsers struct{}
 
 func (noopUsers) Create(context.Context, user.CreateRequest) (*user.Operation, error) {
 	return nil, errors.New("not used")
+}
+func (noopUsers) ReplaceInbounds(context.Context, string, string, []string) ([]*user.Operation, error) {
+	return nil, nil
 }
 func (noopUsers) Suspend(context.Context, string) ([]*user.Operation, error) { return nil, nil }
 func (noopUsers) Resume(context.Context, string) ([]*user.Operation, error)  { return nil, nil }

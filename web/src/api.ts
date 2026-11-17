@@ -234,8 +234,9 @@ export const api = {
     if (params.outcome) query.set('outcome', params.outcome)
     return request<{ logs: AuditEntry[]; total: number; limit: number; offset: number }>(`/api/v1/audit-logs?${query.toString()}`)
   },
-  users: (_node = '') => request<{ runtime_available: boolean; readiness_reason: string; users: ManagedUser[] }>('/api/v2/users'),
+  users: (node = '') => request<{ runtime_available: boolean; readiness_reason: string; users: ManagedUser[] }>(node ? `/api/v2/nodes/${encodeURIComponent(node)}/users` : '/api/v2/users'),
   createUser: (_node: string, value: unknown) => request<{user_id:string;temporary_password?:string;operation:unknown}>('/api/v2/users', { method: 'POST', body: JSON.stringify(value) }),
+  replaceUserInbounds: (userID:string,nodeID:string,inboundIDs:string[]) => request<{operations:Array<{id:string;state:string}>}>(`/api/v2/users/${encodeURIComponent(userID)}/inbounds`,{method:'PUT',body:JSON.stringify({node_id:nodeID,inbound_ids:inboundIDs})}),
   userAction: (_node: string, id: string, action: 'suspend' | 'resume' | 'revoke' | 'rotate', body?: unknown) => request(`/api/v2/users/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
   updateUserAccount: (id:string,value:unknown) => request(`/api/v1/users/${encodeURIComponent(id)}/account`,{method:'PATCH',body:JSON.stringify(value)}),
   resetUserPassword: (id:string,username:string) => request<{temporary_password:string}>(`/api/v1/users/${encodeURIComponent(id)}/reset-password`,{method:'POST',body:JSON.stringify({username})}),

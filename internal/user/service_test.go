@@ -562,6 +562,124 @@ func TestSuspendAndResumeCreateOperations(t *testing.T) {
 	}
 }
 
+func TestReplaceInboundsAddsAndRemovesInOneGeneration(t *testing.T) {
+	e := newEnv(t)
+	created, err := e.service.Create(context.Background(), createReq("alice-secret-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID := credentialUserID(t, e.db, created.CredentialID)
+	if _, err := e.db.Exec(`INSERT INTO inbounds
+		(id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms)
+		VALUES ('ib-2','node-1','vless-two','vless',1,'0.0.0.0',8444,'{}','{}',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+
+	operations, err := e.service.ReplaceInbounds(context.Background(), userID, "node-1", []string{"ib-2", "ib-2"})
+	if err != nil {
+		t.Fatalf("ReplaceInbounds: %v", err)
+	}
+	if len(operations) != 2 {
+		t.Fatalf("operations = %d, want ADD and REMOVE", len(operations))
+	}
+	var generation int64
+	if err := e.db.QueryRow(`SELECT desired_generation FROM nodes WHERE id='node-1'`).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range operations {
+		if operation.TargetGeneration != generation {
+			t.Fatalf("operation generation = %d, node = %d", operation.TargetGeneration, generation)
+		}
+	}
+	rows, err := e.db.Query(`SELECT inbound_id,protocol,desired_present FROM user_credentials WHERE user_id=? ORDER BY inbound_id`, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	want := []struct {
+		inbound, protocol string
+		desired           int
+	}{{"ib-1", "trojan", 0}, {"ib-2", "vless", 1}}
+	for index := 0; rows.Next(); index++ {
+		if index >= len(want) {
+			t.Fatal("too many credentials")
+		}
+		var inbound, protocol string
+		var desired int
+		if err := rows.Scan(&inbound, &protocol, &desired); err != nil {
+			t.Fatal(err)
+		}
+		if inbound != want[index].inbound || protocol != want[index].protocol || desired != want[index].desired {
+			t.Fatalf("credential = %s/%s/%d, want %+v", inbound, protocol, desired, want[index])
+		}
+	}
+}
+
+func TestReplaceInboundsNoopAndEmptySelection(t *testing.T) {
+	e := newEnv(t)
+	created, err := e.service.Create(context.Background(), createReq("alice-secret-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID := credentialUserID(t, e.db, created.CredentialID)
+
+	operations, err := e.service.ReplaceInbounds(context.Background(), userID, "node-1", []string{"ib-1"})
+	if err != nil || len(operations) != 0 {
+		t.Fatalf("unchanged = %+v, %v; want no operations", operations, err)
+	}
+	operations, err = e.service.ReplaceInbounds(context.Background(), userID, "node-1", nil)
+	if err != nil || len(operations) != 1 || operations[0].Kind != OperationKindRemove {
+		t.Fatalf("empty = %+v, %v; want one REMOVE", operations, err)
+	}
+}
+
+func TestReplaceInboundsRejectsInboundFromAnotherNodeWithoutMutation(t *testing.T) {
+	e := newEnv(t)
+	created, err := e.service.Create(context.Background(), createReq("alice-secret-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID := credentialUserID(t, e.db, created.CredentialID)
+	insertNode(t, e.db, "node-2")
+	insertInbound(t, e.db, "node-2", "ib-2", "other", "trojan")
+
+	if _, err := e.service.ReplaceInbounds(context.Background(), userID, "node-1", []string{"ib-2"}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("ReplaceInbounds error = %v, want not found", err)
+	}
+	var desired, generation int64
+	if err := e.db.QueryRow(`SELECT desired_present,generation FROM user_credentials WHERE id=?`, created.CredentialID).Scan(&desired, &generation); err != nil {
+		t.Fatal(err)
+	}
+	if desired != 1 || generation != created.TargetGeneration {
+		t.Fatalf("credential mutated to desired/generation %d/%d", desired, generation)
+	}
+}
+
+func TestReplaceInboundsRemovalDoesNotReturnAfterSuspendResume(t *testing.T) {
+	e := newEnv(t)
+	created, err := e.service.Create(context.Background(), createReq("alice-secret-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID := credentialUserID(t, e.db, created.CredentialID)
+	if _, err := e.service.ReplaceInbounds(context.Background(), userID, "node-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`UPDATE users SET status='SUSPENDED' WHERE id=?`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.service.Resume(context.Background(), userID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("Resume error = %v, want no assigned credentials", err)
+	}
+	var assigned, desired int
+	if err := e.db.QueryRow(`SELECT assigned,desired_present FROM user_credentials WHERE id=?`, created.CredentialID).Scan(&assigned, &desired); err != nil {
+		t.Fatal(err)
+	}
+	if assigned != 0 || desired != 0 {
+		t.Fatalf("removed credential returned: assigned/desired=%d/%d", assigned, desired)
+	}
+}
+
 func TestSuspendGlobalUserGroupsOperationsByCredentialNode(t *testing.T) {
 	e := newEnv(t)
 	created, err := e.service.Create(context.Background(), createReq("alice-secret-1"))

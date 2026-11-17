@@ -28,6 +28,7 @@ import (
 // UserMutations is the application service the user endpoints delegate to.
 type UserMutations interface {
 	Create(ctx context.Context, req user.CreateRequest) (*user.Operation, error)
+	ReplaceInbounds(ctx context.Context, userID, nodeID string, inboundIDs []string) ([]*user.Operation, error)
 	Suspend(ctx context.Context, userID string) ([]*user.Operation, error)
 	Resume(ctx context.Context, userID string) ([]*user.Operation, error)
 	Revoke(ctx context.Context, userID string, mode user.RevokeMode) ([]*user.Operation, error)
@@ -308,6 +309,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	v2.GET("/overview", s.overview)
 	v2.GET("/users", s.listUsers)
 	v2.POST("/users", s.createUser)
+	v2.PUT("/users/:id/inbounds", s.replaceUserInbounds)
 	v2.POST("/users/:id/suspend", s.suspendUser)
 	v2.POST("/users/:id/resume", s.resumeUser)
 	v2.POST("/users/:id/revoke", s.revokeUser)

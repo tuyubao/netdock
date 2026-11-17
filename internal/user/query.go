@@ -21,6 +21,8 @@ type CredentialView struct {
 	RuntimeKey string
 	// DesiredPresent reports the desired presence.
 	DesiredPresent bool
+	// Assigned reports whether this credential is part of the user's long-lived inbound bindings.
+	Assigned bool
 	// SyncState is the presence-level synchronization state.
 	SyncState SyncState
 	// Verified is the credential content comparison state.
@@ -75,20 +77,17 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 	query := `
 		SELECT u.id, u.display_name, COALESCE(u.username,''), u.role, u.login_enabled, u.must_change_password, u.status, u.expires_at_ms, u.traffic_limit_bytes,
 		       u.expiry_action, u.quota_action, u.created_at_ms, u.updated_at_ms,
-		       c.id, c.inbound_id, c.protocol, c.runtime_key, c.desired_present,
+		       c.id, c.inbound_id, c.protocol, c.runtime_key, c.desired_present, c.assigned,
 		       c.sync_state, c.credential_verified, c.observed_present, c.generation
-		FROM users u
-		LEFT JOIN user_credentials c ON c.user_id = u.id`
+		FROM users u`
 	args := []any{}
 	if nodeID != "" {
-		query += `
-		WHERE u.archived_at_ms IS NULL AND u.id IN (
-			SELECT c2.user_id FROM user_credentials c2
-			JOIN inbounds i2 ON i2.id = c2.inbound_id
-			WHERE i2.node_id = ?)`
+		query += ` LEFT JOIN user_credentials c ON c.user_id = u.id
+			AND c.inbound_id IN (SELECT id FROM inbounds WHERE node_id = ?)
+			WHERE u.archived_at_ms IS NULL`
 		args = append(args, nodeID)
 	} else {
-		query += ` WHERE u.archived_at_ms IS NULL`
+		query += ` LEFT JOIN user_credentials c ON c.user_id = u.id WHERE u.archived_at_ms IS NULL`
 	}
 	query += ` ORDER BY u.created_at_ms ASC, c.runtime_key ASC`
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -107,6 +106,7 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 			protocol          sql.NullString
 			runtimeKey        sql.NullString
 			desiredPresent    sql.NullInt64
+			assigned          sql.NullInt64
 			syncState         sql.NullString
 			verified          sql.NullString
 			observed          sql.NullInt64
@@ -115,7 +115,7 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 		var loginEnabled, mustChange int
 		if err := rows.Scan(&user.ID, &user.DisplayName, &user.Username, &user.Role, &loginEnabled, &mustChange, &user.Status, &expires, &limit,
 			&user.ExpiryAction, &user.QuotaAction, &user.CreatedAtMs, &user.UpdatedAtMs,
-			&credID, &inboundID, &protocol, &runtimeKey, &desiredPresent,
+			&credID, &inboundID, &protocol, &runtimeKey, &desiredPresent, &assigned,
 			&syncState, &verified, &observed, &generation); err != nil {
 			return nil, core.NewErrorf(core.ErrUnavailable, op, "scan user: %v", err)
 		}
@@ -139,6 +139,7 @@ func (r *Repository) ListUsers(ctx context.Context, nodeID string) ([]UserView, 
 				ID: credID.String, InboundID: inboundID.String,
 				Protocol: protocolFromDB(protocol.String), RuntimeKey: runtimeKey.String,
 				DesiredPresent: desiredPresent.Int64 == 1,
+				Assigned:       assigned.Int64 == 1,
 				SyncState:      SyncState(syncState.String),
 				Verified:       VerifiedState(verified.String),
 				Generation:     generation.Int64,

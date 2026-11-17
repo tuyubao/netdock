@@ -2,7 +2,10 @@ package user
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"sort"
@@ -126,6 +129,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*Operation, er
 		Protocol:       req.Protocol,
 		RuntimeKey:     namespacePrefix + ulid.Make().String(),
 		DesiredPresent: true,
+		Assigned:       true,
 		SyncState:      SyncPending,
 		Verified:       VerifiedUnknown,
 	}
@@ -198,6 +202,152 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*Operation, er
 	return operation, nil
 }
 
+// ReplaceInbounds declaratively replaces a user's desired inbound bindings
+// on one node. All changes share one desired generation so the checkpoint
+// worker observes one coherent target configuration.
+func (s *Service) ReplaceInbounds(ctx context.Context, userID, nodeID string, inboundIDs []string) ([]*Operation, error) {
+	const op = "user.Service.ReplaceInbounds"
+	userID, nodeID = strings.TrimSpace(userID), strings.TrimSpace(nodeID)
+	if userID == "" || nodeID == "" {
+		return nil, core.NewError(core.ErrInvalidArgument, op, "user_id and node_id are required")
+	}
+	requested := make(map[string]struct{}, len(inboundIDs))
+	for _, inboundID := range inboundIDs {
+		inboundID = strings.TrimSpace(inboundID)
+		if inboundID == "" {
+			return nil, core.NewError(core.ErrInvalidArgument, op, "inbound_ids must not contain an empty id")
+		}
+		requested[inboundID] = struct{}{}
+	}
+
+	lease, err := s.acquire(ctx, nodeID, op)
+	if err != nil {
+		return nil, err
+	}
+	defer s.release(lease, op)
+	if err := s.gate.AssertNodeMutable(ctx, nodeID); err != nil {
+		return nil, err
+	}
+
+	var operations []*Operation
+	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
+		user, err := s.repo.findUserTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		if user.Status == userStatusRevoked || user.Status == userStatusRevoking {
+			return core.NewErrorf(ErrStateTransition, op, "user %q cannot change bindings in status %s", userID, user.Status)
+		}
+		activate := user.Status == userStatusActive
+		inbounds := make(map[string]*Inbound, len(requested))
+		for inboundID := range requested {
+			inbound, err := s.repo.findInboundTx(ctx, tx, inboundID)
+			if err != nil {
+				return err
+			}
+			if inbound.NodeID != nodeID {
+				return core.NewErrorf(core.ErrNotFound, op, "inbound %q does not belong to node %q", inboundID, nodeID)
+			}
+			inbounds[inboundID] = inbound
+		}
+		credentials, err := s.repo.findCredentialsByUserTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		credentialNodes, err := s.credentialNodesTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		byInbound := make(map[string]*Credential)
+		var changed []*Credential
+		for _, credential := range credentials {
+			if credentialNodes[credential.ID] != nodeID {
+				continue
+			}
+			byInbound[credential.InboundID] = credential
+			_, want := requested[credential.InboundID]
+			if credential.Assigned != want {
+				changed = append(changed, credential)
+			}
+		}
+		for inboundID := range requested {
+			if _, exists := byInbound[inboundID]; !exists {
+				changed = append(changed, &Credential{InboundID: inboundID})
+			}
+		}
+		if len(changed) == 0 {
+			return nil
+		}
+		generation, err := s.repo.generationTx(ctx, tx, nodeID)
+		if err != nil {
+			return err
+		}
+		if err := lease.AssertCurrent(tx, generation); err != nil {
+			return err
+		}
+		generation, err = s.repo.bumpGenerationTx(ctx, tx, nodeID)
+		if err != nil {
+			return err
+		}
+		for _, credential := range changed {
+			_, want := requested[credential.InboundID]
+			present := want && activate
+			if credential.ID == "" {
+				inbound := inbounds[credential.InboundID]
+				secret, err := randomProxyCredential(inbound.Protocol)
+				if err != nil {
+					return err
+				}
+				credential = &Credential{ID: ulid.Make().String(), UserID: userID, InboundID: inbound.ID,
+					Protocol: inbound.Protocol, RuntimeKey: namespacePrefix + ulid.Make().String(), DesiredPresent: present, Assigned: true,
+					SyncState: SyncPending, Verified: VerifiedUnknown}
+				if err := s.repo.insertCredentialTx(ctx, tx, credential, []byte(secret), generation); err != nil {
+					return err
+				}
+			} else if err := s.repo.setCredentialAssignmentTx(ctx, tx, credential.ID, want, present, generation); err != nil {
+				return err
+			}
+			kind := OperationKindRemove
+			if present {
+				kind = OperationKindAdd
+			}
+			operation := &Operation{ID: ulid.Make().String(), NodeID: nodeID, CredentialID: credential.ID,
+				RuntimeKey: credential.RuntimeKey, Kind: kind, TargetGeneration: generation, IdempotencyKey: ulid.Make().String()}
+			if err := s.repo.insertOperationTx(ctx, tx, operation); err != nil {
+				return err
+			}
+			operations = append(operations, operation)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(operations) > 0 {
+		s.audit(ctx, audit.OutcomeSuccess, "user.replace_inbounds", userID, map[string]any{
+			"node_id": nodeID, "operation_count": len(operations),
+		})
+	}
+	return operations, nil
+}
+
+func randomProxyCredential(protocol core.Protocol) (string, error) {
+	if protocol == core.ProtocolVLESS {
+		var raw [16]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", core.NewErrorf(core.ErrInternal, "user.randomProxyCredential", "generate credential: %v", err)
+		}
+		raw[6], raw[8] = (raw[6]&0x0f)|0x40, (raw[8]&0x3f)|0x80
+		encoded := hex.EncodeToString(raw[:])
+		return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32], nil
+	}
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", core.NewErrorf(core.ErrInternal, "user.randomProxyCredential", "generate credential: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
+}
+
 // Suspend removes the user's credentials from the desired runtime
 // (REJECT_NEW semantics) and queues one REMOVE operation per credential.
 func (s *Service) Suspend(ctx context.Context, userID string) ([]*Operation, error) {
@@ -258,8 +408,15 @@ func (s *Service) Rotate(ctx context.Context, userID, secret string) ([]*Operati
 		if err != nil {
 			return err
 		}
+		assigned := credentials[:0]
+		for _, credential := range credentials {
+			if credential.Assigned {
+				assigned = append(assigned, credential)
+			}
+		}
+		credentials = assigned
 		if len(credentials) == 0 {
-			return core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
+			return core.NewErrorf(core.ErrNotFound, op, "user %q has no assigned credentials", userID)
 		}
 		credentialNodes, err := s.credentialNodesTx(ctx, tx, userID)
 		if err != nil {
@@ -333,8 +490,15 @@ func (s *Service) changeDesiredPresence(ctx context.Context, userID string, pres
 		if err != nil {
 			return err
 		}
+		assigned := credentials[:0]
+		for _, credential := range credentials {
+			if credential.Assigned {
+				assigned = append(assigned, credential)
+			}
+		}
+		credentials = assigned
 		if len(credentials) == 0 {
-			return core.NewErrorf(core.ErrNotFound, op, "user %q has no credentials", userID)
+			return core.NewErrorf(core.ErrNotFound, op, "user %q has no assigned credentials", userID)
 		}
 		credentialNodes, err := s.credentialNodesTx(ctx, tx, userID)
 		if err != nil {
@@ -378,7 +542,7 @@ func (s *Service) changeDesiredPresence(ctx context.Context, userID string, pres
 
 func (s *Service) nodesForUser(ctx context.Context, userID, op string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT ib.node_id FROM user_credentials c
-		JOIN inbounds ib ON ib.id=c.inbound_id WHERE c.user_id=? ORDER BY ib.node_id`, userID)
+		JOIN inbounds ib ON ib.id=c.inbound_id WHERE c.user_id=? AND c.assigned=1 ORDER BY ib.node_id`, userID)
 	if err != nil {
 		return nil, core.NewErrorf(core.ErrUnavailable, op, "resolve user nodes: %v", err)
 	}

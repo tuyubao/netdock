@@ -22,6 +22,7 @@ type credentialDTO struct {
 	Protocol        string `json:"protocol"`
 	RuntimeKey      string `json:"runtime_key"`
 	DesiredPresent  bool   `json:"desired_present"`
+	Assigned        bool   `json:"assigned"`
 	SyncState       string `json:"sync_state"`
 	StoredSyncState string `json:"stored_sync_state,omitempty"`
 	Verified        string `json:"credential_verified"`
@@ -121,7 +122,7 @@ func (s *server) archiveUser(c *gin.Context) {
 	actor, _ := auth.AdminFrom(c)
 	targetID := c.Param("id")
 	var credentialCount int
-	if err := s.cfg.DB.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM user_credentials WHERE user_id=?`, targetID).Scan(&credentialCount); err != nil {
+	if err := s.cfg.DB.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM user_credentials WHERE user_id=? AND assigned=1`, targetID).Scan(&credentialCount); err != nil {
 		mapError(c, err)
 		return
 	}
@@ -202,6 +203,7 @@ func (s *server) listUsers(c *gin.Context) {
 			credential := credentialDTO{
 				ID: cred.ID, InboundID: cred.InboundID, Protocol: string(cred.Protocol),
 				RuntimeKey: cred.RuntimeKey, DesiredPresent: cred.DesiredPresent,
+				Assigned:        cred.Assigned,
 				SyncState:       string(cred.SyncState),
 				Verified:        string(cred.Verified),
 				ObservedPresent: cred.ObservedPresent,
@@ -294,6 +296,30 @@ func (s *server) createUser(c *gin.Context) {
 		"node_id": req.NodeID, "idempotency_key": idempotencyKey,
 	})
 	c.JSON(http.StatusCreated, response)
+}
+
+func (s *server) replaceUserInbounds(c *gin.Context) {
+	var req struct {
+		NodeID     string   `json:"node_id"`
+		InboundIDs []string `json:"inbound_ids"`
+	}
+	if err := decodeJSON(c, &req); err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "the request body is invalid")
+		return
+	}
+	userID := c.Param("id")
+	operations, err := s.cfg.Users.ReplaceInbounds(c.Request.Context(), userID, req.NodeID, req.InboundIDs)
+	if err != nil {
+		s.audit(c, nil, audit.OutcomeFailure, "user.replace_inbounds", "user", userID, map[string]any{
+			"user_id": userID, "node_id": req.NodeID, "error_code": "REPLACE_INBOUNDS_FAILED",
+		})
+		mapError(c, err)
+		return
+	}
+	s.audit(c, nil, audit.OutcomeSuccess, "user.replace_inbounds", "user", userID, map[string]any{
+		"user_id": userID, "node_id": req.NodeID, "operation_count": len(operations),
+	})
+	c.JSON(http.StatusAccepted, gin.H{"operations": operationsDTO(operations)})
 }
 
 func (s *server) suspendUser(c *gin.Context) {

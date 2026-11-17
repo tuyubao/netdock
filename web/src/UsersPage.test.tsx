@@ -6,6 +6,7 @@ import { UsersPage } from './PhasePages'
 const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done }); return { promise, resolve } }
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
   users: vi.fn(), inbounds: vi.fn(), policies: vi.fn(),
+  updateUserAccount: vi.fn(), updatePolicy: vi.fn(), replaceUserInbounds: vi.fn(),
 } }))
 
 vi.mock('./api', async () => {
@@ -54,5 +55,48 @@ describe('UsersPage progressive loading', () => {
     fireEvent.click(await screen.findByRole('button', { name: /添加用户/ }))
     expect(await screen.findByRole('heading', { name: '添加用户' })).toBeTruthy()
     expect(screen.queryByLabelText('凭据')).toBeNull()
+  })
+
+  test('edits a user with declarative multiple inbound bindings and waits for sync', async () => {
+    const current = {
+      id: 'owner-1', username: 'admin', display_name: 'admin', role: 'OWNER', login_enabled: true,
+      status: 'ACTIVE', expiry_action: 'NONE', quota_action: 'NONE', credentials: [{
+        id: 'cred-1', inbound_id: 'inbound-1', protocol: 'TROJAN', runtime_key: 'nd:1', desired_present: true, assigned: true,
+        sync_state: 'IN_SYNC', credential_verified: 'UNKNOWN', generation: 1,
+      }],
+    }
+    const removing = { ...current, credentials: [{
+      ...current.credentials[0], desired_present: false, assigned: false, sync_state: 'PENDING', generation: 2,
+    }, {
+      id: 'cred-2', inbound_id: 'inbound-2', protocol: 'VLESS', runtime_key: 'nd:2', desired_present: true, assigned: true,
+      sync_state: 'IN_SYNC', credential_verified: 'UNKNOWN', generation: 2,
+    }] }
+    const synced = { ...removing, credentials: removing.credentials.map((item) => ({ ...item, sync_state: 'IN_SYNC' })) }
+    apiMock.users.mockResolvedValueOnce({ runtime_available: true, readiness_reason: '', users: [current] })
+      .mockResolvedValueOnce({ runtime_available: true, readiness_reason: '', users: [removing] })
+      .mockResolvedValue({ runtime_available: true, readiness_reason: '', users: [synced] })
+    apiMock.inbounds.mockResolvedValue({ inbounds: [
+      { id: 'inbound-1', tag: 'trojan-tls-8443', protocol: 'TROJAN' },
+      { id: 'inbound-2', tag: 'vless-tls-443', protocol: 'VLESS' },
+    ] })
+    apiMock.policies.mockResolvedValue({ policies: [] })
+    apiMock.updateUserAccount.mockResolvedValue({})
+    apiMock.updatePolicy.mockResolvedValue({})
+    apiMock.replaceUserInbounds.mockResolvedValue({ operations: [{ id: 'op-1' }, { id: 'op-2' }] })
+
+    render(<UsersPage locale="zh-CN" node="node-1" role="OWNER" fail={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: '操作 owner-1' }))
+    fireEvent.click(screen.getByRole('button', { name: '编辑账号' }))
+    const first = await screen.findByRole('checkbox', { name: /trojan-tls-8443/ })
+    const second = screen.getByRole('checkbox', { name: /vless-tls-443/ })
+    expect((first as HTMLInputElement).checked).toBe(true)
+    expect((second as HTMLInputElement).checked).toBe(false)
+    fireEvent.click(first)
+    fireEvent.click(second)
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
+
+    await vi.waitFor(() => expect(apiMock.replaceUserInbounds).toHaveBeenCalledWith('owner-1', 'node-1', ['inbound-2']))
+    await vi.waitFor(() => expect(screen.queryByRole('heading', { name: '编辑用户' })).toBeNull())
+    expect(apiMock.users).toHaveBeenCalledTimes(4)
   })
 })

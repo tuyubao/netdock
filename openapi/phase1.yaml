@@ -1857,6 +1857,11 @@ paths:
       summary: Suspend a user
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses: { "202": { description: Accepted } }
+  /api/v2/users/{id}/inbounds:
+    put:
+      summary: Replace a user's desired inbound bindings on one node
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "202": { description: Accepted } }
   /api/v2/users/{id}/resume:
     post:
       summary: Resume a user
