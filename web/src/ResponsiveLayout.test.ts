@@ -9,4 +9,10 @@ describe('responsive page layout', () => {
   test('does not cap the personal portal width on wide screens', () => {
     expect(styles).not.toMatch(/\.portal-page\s*\{[^}]*max-width\s*:/)
   })
+
+  test('hides scrollbar chrome without disabling scrolling', () => {
+    expect(styles).not.toContain('scrollbar-width:thin')
+    expect(styles).not.toMatch(/html\s*\{[^}]*overflow\s*:\s*hidden/)
+    expect(styles).toContain('scrollbar-width:none')
+  })
 })

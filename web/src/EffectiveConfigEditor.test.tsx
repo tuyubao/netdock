@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, test, vi } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { Config } from './App'
 
 const apiMock = vi.hoisted(() => ({
@@ -19,14 +19,18 @@ vi.mock('./api', async () => {
   return { ...actual, api: { ...actual.api, ...apiMock } }
 })
 
-describe('full configuration editor', () => {
-  test('keeps managed sections read-only and waits for save and apply', async () => {
+describe('full configuration view', () => {
+  beforeEach(() => apiMock.effectiveConfig.mockClear())
+
+  test('shows one read-only canonical document and refreshes it', async () => {
     render(<Config locale="zh-CN" node="node-1" role="OWNER" agentManaged={false} fail={vi.fn()} />)
-    const editor = await screen.findByLabelText('可编辑配置')
-    expect(screen.getByLabelText('完整配置只读预览').textContent).toContain('managed')
-    fireEvent.change(editor, { target: { value: '{"log":{"loglevel":"info"}}' } })
-    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
-    await waitFor(() => expect(apiMock.applyEffectiveConfig).toHaveBeenCalledWith('node-1', { log: { loglevel: 'info' } }, 'desired-1', 'applied-1'))
-    await screen.findByText('配置已应用，Xray 健康检查通过。')
+    expect((await screen.findAllByLabelText('完整配置只读预览'))).toHaveLength(1)
+    const preview = screen.getByLabelText('完整配置只读预览')
+    expect(preview.textContent).toContain('managed')
+    expect(preview.getAttribute('tabindex')).toBe('0')
+    expect(screen.queryByLabelText('可编辑配置')).toBeNull()
+    expect(screen.queryByRole('button', { name: '保存并应用' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(apiMock.effectiveConfig).toHaveBeenCalledTimes(2))
   })
 })
