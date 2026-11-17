@@ -355,7 +355,7 @@ func (a *App) composeStep(ctx context.Context) error {
 	}
 	a.effective, err = config.NewEffectiveService(config.EffectiveServiceConfig{
 		DB: a.db, Keyring: keyring, Renderer: renderer,
-		Desired: effectiveDesiredProvider{users: a.users},
+		Desired: effectiveDesiredProvider{users: a.users, portable: a.controlMode},
 	})
 	if err != nil {
 		return err
@@ -616,13 +616,17 @@ func (a *App) composeStep(ctx context.Context) error {
 	return nil
 }
 
-type effectiveDesiredProvider struct{ users *user.Repository }
+type effectiveDesiredProvider struct {
+	users    *user.Repository
+	portable bool
+}
 
 func (p effectiveDesiredProvider) Desired(ctx context.Context, nodeID string) (config.DesiredState, error) {
 	snapshot, err := p.users.SnapshotDesired(ctx, nodeID)
 	if err != nil {
 		return config.DesiredState{}, err
 	}
+	snapshot.Config.Portable = p.portable
 	return config.DesiredState{Generation: snapshot.Generation, Config: snapshot.Config}, nil
 }
 
