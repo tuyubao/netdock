@@ -29,4 +29,9 @@ describe('responsive page layout', () => {
     expect(styles).toContain('.modal .data-table tbody tr:last-child .row-action-menu{top:auto;bottom:42px}')
     expect(styles).toContain('.portal-section>.section-title{padding:0 0 14px;border-bottom:0}')
   })
+
+  test('removes outer portal section frames and keeps compact client cards', () => {
+    expect(styles).toContain('.portal-page>.portal-section{border:0;padding:0;border-radius:0}')
+    expect(styles).toContain('.client-card{max-width:480px')
+  })
 })

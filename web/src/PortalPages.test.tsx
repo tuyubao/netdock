@@ -17,7 +17,7 @@ vi.mock('./api', async () => {
 describe('PortalPage', () => {
   afterEach(() => { cleanup(); vi.clearAllMocks() })
 
-  test('client download cards navigate directly to the configured external URL', async () => {
+  test('client download cards expose a dedicated download button', async () => {
     apiMock.portal.mockResolvedValue({
       user: { id: 'user-1', username: 'alice', display_name: 'Alice', role: 'USER', status: 'ACTIVE', must_change_password: false },
       traffic: { uplink_bytes: 0, downlink_bytes: 0, used_bytes: 0 },
@@ -28,9 +28,11 @@ describe('PortalPage', () => {
 
     render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
 
-    const link = await screen.findByRole('link', { name: /Surge/ })
+    expect(await screen.findByText('Surge')).toBeTruthy()
+    const link = screen.getByRole('link', { name: '下载 Surge' })
     expect(link.getAttribute('href')).toBe('https://dl.nssurge.com/mac/v6/Surge-latest.zip')
     expect(link.getAttribute('target')).toBeNull()
+    expect(link.classList.contains('table-button')).toBe(true)
   })
 
   test('shows immediate progress and prevents duplicate subscription creation', async () => {
