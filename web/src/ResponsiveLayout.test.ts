@@ -24,4 +24,9 @@ describe('responsive page layout', () => {
   test('uses the shared table shell instead of a custom subscription grid', () => {
     expect(styles).not.toContain('.subscription-table>div{grid-template-columns')
   })
+
+  test('opens the last modal table action menu upward and removes the portal title divider', () => {
+    expect(styles).toContain('.modal .data-table tbody tr:last-child .row-action-menu{top:auto;bottom:42px}')
+    expect(styles).toContain('.portal-section>.section-title{padding:0 0 14px;border-bottom:0}')
+  })
 })

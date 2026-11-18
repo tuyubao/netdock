@@ -157,4 +157,25 @@ describe('portal content administration', () => {
     await waitFor(() => expect(apiMock.createAnnouncement).toHaveBeenCalledWith({ title: '维护通知', body: '今晚升级', enabled: true }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
+
+  test('renders announcements in the shared data table', async () => {
+    apiMock.announcements.mockResolvedValue({ announcements: [{ id: 'notice-1', title: '维护通知', body: '今晚升级', enabled: true, created_at_ms: Date.UTC(2026, 10, 18), updated_at_ms: Date.UTC(2026, 10, 18) }] })
+    render(<AnnouncementAdminPage locale="zh-CN" fail={vi.fn()} />)
+    expect(await screen.findByRole('table')).toBeTruthy()
+    expect(screen.getByText('标题')).toBeTruthy()
+    expect(screen.getByText('内容')).toBeTruthy()
+    expect(screen.getByText('发布时间')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '操作 notice-1' })).toBeTruthy()
+  })
+
+  test('renders client downloads in the shared data table', async () => {
+    apiMock.clientDownloads.mockResolvedValue({ clients: [{ id: 'client-1', name: 'Surge', platform: 'macOS', url: 'https://example.com/surge.zip', subscription_format: 'surge', enabled: true, sort_order: 0, created_at_ms: 1, updated_at_ms: 1 }] })
+    render(<ClientDownloadAdminPage locale="zh-CN" fail={vi.fn()} />)
+    expect(await screen.findByRole('table')).toBeTruthy()
+    expect(screen.getByText('名称')).toBeTruthy()
+    expect(screen.getByText('平台')).toBeTruthy()
+    expect(screen.getByText('下载地址')).toBeTruthy()
+    expect(screen.getByText('订阅格式')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '操作 client-1' })).toBeTruthy()
+  })
 })
