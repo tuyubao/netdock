@@ -2,6 +2,9 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { Config } from './App'
+import { readFileSync } from 'node:fs'
+
+const styles = readFileSync('src/styles.css', 'utf8')
 
 const apiMock = vi.hoisted(() => ({
   effectiveConfig: vi.fn(async () => ({
@@ -28,6 +31,7 @@ describe('full configuration view', () => {
     const preview = screen.getByLabelText('完整配置只读预览')
     expect(preview.textContent).toContain('managed')
     expect(preview.getAttribute('tabindex')).toBe('0')
+    expect(styles).toMatch(/\.json-editor\.readonly\s*\{[^}]*height:calc\(100vh - 220px\)[^}]*resize:none/)
     expect(screen.queryByLabelText('可编辑配置')).toBeNull()
     expect(screen.queryByRole('button', { name: '保存并应用' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '刷新' }))

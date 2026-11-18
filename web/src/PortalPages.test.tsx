@@ -6,7 +6,7 @@ import { AnnouncementAdminPage, ClientDownloadAdminPage, PortalPage } from './Po
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
   portal: vi.fn(), portalSubscriptions: vi.fn(), createPortalSubscription: vi.fn(), rotatePortalSubscription: vi.fn(),
   announcements: vi.fn(), createAnnouncement: vi.fn(), deleteAnnouncement: vi.fn(),
-  clientDownloads: vi.fn(), createClientDownload: vi.fn(), deleteClientDownload: vi.fn(),
+  updateAnnouncement: vi.fn(), clientDownloads: vi.fn(), createClientDownload: vi.fn(), updateClientDownload: vi.fn(), deleteClientDownload: vi.fn(),
 } }))
 
 vi.mock('./api', async () => {
@@ -168,6 +168,12 @@ describe('portal content administration', () => {
     expect(screen.getByText('内容')).toBeTruthy()
     expect(screen.getByText('发布时间')).toBeTruthy()
     expect(screen.getByRole('button', { name: '操作 notice-1' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '操作 notice-1' }))
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    expect((screen.getByPlaceholderText('标题') as HTMLInputElement).value).toBe('维护通知')
+    expect((screen.getByPlaceholderText('内容') as HTMLTextAreaElement).value).toBe('今晚升级')
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => expect(apiMock.updateAnnouncement).toHaveBeenCalledWith('notice-1', { title: '维护通知', body: '今晚升级', enabled: true }))
   })
 
   test('renders client downloads in the shared data table', async () => {
@@ -179,5 +185,11 @@ describe('portal content administration', () => {
     expect(screen.getByText('下载地址')).toBeTruthy()
     expect(screen.getByText('订阅格式')).toBeTruthy()
     expect(screen.getByRole('button', { name: '操作 client-1' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '操作 client-1' }))
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    expect((screen.getByPlaceholderText('名称') as HTMLInputElement).value).toBe('Surge')
+    expect((screen.getByPlaceholderText('https://') as HTMLInputElement).value).toBe('https://example.com/surge.zip')
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => expect(apiMock.updateClientDownload).toHaveBeenCalledWith('client-1', { name: 'Surge', platform: 'macOS', url: 'https://example.com/surge.zip', subscription_format: 'surge', enabled: true, sort_order: 0 }))
   })
 })
