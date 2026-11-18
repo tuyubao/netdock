@@ -236,6 +236,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	}
 	protected.GET("/nodes", s.listNodes)
 	protected.GET("/subscriptions", s.listSubscriptions)
+	protected.GET("/subscriptions/:id/url", s.subscriptionURL)
 	protected.GET("/subscription-config", s.getSubscriptionConfig)
 	protected.PUT("/subscription-config", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.updateSubscriptionConfig)
 	protected.POST("/subscription-config/validate", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.validateSubscriptionConfig)

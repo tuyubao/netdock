@@ -20,4 +20,8 @@ describe('responsive page layout', () => {
     expect(styles).toMatch(/\.inbound-picker>label\s*\{[^}]*flex-direction:row/)
     expect(styles).toMatch(/\.inbound-picker input\s*\{[^}]*flex:\s*0 0 auto/)
   })
+
+  test('uses the shared table shell instead of a custom subscription grid', () => {
+    expect(styles).not.toContain('.subscription-table>div{grid-template-columns')
+  })
 })

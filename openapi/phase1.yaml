@@ -532,6 +532,26 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SubscriptionCreated" }
         "404": { description: NOT_FOUND (unknown, revoked or expired) }
+  /api/v1/subscriptions/{id}/url:
+    get:
+      summary: Recover a masked subscription URL for copying (OWNER/ADMIN)
+      description: Decrypts the stored token only for an authenticated operator; list responses remain redacted.
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Recoverable subscription URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, url_complete]
+                properties:
+                  url: { type: string }
+                  url_complete: { type: boolean }
+        "404": { description: NOT_FOUND }
+        "503": { description: Token predates recoverable encrypted storage }
   /api/v1/subscriptions/{id}/preview:
     get:
       summary: Render a subscription without its plaintext token (OWNER/ADMIN)

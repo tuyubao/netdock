@@ -187,6 +187,7 @@ export const api = {
   remoteDeployments: (nodeID: string) => request<{ deployments: Deployment[] }>(`/api/v2/nodes/${encodeURIComponent(nodeID)}/deployments`),
   updateNode: (id: string, advertisedHost: string) => request<Node>(`/api/v1/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ advertised_host: advertisedHost }) }),
   subscriptions: (userID: string) => request<{ subscriptions: SubscriptionToken[] }>(`/api/v1/subscriptions?user_id=${encodeURIComponent(userID)}`),
+  subscriptionURL: (id: string) => request<{url:string;url_complete:boolean}>(`/api/v1/subscriptions/${encodeURIComponent(id)}/url`),
   subscriptionConfig: () => request<SubscriptionConfig>('/api/v1/subscription-config'),
   updateSubscriptionConfig: (value: unknown) => request<SubscriptionConfig>('/api/v1/subscription-config', { method: 'PUT', body: JSON.stringify(value) }),
   validateSubscriptionConfig: (value: unknown) => request<{ valid:boolean;errors:SubscriptionFieldError[];config:SubscriptionConfig }>('/api/v1/subscription-config/validate', { method: 'POST', body: JSON.stringify(value) }),

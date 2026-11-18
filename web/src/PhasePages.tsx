@@ -832,8 +832,6 @@ function SubscriptionModal({ locale, user, close, fail }: { locale: Locale; user
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
-  const [preview, setPreview] = useState<{ id: string; format: string; text: string; warnings: number } | null>(null)
-  const [previewFormat, setPreviewFormat] = useState('links')
   const load = useCallback(() => {
     setLoading(true); setError('')
     api.subscriptions(user.id).then((result) => setTokens(result.subscriptions))
@@ -850,22 +848,16 @@ function SubscriptionModal({ locale, user, close, fail }: { locale: Locale; user
       setLabel(''); setExpires(''); await load()
     } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
   }
-  async function rotate(token: SubscriptionToken) {
-    if (!window.confirm(say(locale, '轮换后旧订阅地址立即失效，确定继续？', 'Rotating invalidates the old subscription URL immediately. Continue?'))) return
-    setBusy(token.id); setError('')
-    try { setCreated(await api.rotateSubscription(token.id)); await load() } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
-  }
-  async function revoke(token: SubscriptionToken) {
-    if (!window.confirm(say(locale, '撤销后该订阅地址立即失效，确定继续？', 'Revoking invalidates this subscription URL immediately. Continue?'))) return
+  async function remove(token: SubscriptionToken) {
+    if (!window.confirm(say(locale, '删除后该订阅地址立即失效，确定继续？', 'Deleting immediately invalidates this subscription URL. Continue?'))) return
     setBusy(token.id); setError('')
     try { await api.revokeSubscription(token.id); await load() } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
   }
-  async function showPreview(token: SubscriptionToken) {
-    setBusy('preview-' + token.id); setError('')
-    try {
-      const result = await api.previewSubscription(token.id, previewFormat)
-      setPreview({ id: token.id, format: previewFormat, text: result.text, warnings: result.warnings })
-    } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy('') }
+  async function copyToken(token: SubscriptionToken) {
+    setBusy(token.id); setError('')
+    try { const result = await api.subscriptionURL(token.id); await copy(result.url) }
+    catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) }
+    finally { setBusy('') }
   }
   async function copy(value: string) {
     try { await navigator.clipboard.writeText(value) } catch { fail(say(locale, '无法写入剪贴板，请手动复制。', 'Clipboard access failed; copy manually.')) }
@@ -890,9 +882,8 @@ function SubscriptionModal({ locale, user, close, fail }: { locale: Locale; user
         <button className="table-button" onClick={load} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />{say(locale, '刷新', 'Refresh')}</button>
       </div>
       <DataTable rows={tokens} rowKey={(token) => token.id} loading={loading} searchValue={(token) => `${token.label ?? ''} ${token.id} ${status(token)}`} searchPlaceholder={say(locale, '搜索订阅 token', 'Search subscription tokens')} empty={say(locale, '暂无订阅 token。', 'No subscription token yet.')} labels={tableLabels(locale)} actions={[
-        { label: say(locale, '轮换', 'Rotate'), disabled: (token) => !!busy || status(token) !== 'ACTIVE', onClick: (token) => { void rotate(token) } },
-        { label: say(locale, '预览', 'Preview'), disabled: (token) => !!busy || status(token) !== 'ACTIVE', onClick: (token) => { void showPreview(token) } },
-        { label: say(locale, '撤销', 'Revoke'), danger: true, disabled: (token) => !!busy || status(token) !== 'ACTIVE', onClick: (token) => { void revoke(token) } },
+        { label: say(locale, '复制', 'Copy'), disabled: (token) => !!busy || status(token) !== 'ACTIVE', onClick: (token) => { void copyToken(token) } },
+        { label: say(locale, '删除', 'Delete'), danger: true, disabled: (token) => !!busy || status(token) !== 'ACTIVE', onClick: (token) => { void remove(token) } },
       ]} columns={[
         { id: 'label', label: say(locale, '标签', 'Label'), width: 240, hideable: false, sortValue: (token) => token.label ?? '', render: (token) => <strong>{token.label || '—'}</strong> },
         { id: 'status', label: say(locale, '状态', 'Status'), width: 140, sortValue: (token) => status(token), render: (token) => <Badge value={status(token)} /> },
@@ -900,11 +891,6 @@ function SubscriptionModal({ locale, user, close, fail }: { locale: Locale; user
         { id: 'expires', label: say(locale, '到期', 'Expires'), width: 200, sortValue: (token) => token.expires_at_ms ?? 0, render: (token) => token.expires_at_ms ? new Date(token.expires_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en') : '—' },
         { id: 'used', label: say(locale, '最近使用', 'Last used'), width: 200, sortValue: (token) => token.last_used_at_ms ?? 0, render: (token) => token.last_used_at_ms ? new Date(token.last_used_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en') : '—' },
       ]} />
-      <div className="preview-controls">
-        <label>{say(locale, '预览格式', 'Preview format')}<select value={previewFormat} onChange={(event) => setPreviewFormat(event.target.value)}><option value="links">links</option><option value="netdock">netdock</option><option value="singbox">singbox</option><option value="clash">clash</option></select></label>
-        {preview && <span>{say(locale, `预览：${preview.format} · 警告 ${preview.warnings}`, `Preview: ${preview.format} · ${preview.warnings} warnings`)}</span>}
-      </div>
-      {preview && <pre className="subscription-preview">{preview.text || say(locale, '（空订阅：缺少已发布的公网端点或用户不可用）', '(empty: no published endpoint or inactive user)')}</pre>}
     </div>
     <footer><button type="button" onClick={close}>{say(locale, '关闭', 'Close')}</button></footer>
   </div></div>

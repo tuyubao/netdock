@@ -108,6 +108,10 @@ func TestSubscriptionLifecycleAndPublicFormats(t *testing.T) {
 	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), created.Token) {
 		t.Fatalf("list status=%d body=%s", list.Code, list.Body.String())
 	}
+	reveal := e.do(t, http.MethodGet, "/api/v1/subscriptions/"+created.Subscription.ID+"/url", nil, login.cookie, "")
+	if reveal.Code != http.StatusOK || !strings.Contains(reveal.Body.String(), created.Token) {
+		t.Fatalf("reveal status=%d body=%s", reveal.Code, reveal.Body.String())
+	}
 
 	for _, format := range []string{"links", "netdock", "singbox", "clash", "surge"} {
 		public := e.do(t, http.MethodGet,
@@ -169,6 +173,10 @@ func TestSubscriptionLifecycleAndPublicFormats(t *testing.T) {
 	if response := e.do(t, http.MethodDelete,
 		"/api/v1/subscriptions/"+rotatedBody.Subscription.ID, nil, login.cookie, login.csrf); response.Code != http.StatusNoContent {
 		t.Fatalf("revoke status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if response := e.do(t, http.MethodGet,
+		"/api/v1/subscriptions/"+rotatedBody.Subscription.ID+"/url", nil, login.cookie, ""); response.Code != http.StatusNotFound {
+		t.Fatalf("revoked reveal status = %d, body = %s", response.Code, response.Body.String())
 	}
 	revoked := e.do(t, http.MethodGet,
 		"/api/v1/subscriptions/public/"+rotatedBody.Token, nil, nil, "")

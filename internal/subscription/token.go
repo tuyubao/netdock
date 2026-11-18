@@ -225,6 +225,32 @@ func (s *TokenService) Current(ctx context.Context, userID, actorID string) (*To
 	return nil, "", core.NewError(core.ErrUnavailable, op, "current token changed concurrently")
 }
 
+// Recover returns the encrypted plaintext for one token so an authorized
+// operator can copy its masked subscription URL. Legacy rows without
+// recoverable ciphertext remain unavailable instead of being rotated.
+func (s *TokenService) Recover(ctx context.Context, tokenID string) (string, error) {
+	const op = "subscription.TokenService.Recover"
+	var ciphertext, nonce []byte
+	var keyVersion sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT token_ciphertext,token_nonce,token_key_version
+		FROM subscription_tokens WHERE id=? AND revoked_at_ms IS NULL
+		AND (expires_at_ms IS NULL OR expires_at_ms>?)`, strings.TrimSpace(tokenID), s.now().UnixMilli()).Scan(&ciphertext, &nonce, &keyVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrTokenNotFound
+	}
+	if err != nil {
+		return "", core.NewErrorf(core.ErrUnavailable, op, "read token: %v", err)
+	}
+	if len(ciphertext) == 0 || len(nonce) == 0 || !keyVersion.Valid || int(keyVersion.Int64) != s.cipher.KeyVersion() {
+		return "", core.NewError(core.ErrUnavailable, op, "token is not recoverable")
+	}
+	plaintext, err := s.cipher.Open(ciphertext, nonce, tokenAAD(strings.TrimSpace(tokenID)))
+	if err != nil {
+		return "", core.NewError(core.ErrUnavailable, op, "decrypt token")
+	}
+	return string(plaintext), nil
+}
+
 // Revoke invalidates a token. Revoking an already revoked token is a no-op.
 func (s *TokenService) Revoke(ctx context.Context, tokenID string) error {
 	const op = "subscription.TokenService.Revoke"

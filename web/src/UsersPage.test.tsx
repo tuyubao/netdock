@@ -7,6 +7,7 @@ const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = n
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
   users: vi.fn(), inbounds: vi.fn(), policies: vi.fn(),
   updateUserAccount: vi.fn(), updatePolicy: vi.fn(), replaceUserInbounds: vi.fn(),
+  subscriptions: vi.fn(), subscriptionURL: vi.fn(), revokeSubscription: vi.fn(),
 } }))
 
 vi.mock('./api', async () => {
@@ -98,5 +99,27 @@ describe('UsersPage progressive loading', () => {
     await vi.waitFor(() => expect(apiMock.replaceUserInbounds).toHaveBeenCalledWith('owner-1', 'node-1', ['inbound-2']))
     await vi.waitFor(() => expect(screen.queryByRole('heading', { name: '编辑用户' })).toBeNull())
     expect(apiMock.users).toHaveBeenCalledTimes(4)
+  })
+
+  test('manages subscriptions with copy and delete actions only', async () => {
+    apiMock.users.mockResolvedValue({ runtime_available: true, readiness_reason: '', users: [{
+      id: 'user-1', username: 'alice', display_name: 'Alice', role: 'USER', status: 'ACTIVE', credentials: [],
+    }] })
+    apiMock.inbounds.mockResolvedValue({ inbounds: [] })
+    apiMock.policies.mockResolvedValue({ policies: [] })
+    apiMock.subscriptions.mockResolvedValue({ subscriptions: [{ id: 'token-1', user_id: 'user-1', label: 'phone', created_at_ms: 1 }] })
+    apiMock.subscriptionURL.mockResolvedValue({ url: 'https://panel.example/api/v1/subscriptions/public/secret' })
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => undefined) } })
+
+    render(<UsersPage locale="zh-CN" node="node-1" role="OWNER" fail={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: '操作 user-1' }))
+    fireEvent.click(screen.getByRole('button', { name: '订阅' }))
+    await screen.findByText('phone')
+    fireEvent.click(screen.getByRole('button', { name: '操作 token-1' }))
+    expect(screen.getByRole('button', { name: '复制' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '删除' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '轮换' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '预览' })).toBeNull()
+    expect(screen.queryByText('预览格式')).toBeNull()
   })
 })

@@ -137,6 +137,16 @@ func (s *Service) List(ctx context.Context, userID string) ([]Token, error) {
 	return s.tokens.List(ctx, userID)
 }
 
+// URL returns the recoverable base subscription URL for an authorized operator.
+func (s *Service) URL(ctx context.Context, tokenID string) (string, bool, error) {
+	plaintext, err := s.tokens.Recover(ctx, tokenID)
+	if err != nil {
+		return "", false, err
+	}
+	link, complete := s.tokenURL(plaintext)
+	return link, complete, nil
+}
+
 // Current returns the authenticated owner's current token metadata and format URLs.
 func (s *Service) Current(ctx context.Context, userID, actorID string) (*OwnerCurrent, error) {
 	token, plaintext, err := s.tokens.Current(ctx, userID, actorID)

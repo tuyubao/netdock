@@ -56,6 +56,15 @@ func (s *server) listSubscriptions(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"subscriptions": out})
 }
 
+func (s *server) subscriptionURL(c *gin.Context) {
+	url, complete, err := s.cfg.Subscriptions.URL(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		mapError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"url": url, "url_complete": complete})
+}
+
 // subscriptionCreateRequest is the only accepted creation body.
 type subscriptionCreateRequest struct {
 	UserID      string `json:"user_id"`

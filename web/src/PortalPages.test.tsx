@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { PortalPage } from './PortalPages'
+import { AnnouncementAdminPage, ClientDownloadAdminPage, PortalPage } from './PortalPages'
 
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
   portal: vi.fn(), portalSubscriptions: vi.fn(), createPortalSubscription: vi.fn(), rotatePortalSubscription: vi.fn(),
+  announcements: vi.fn(), createAnnouncement: vi.fn(), deleteAnnouncement: vi.fn(),
+  clientDownloads: vi.fn(), createClientDownload: vi.fn(), deleteClientDownload: vi.fn(),
 } }))
 
 vi.mock('./api', async () => {
@@ -61,6 +63,8 @@ describe('PortalPage', () => {
 
     render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
 
+    expect((await screen.findByRole('table')).classList.contains('data-table')).toBe(true)
+    expect(screen.getByRole('table').closest('.data-table-shell')).toBeTruthy()
     expect(await screen.findAllByText('2026/11/17')).toHaveLength(2)
     expect(screen.queryByText(/panel\.example/)).toBeNull()
     const copies = screen.getAllByRole('button', { name: '复制' })
@@ -90,5 +94,67 @@ describe('PortalPage', () => {
     const copies = screen.getAllByRole('button', { name: '复制' })
     fireEvent.click(copies[0])
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('http://localhost:3000/api/v1/subscriptions/public/new%20secret?format=clash'))
+  })
+})
+
+describe('portal content administration', () => {
+  afterEach(() => { cleanup(); vi.clearAllMocks() })
+
+  test('adds a client download from a modal and closes it after success', async () => {
+    apiMock.clientDownloads.mockResolvedValue({ clients: [] })
+    apiMock.createClientDownload.mockResolvedValue({})
+    render(<ClientDownloadAdminPage locale="zh-CN" fail={vi.fn()} />)
+
+    expect(screen.queryByPlaceholderText('名称')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    fireEvent.change(screen.getByPlaceholderText('名称'), { target: { value: 'Surge' } })
+    fireEvent.change(screen.getByPlaceholderText('平台'), { target: { value: 'macOS' } })
+    fireEvent.change(screen.getByPlaceholderText('https://'), { target: { value: 'https://example.com/surge.zip' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认添加' }))
+
+    await waitFor(() => expect(apiMock.createClientDownload).toHaveBeenCalledWith({ name: 'Surge', platform: 'macOS', url: 'https://example.com/surge.zip', subscription_format: 'clash', enabled: true, sort_order: 0 }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
+  test('keeps the client modal and draft after creation fails', async () => {
+    apiMock.clientDownloads.mockResolvedValue({ clients: [] })
+    apiMock.createClientDownload.mockRejectedValue(new Error('create failed'))
+    render(<ClientDownloadAdminPage locale="zh-CN" fail={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    fireEvent.change(screen.getByPlaceholderText('名称'), { target: { value: 'Surge' } })
+    fireEvent.change(screen.getByPlaceholderText('平台'), { target: { value: 'macOS' } })
+    fireEvent.change(screen.getByPlaceholderText('https://'), { target: { value: 'https://example.com/surge.zip' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认添加' }))
+    await waitFor(() => expect(apiMock.createClientDownload).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect((screen.getByPlaceholderText('名称') as HTMLInputElement).value).toBe('Surge')
+  })
+
+  test('closes after create succeeds even when the following refresh fails', async () => {
+    apiMock.clientDownloads.mockResolvedValueOnce({ clients: [] }).mockRejectedValueOnce(new Error('refresh failed'))
+    apiMock.createClientDownload.mockResolvedValue({})
+    render(<ClientDownloadAdminPage locale="zh-CN" fail={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    fireEvent.change(screen.getByPlaceholderText('名称'), { target: { value: 'Surge' } })
+    fireEvent.change(screen.getByPlaceholderText('平台'), { target: { value: 'macOS' } })
+    fireEvent.change(screen.getByPlaceholderText('https://'), { target: { value: 'https://example.com/surge.zip' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认添加' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(apiMock.createClientDownload).toHaveBeenCalledTimes(1)
+  })
+
+  test('publishes an announcement from a modal and closes it after success', async () => {
+    apiMock.announcements.mockResolvedValue({ announcements: [] })
+    apiMock.createAnnouncement.mockResolvedValue({})
+    render(<AnnouncementAdminPage locale="zh-CN" fail={vi.fn()} />)
+
+    expect(screen.queryByPlaceholderText('标题')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '发布' }))
+    fireEvent.change(screen.getByPlaceholderText('标题'), { target: { value: '维护通知' } })
+    fireEvent.change(screen.getByPlaceholderText('内容'), { target: { value: '今晚升级' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认发布' }))
+
+    await waitFor(() => expect(apiMock.createAnnouncement).toHaveBeenCalledWith({ title: '维护通知', body: '今晚升级', enabled: true }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
 })
