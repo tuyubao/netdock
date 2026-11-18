@@ -20,6 +20,12 @@ func waitFor(t *testing.T, condition func() bool) {
 	t.Fatal("condition was not met before the deadline")
 }
 
+func TestRemoteUserApplyLoopsAreInteractive(t *testing.T) {
+	if remoteControlLoopInterval > 250*time.Millisecond {
+		t.Fatalf("remoteControlLoopInterval = %s, want at most 250ms", remoteControlLoopInterval)
+	}
+}
+
 func TestSupervisorRestartsAPanickingWorker(t *testing.T) {
 	state := NewStartupState()
 	state.SetStartupComplete(true)

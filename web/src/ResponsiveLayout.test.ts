@@ -15,4 +15,9 @@ describe('responsive page layout', () => {
     expect(styles).not.toMatch(/html\s*\{[^}]*overflow\s*:\s*hidden/)
     expect(styles).toContain('scrollbar-width:none')
   })
+
+  test('keeps inbound checkbox choices on one compact row', () => {
+    expect(styles).toMatch(/\.inbound-picker>label\s*\{[^}]*flex-direction:row/)
+    expect(styles).toMatch(/\.inbound-picker input\s*\{[^}]*flex:\s*0 0 auto/)
+  })
 })

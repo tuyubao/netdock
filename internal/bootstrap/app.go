@@ -53,6 +53,10 @@ const (
 	sessionCleanupInterval = time.Hour
 	policyLoopInterval     = 30 * time.Second
 	monitorLoopInterval    = 15 * time.Second
+	// Remote user changes cross two control-plane loops: dispatch and result
+	// convergence. Keep both interactive so a confirmed save does not inherit
+	// several seconds of scheduler latency.
+	remoteControlLoopInterval = 250 * time.Millisecond
 )
 
 // App owns process composition and lifecycle: database, keys, authentication,
@@ -742,7 +746,7 @@ func (a *App) buildSupervisor() *Supervisor {
 		workers = append(workers, Worker{
 			Name: "remote_result_worker",
 			Run: func(ctx context.Context) error {
-				return every(ctx, 2*time.Second, func(ctx context.Context) {
+				return every(ctx, remoteControlLoopInterval, func(ctx context.Context) {
 					if err := a.resultWorker.RunOnce(ctx); err != nil {
 						a.logger.Warn("remote result worker error", slog.String("error", err.Error()))
 					}
@@ -754,7 +758,7 @@ func (a *App) buildSupervisor() *Supervisor {
 		workers = append(workers, Worker{
 			Name: "remote_user_sync",
 			Run: func(ctx context.Context) error {
-				return every(ctx, 2*time.Second, func(ctx context.Context) {
+				return every(ctx, remoteControlLoopInterval, func(ctx context.Context) {
 					if err := a.remote.SyncUsersOnce(ctx); err != nil {
 						a.logger.Warn("remote user sync error", slog.String("error", err.Error()))
 					}
