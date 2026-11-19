@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowDown, ArrowUp, Check, Eye, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, Code2, FileSliders, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
 import { api, APIError } from './api'
 import { errorText, say } from './i18n'
-import type { Admin, Locale, SubscriptionConfig, SubscriptionFieldError, SubscriptionRoutingRule } from './types'
+import type { Admin, Locale, SubscriptionConfig, SubscriptionFieldError, SubscriptionRoutingRule, SubscriptionSourceError } from './types'
 
 type Props = { locale: Locale; role: Admin['role']; fail: (message: string) => void }
 type RuleDraft = Omit<SubscriptionRoutingRule, 'id'|'position'>
+type ClientKey = SubscriptionConfig['client_cards'][number]['client']
+type SourceFormat = 'clash'|'surge'
 
 const clientNames: Record<string,string> = { clash: 'Clash / Mihomo', surge: 'Surge', links: 'Links', singbox: 'sing-box', netdock: 'NetDock JSON' }
 
@@ -14,8 +16,12 @@ export function SubscriptionConfigPage({ locale, role, fail }: Props) {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [problems, setProblems] = useState<SubscriptionFieldError[]>([])
-  const [preview, setPreview] = useState('')
-  const [previewFormat, setPreviewFormat] = useState<'clash'|'surge'>('clash')
+  const [selectedClient, setSelectedClient] = useState<ClientKey>('clash')
+  const [editorMode, setEditorMode] = useState<'form'|'source'>('form')
+  const [sourceDrafts, setSourceDrafts] = useState<Partial<Record<SourceFormat,string>>>({})
+  const [sourceDirty, setSourceDirty] = useState<Partial<Record<SourceFormat,boolean>>>({})
+  const [sourceErrors, setSourceErrors] = useState<SubscriptionSourceError[]>([])
+  const [sourceLoading, setSourceLoading] = useState(false)
   const [conflict, setConflict] = useState(false)
   const [ruleDraft, setRuleDraft] = useState<RuleDraft | null>(null)
   const [ruleSearch, setRuleSearch] = useState('')
@@ -58,10 +64,36 @@ export function SubscriptionConfigPage({ locale, role, fail }: Props) {
     try { const result = await api.validateSubscriptionConfig(payload); setProblems(result.errors) }
     catch (error) { fail(errorText(locale, error)) }
   }
-  async function showPreview(format: 'clash'|'surge') {
-    if (!payload) return
-    try { const result = await api.previewSubscriptionConfig(payload, format); setPreviewFormat(format); setPreview(result.text) }
-    catch (error) { fail(errorText(locale, error)) }
+  function leaveSourceAllowed() {
+    if (editorMode !== 'source' || !sourceDirty[selectedClient as SourceFormat]) return true
+    return window.confirm(say(locale, '源码有尚未同步到表单的修改，确定离开吗？', 'The source has unapplied changes. Leave anyway?'))
+  }
+  function selectClient(client: ClientKey) {
+    if (client === selectedClient || !leaveSourceAllowed()) return
+    setSelectedClient(client); setEditorMode('form'); setSourceErrors([])
+  }
+  async function openSource() {
+    if (!payload || (selectedClient !== 'clash' && selectedClient !== 'surge')) return
+    const format = selectedClient as SourceFormat
+    if (sourceDrafts[format] !== undefined) { setEditorMode('source'); return }
+    setSourceLoading(true); setSourceErrors([])
+    try {
+      const result = await api.renderSubscriptionSource(payload, format)
+      setSourceDrafts((current) => ({ ...current, [format]: result.source }))
+      setSourceDirty((current) => ({ ...current, [format]: false }))
+      setEditorMode('source')
+    } catch (error) { fail(errorText(locale, error)) }
+    finally { setSourceLoading(false) }
+  }
+  async function applySource() {
+    if (!payload || (selectedClient !== 'clash' && selectedClient !== 'surge')) return
+    const format = selectedClient as SourceFormat
+    try {
+      const result = await api.parseSubscriptionSource(payload, sourceDrafts[format] ?? '', format)
+      if (!result.valid) { setSourceErrors(result.errors); return }
+      setConfig({ ...result.config, client_cards: result.config.client_cards ?? [], groups: result.config.groups ?? [], rules: result.config.rules ?? [] })
+      setSourceErrors([]); setSourceDirty((current) => ({ ...current, [format]: false }))
+    } catch (error) { fail(errorText(locale, error)) }
   }
   async function save() {
     if (!payload || saving) return
@@ -101,17 +133,21 @@ export function SubscriptionConfigPage({ locale, role, fail }: Props) {
     {conflict && <div className="inline-warning subscription-conflict"><span>{say(locale, '配置已被其他管理员更新，请重新加载。', 'Another administrator updated this configuration. Reload it.')}</span><button className="table-button" onClick={() => void load()}>{say(locale, '重新加载', 'Reload')}</button></div>}
     {problems.length > 0 && <div className="inline-warning"><strong>{say(locale, '配置未通过校验', 'Configuration validation failed')}</strong><ul>{problems.map((item) => <li key={`${item.path}-${item.code}`}><code>{item.path}</code> {item.message}</li>)}</ul></div>}
 
-    <section className="panel subscription-config-section"><div className="section-heading"><h2>{say(locale, '基础设置', 'General')}</h2></div><div className="subscription-settings-grid">
-      <label>{say(locale, '页面标题', 'Page title')}<input disabled={!editable} value={config.title} onChange={(e) => patch({ title: e.target.value })}/></label>
-      <label>{say(locale, 'Clash Mixed Port', 'Clash mixed port')}<input disabled={!editable} type="number" value={config.clash_mixed_port} onChange={(e) => patch({ clash_mixed_port: Number(e.target.value) })}/></label>
-      <label>{say(locale, 'Surge 日志级别', 'Surge log level')}<select disabled={!editable} value={config.surge_log_level} onChange={(e) => patch({ surge_log_level: e.target.value as SubscriptionConfig['surge_log_level'] })}>{['notify','info','verbose','warning'].map((v) => <option key={v}>{v}</option>)}</select></label>
-      <label>{say(locale, '最终策略', 'Final policy')}<select disabled={!editable} value={config.default_policy} onChange={(e) => patch({ default_policy: e.target.value })}><option value="DIRECT">DIRECT</option><option value="REJECT">REJECT</option>{config.groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select></label>
-      <label className="wide">{say(locale, '页面说明', 'Page description')}<textarea disabled={!editable} value={config.description} onChange={(e) => patch({ description: e.target.value })}/></label>
-    </div></section>
+    <section className="subscription-client-cards" aria-label={say(locale, '客户端入口', 'Client entries')}>
+      {config.client_cards.map((card, index) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
+        <button className="client-card-select" aria-label={`${say(locale, '选择', 'Select')} ${clientNames[card.client]}`} onClick={() => selectClient(card.client)}><strong>{clientNames[card.client]}</strong><span>{card.enabled ? say(locale, '已启用', 'Enabled') : say(locale, '未启用', 'Disabled')}</span></button>
+        <div className="client-card-controls"><label><input type="checkbox" disabled={!editable || (card.enabled && config.client_cards.filter((item) => item.enabled).length === 1)} checked={card.enabled} onChange={(e) => patch({ client_cards: config.client_cards.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item) })}/>{say(locale, '启用', 'Enable')}</label><button disabled={!editable || index === 0} aria-label={`${say(locale, '上移', 'Move up')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index - 1) })}><ArrowUp size={15}/></button><button disabled={!editable || index === config.client_cards.length - 1} aria-label={`${say(locale, '下移', 'Move down')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index + 1) })}><ArrowDown size={15}/></button></div>
+      </div>)}
+    </section>
 
-    <section className="panel subscription-config-section"><div className="section-heading"><div><h2>{say(locale, '客户端入口', 'Client entries')}</h2></div></div><div className="subscription-client-list">
-      {config.client_cards.map((card, index) => <div className="subscription-client-row" key={card.client}><label><input type="checkbox" disabled={!editable || (card.enabled && config.client_cards.filter((item) => item.enabled).length === 1)} checked={card.enabled} onChange={(e) => patch({ client_cards: config.client_cards.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item) })}/><strong>{clientNames[card.client]}</strong></label><div><button disabled={!editable || index === 0} aria-label={`${say(locale, '上移', 'Move up')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index - 1) })}><ArrowUp size={15}/></button><button disabled={!editable || index === config.client_cards.length - 1} aria-label={`${say(locale, '下移', 'Move down')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index + 1) })}><ArrowDown size={15}/></button></div></div>)}
-    </div></section>
+    <section className="panel subscription-config-section subscription-client-editor"><div className="section-heading"><div><h2>{clientNames[selectedClient]}</h2><p>{selectedClient === 'clash' || selectedClient === 'surge' ? say(locale, '表单和安全源码共用同一份配置', 'Form and protected source share one configuration') : say(locale, '此格式由系统根据公共配置自动生成', 'This format is generated from shared settings')}</p></div>{editable && (selectedClient === 'clash' || selectedClient === 'surge') && <div className="editor-mode-tabs"><button className={editorMode === 'form' ? 'table-button active' : 'table-button'} onClick={() => { if (leaveSourceAllowed()) setEditorMode('form') }}><FileSliders size={15}/>{say(locale, '表单编辑', 'Form')}</button><button className={editorMode === 'source' ? 'table-button active' : 'table-button'} disabled={sourceLoading} onClick={() => void openSource()}><Code2 size={15}/>{say(locale, '源码编辑', 'Source')}</button></div>}</div>
+      {(selectedClient === 'clash' || selectedClient === 'surge') && editorMode === 'form' ? <div className="subscription-settings-grid">
+        <label>{say(locale, '页面标题（公共）', 'Page title (shared)')}<input disabled={!editable} value={config.title} onChange={(e) => patch({ title: e.target.value })}/></label>
+        {selectedClient === 'clash' ? <label>{say(locale, 'Clash Mixed Port', 'Clash mixed port')}<input aria-label="Clash Mixed Port" disabled={!editable} type="number" value={config.clash_mixed_port} onChange={(e) => patch({ clash_mixed_port: Number(e.target.value) })}/></label> : <label>{say(locale, 'Surge 日志级别', 'Surge log level')}<select aria-label="Surge 日志级别" disabled={!editable} value={config.surge_log_level} onChange={(e) => patch({ surge_log_level: e.target.value as SubscriptionConfig['surge_log_level'] })}>{['notify','info','verbose','warning'].map((v) => <option key={v}>{v}</option>)}</select></label>}
+        <label>{say(locale, '最终策略（公共）', 'Final policy (shared)')}<select disabled={!editable} value={config.default_policy} onChange={(e) => patch({ default_policy: e.target.value })}><option value="DIRECT">DIRECT</option><option value="REJECT">REJECT</option>{config.groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select></label>
+        <label className="wide">{say(locale, '页面说明（公共）', 'Page description (shared)')}<textarea disabled={!editable} value={config.description} onChange={(e) => patch({ description: e.target.value })}/></label>
+      </div> : (selectedClient === 'clash' || selectedClient === 'surge') ? <div className="subscription-source-editor"><div className="protected-source-note">{say(locale, '节点、用户凭据和受管代理由 NetDock 生成，源码中不可修改。', 'Nodes, credentials, and managed proxies are generated by NetDock and cannot be edited here.')}</div><textarea aria-label={`${clientNames[selectedClient].split(' / ')[0]} ${say(locale, '配置源码', 'configuration source')}`} value={sourceDrafts[selectedClient] ?? ''} onChange={(e) => { setSourceDrafts((current) => ({ ...current, [selectedClient]: e.target.value })); setSourceDirty((current) => ({ ...current, [selectedClient]: true })) }}/>{sourceErrors.length > 0 && <div className="source-errors">{sourceErrors.map((item, index) => <div key={`${item.path}-${item.code}-${index}`}>{item.line ? `${say(locale, '第', 'Line ')} ${item.line} ${say(locale, '行', '')} · ` : ''}{item.path}: {item.message}</div>)}</div>}<div className="source-actions"><button className="primary" onClick={() => void applySource()}>{say(locale, '同步到表单', 'Apply to form')}</button></div></div> : <div className="generated-client-note"><Code2 size={28}/><strong>{say(locale, '系统生成格式', 'System-generated format')}</strong><span>{say(locale, '启用并保存后，订阅地址会按当前公共策略、规则和节点自动生成内容。', 'After enabling and saving, the subscription endpoint generates this format from shared policies, rules, and nodes.')}</span></div>}
+    </section>
 
     <section className="panel subscription-config-section"><div className="section-heading"><div><h2>{say(locale, '策略组', 'Policy groups')}</h2></div>{editable && <button className="table-button" onClick={addGroup}><Plus size={15}/>{say(locale, '新增策略组', 'Add group')}</button>}</div><div className="subscription-group-list">{config.groups.map((group, index) => <div className="subscription-group-row" key={group.id}>
       <label>{say(locale, '名称', 'Name')}<input aria-label={say(locale, '策略组名称', 'Policy group name')} disabled={!editable} value={group.name} onChange={(e) => patch({ groups: config.groups.map((item, i) => i === index ? { ...item, name: e.target.value } : item) })}/></label>
@@ -124,8 +160,6 @@ export function SubscriptionConfigPage({ locale, role, fail }: Props) {
     <section className="panel subscription-config-section"><div className="section-heading"><h2>{say(locale, '分流规则', 'Routing rules')} · {visibleRuleCount}/{config.rules.length}</h2><div className="header-actions"><input aria-label={say(locale, '搜索规则', 'Search rules')} placeholder={say(locale, '搜索规则', 'Search rules')} value={ruleSearch} onChange={(e) => setRuleSearch(e.target.value)}/>{editable && <button className="table-button" onClick={() => setRuleDraft({ enabled: true, type: 'domain_suffix', value: '', policy: config.default_policy, no_resolve: false })}><Plus size={15}/>{say(locale, '新增规则', 'Add rule')}</button>}</div></div>
       <div className="table-scroll"><table className="config-rules-table"><thead><tr><th>{say(locale, '启用', 'On')}</th><th>{say(locale, '类型', 'Type')}</th><th>{say(locale, '规则值', 'Value')}</th><th>{say(locale, '策略', 'Policy')}</th><th>no-resolve</th><th>{say(locale, '排序', 'Order')}</th><th></th></tr></thead><tbody>{config.rules.map((rule, index) => <tr key={rule.id}><td><input type="checkbox" disabled={!editable} checked={rule.enabled} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item) })}/></td><td><select disabled={!editable} value={rule.type} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, type: e.target.value as typeof item.type } : item) })}>{['domain','domain_suffix','domain_keyword','ip_cidr','ip_cidr6','geoip'].map((value) => <option key={value}>{value}</option>)}</select></td><td><input aria-label={`${say(locale, '规则值', 'Rule value')} ${index + 1}`} disabled={!editable} value={rule.value} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, value: e.target.value } : item) })}/></td><td><select disabled={!editable} value={rule.policy} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, policy: e.target.value } : item) })}><option value="DIRECT">DIRECT</option><option value="REJECT">REJECT</option>{config.groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select></td><td><input type="checkbox" disabled={!editable} checked={rule.no_resolve} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, no_resolve: e.target.checked } : item) })}/></td><td><button disabled={!editable || index === 0} aria-label={`${say(locale, '上移规则', 'Move rule up')} ${index + 1}`} onClick={() => patch({ rules: move(config.rules, index, index - 1) })}><ArrowUp size={14}/></button><button disabled={!editable || index === config.rules.length - 1} aria-label={`${say(locale, '下移规则', 'Move rule down')} ${index + 1}`} onClick={() => patch({ rules: move(config.rules, index, index + 1) })}><ArrowDown size={14}/></button></td><td>{editable && <button aria-label={`${say(locale, '删除规则', 'Delete rule')} ${index + 1}`} onClick={() => patch({ rules: config.rules.filter((_, i) => i !== index) })}><Trash2 size={14}/></button>}</td></tr>)}</tbody></table>{config.rules.length === 0 && <div className="empty-row">{say(locale, '暂无自定义规则', 'No custom rules')}</div>}</div>
     </section>
-
-    {editable && <section className="panel subscription-config-section"><div className="section-heading"><h2>{say(locale, '配置预览', 'Configuration preview')}</h2><div className="header-actions"><button className={previewFormat === 'clash' ? 'table-button active' : 'table-button'} aria-label={say(locale, '预览 Clash', 'Preview Clash')} onClick={() => void showPreview('clash')}><Eye size={15}/>Clash</button><button className={previewFormat === 'surge' ? 'table-button active' : 'table-button'} aria-label={say(locale, '预览 Surge', 'Preview Surge')} onClick={() => void showPreview('surge')}><Eye size={15}/>Surge</button></div></div>{preview ? <pre className="subscription-preview">{preview}</pre> : <div className="empty-row">{say(locale, '选择客户端查看生成结果', 'Choose a client to preview')}</div>}</section>}
 
     {ruleDraft && <div className="modal-backdrop" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) setRuleDraft(null) }}><div className="modal" role="dialog" aria-modal="true" aria-label={say(locale, '新增规则', 'Add rule')} onKeyDown={(e) => { if (e.key === 'Escape') setRuleDraft(null) }}><div className="modal-head"><h2>{say(locale, '新增规则', 'Add rule')}</h2><button aria-label={say(locale, '关闭', 'Close')} onClick={() => setRuleDraft(null)}><X/></button></div><div className="modal-body form-stack"><label>{say(locale, '规则类型', 'Rule type')}<select value={ruleDraft.type} onChange={(e) => setRuleDraft({ ...ruleDraft, type: e.target.value as RuleDraft['type'] })}>{['domain','domain_suffix','domain_keyword','ip_cidr','ip_cidr6','geoip'].map((value) => <option key={value}>{value}</option>)}</select></label><label>{say(locale, '规则值', 'Rule value')}<input autoFocus aria-label={say(locale, '规则值', 'Rule value')} value={ruleDraft.value} onChange={(e) => setRuleDraft({ ...ruleDraft, value: e.target.value })}/></label><label>{say(locale, '目标策略', 'Target policy')}<select value={ruleDraft.policy} onChange={(e) => setRuleDraft({ ...ruleDraft, policy: e.target.value })}><option value="DIRECT">DIRECT</option><option value="REJECT">REJECT</option>{config.groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select></label><label className="checkbox-line"><input type="checkbox" checked={ruleDraft.no_resolve} onChange={(e) => setRuleDraft({ ...ruleDraft, no_resolve: e.target.checked })}/>no-resolve</label></div><div className="modal-actions"><button className="table-button" onClick={() => setRuleDraft(null)}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={!ruleDraft.value.trim()} onClick={addRule}>{say(locale, '添加规则', 'Add rule')}</button></div></div></div>}
   </>

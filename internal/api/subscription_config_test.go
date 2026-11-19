@@ -130,12 +130,12 @@ func TestSubscriptionConfigSourceRenderParseAndProtection(t *testing.T) {
 	}
 	protectedBody, _ := json.Marshal(map[string]any{"config": config, "source": "mixed-port: 7890\nproxies:\n  - name: injected\n"})
 	protected := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/parse?format=clash", protectedBody, owner.cookie, owner.csrf)
-	if protected.Code != http.StatusBadRequest || !strings.Contains(protected.Body.String(), `"code":"managed"`) {
+	if protected.Code != http.StatusOK || !strings.Contains(protected.Body.String(), `"valid":false`) || !strings.Contains(protected.Body.String(), `"code":"managed"`) {
 		t.Fatalf("protected status=%d body=%s", protected.Code, protected.Body.String())
 	}
 	malformedBody, _ := json.Marshal(map[string]any{"config": config, "source": "mixed-port: [\n"})
 	malformed := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/parse?format=clash", malformedBody, owner.cookie, owner.csrf)
-	if malformed.Code != http.StatusBadRequest || !strings.Contains(malformed.Body.String(), `"line":1`) || !strings.Contains(malformed.Body.String(), `"code":"syntax"`) {
+	if malformed.Code != http.StatusOK || !strings.Contains(malformed.Body.String(), `"valid":false`) || !strings.Contains(malformed.Body.String(), `"line":1`) || !strings.Contains(malformed.Body.String(), `"code":"syntax"`) {
 		t.Fatalf("malformed status=%d body=%s", malformed.Code, malformed.Body.String())
 	}
 	unknown := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/render?format=links", body, owner.cookie, owner.csrf)

@@ -133,7 +133,9 @@ func (s *server) parseSubscriptionConfigSource(c *gin.Context) {
 	current.Revision = req.Config.ExpectedRevision
 	parsed, problems := subscription.ParseEditableSource(current, format, []byte(req.Source))
 	if len(problems) != 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"valid": false, "errors": problems})
+		// Validation is an expected editor result: keep the draft on the client
+		// and return structured line errors through the normal response path.
+		c.JSON(http.StatusOK, gin.H{"valid": false, "errors": problems})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"valid": true, "errors": []subscription.SourceError{}, "config": parsed})

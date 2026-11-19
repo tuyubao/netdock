@@ -20,6 +20,8 @@ const { apiMock } = vi.hoisted(() => ({ apiMock: {
   updateSubscriptionConfig: vi.fn(),
   validateSubscriptionConfig: vi.fn(),
   previewSubscriptionConfig: vi.fn(),
+  renderSubscriptionSource: vi.fn(),
+  parseSubscriptionSource: vi.fn(),
 } }))
 
 vi.mock('./api', () => ({
@@ -34,10 +36,12 @@ describe('SubscriptionConfigPage', () => {
     apiMock.updateSubscriptionConfig.mockImplementation(async (value) => ({ ...structuredClone(baseConfig), ...value, revision: 2 }))
     apiMock.validateSubscriptionConfig.mockResolvedValue({ valid: true, errors: [], config: structuredClone(baseConfig) })
     apiMock.previewSubscriptionConfig.mockResolvedValue({ text: 'mixed-port: 7890\nrules:\n  - MATCH,AUTO\n', warnings: 0, contentType: 'application/yaml' })
+    apiMock.renderSubscriptionSource.mockResolvedValue({ source: '# managed\nmixed-port: 7890\nproxies: NETDOCK_MANAGED\n' })
+    apiMock.parseSubscriptionSource.mockResolvedValue({ valid: true, errors: [], config: { ...structuredClone(baseConfig), clash_mixed_port: 7891 } })
   })
   afterEach(cleanup)
 
-  test('edits ordered clients and rules, previews formats, and saves the current revision', async () => {
+  test('selects client cards, edits ordered clients and rules, and saves the current revision', async () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
     await screen.findByRole('heading', { name: '订阅配置' })
     expect(screen.getByDisplayValue('NetDock Subscription')).toBeTruthy()
@@ -51,10 +55,10 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '添加规则' }))
     expect(await screen.findByDisplayValue('Example.COM')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: '预览 Clash' }))
-    expect(await screen.findByText(/mixed-port: 7890/)).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '预览 Surge' }))
-    await waitFor(() => expect(apiMock.previewSubscriptionConfig).toHaveBeenLastCalledWith(expect.anything(), 'surge'))
+    expect(screen.getByRole('button', { name: '选择 Clash / Mihomo' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '选择 Surge' }))
+    expect(screen.getByLabelText('Surge 日志级别')).toBeTruthy()
+    expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
     await waitFor(() => expect(apiMock.updateSubscriptionConfig).toHaveBeenCalledTimes(1))
@@ -62,6 +66,41 @@ describe('SubscriptionConfigPage', () => {
     expect(sent.expected_revision).toBe(1)
     expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['surge', 'clash', 'links'])
     expect(sent.rules[0]).toMatchObject({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto' })
+  })
+
+  test('synchronizes Clash form and protected source without discarding invalid drafts', async () => {
+    render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
+    await screen.findByRole('heading', { name: '订阅配置' })
+    expect(screen.getByLabelText('Clash Mixed Port')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
+    await waitFor(() => expect(apiMock.renderSubscriptionSource).toHaveBeenCalledWith(expect.objectContaining({ expected_revision: 1 }), 'clash'))
+    const editor = await screen.findByLabelText('Clash 配置源码') as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: editor.value.replace('7890', '7891') } })
+    fireEvent.click(screen.getByRole('button', { name: '同步到表单' }))
+    await waitFor(() => expect(apiMock.parseSubscriptionSource).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('7891'), 'clash'))
+    fireEvent.click(screen.getByRole('button', { name: '表单编辑' }))
+    expect((screen.getByLabelText('Clash Mixed Port') as HTMLInputElement).value).toBe('7891')
+
+    fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
+    const invalid = screen.getByLabelText('Clash 配置源码') as HTMLTextAreaElement
+    fireEvent.change(invalid, { target: { value: 'proxies:\n  - password: leaked' } })
+    apiMock.parseSubscriptionSource.mockResolvedValueOnce({ valid: false, errors: [{ line: 2, path: 'proxies', code: 'managed', message: 'managed by NetDock' }], config: structuredClone(baseConfig) })
+    fireEvent.click(screen.getByRole('button', { name: '同步到表单' }))
+    expect(await screen.findByText(/第 2 行.*managed by NetDock/)).toBeTruthy()
+    expect((screen.getByLabelText('Clash 配置源码') as HTMLTextAreaElement).value).toContain('password: leaked')
+  })
+
+  test('warns before leaving a client with unapplied source changes', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
+    await screen.findByRole('heading', { name: '订阅配置' })
+    fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
+    const editor = await screen.findByLabelText('Clash 配置源码') as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: `${editor.value}\n# draft` } })
+    fireEvent.click(screen.getByRole('button', { name: '选择 Surge' }))
+    expect(confirm).toHaveBeenCalled()
+    expect(screen.getByLabelText('Clash 配置源码')).toBeTruthy()
+    confirm.mockRestore()
   })
 
   test('adds, edits, and removes policy groups with stable IDs', async () => {
@@ -82,6 +121,7 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull()
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
     expect((screen.getByDisplayValue('NetDock Subscription') as HTMLInputElement).disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: '源码编辑' })).toBeNull()
   })
 
   test('renders safely when an older API returns null collections', async () => {
