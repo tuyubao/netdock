@@ -25,6 +25,12 @@ describe('responsive page layout', () => {
     expect(styles).not.toContain('.subscription-table>div{grid-template-columns')
   })
 
+  test('keeps subscription client selectors equal-width, compact, and left aligned', () => {
+    expect(styles).toMatch(/\.subscription-client-cards\{[^}]*display:flex[^}]*flex-wrap:wrap/)
+    expect(styles).toMatch(/\.subscription-client-card\{[^}]*flex:0 0 150px[^}]*width:150px/)
+    expect(styles).toMatch(/\.client-card-select\{[^}]*min-height:40px/)
+  })
+
   test('opens the last modal table action menu upward and removes the portal title divider', () => {
     expect(styles).toContain('.modal .data-table tbody tr:last-child .row-action-menu{top:auto;bottom:42px}')
     expect(styles).toContain('.portal-section>.section-title{padding:0 0 14px;border-bottom:0}')
