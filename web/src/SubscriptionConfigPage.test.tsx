@@ -46,7 +46,6 @@ describe('SubscriptionConfigPage', () => {
     await screen.findByRole('heading', { name: '订阅配置' })
     expect(screen.getByDisplayValue('NetDock Subscription')).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: '下移 Clash / Mihomo' }))
     fireEvent.click(screen.getByRole('button', { name: '新增规则' }))
     const dialog = screen.getByRole('dialog', { name: '新增规则' })
     expect(dialog.contains(document.activeElement)).toBe(true)
@@ -56,6 +55,10 @@ describe('SubscriptionConfigPage', () => {
     expect(await screen.findByDisplayValue('Example.COM')).toBeTruthy()
 
     expect(screen.getByRole('button', { name: '选择 Clash / Mihomo' })).toBeTruthy()
+    expect(screen.queryByText('已启用')).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '启用 Clash / Mihomo' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '下移 Clash / Mihomo' })).toBeNull()
+    expect(screen.getByRole('button', { name: '停用 Clash / Mihomo' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '选择 Surge' }))
     expect(screen.getByLabelText('Surge 日志级别')).toBeTruthy()
     expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
@@ -67,7 +70,7 @@ describe('SubscriptionConfigPage', () => {
     await waitFor(() => expect(apiMock.updateSubscriptionConfig).toHaveBeenCalledTimes(1))
     const sent = apiMock.updateSubscriptionConfig.mock.calls[0][0]
     expect(sent.expected_revision).toBe(1)
-    expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['surge', 'clash', 'links'])
+    expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['clash', 'surge', 'links'])
     expect(sent.rules[0]).toMatchObject({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto' })
   })
 

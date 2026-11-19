@@ -67,6 +67,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   } : null, [config])
   const visibleRuleCount = useMemo(() => config?.rules.filter((rule) =>
     `${rule.type} ${rule.value} ${rule.policy}`.toLowerCase().includes(ruleSearch.trim().toLowerCase())).length ?? 0, [config, ruleSearch])
+  const selectedCard = config?.client_cards.find((card) => card.client === selectedClient)
 
   useEffect(() => {
     setGeneratedPreview(''); setGeneratedPreviewError('')
@@ -112,6 +113,10 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     setSourceDrafts((current) => { const next = { ...current }; delete next[selectedClient]; return next })
     setSourceDirty((current) => ({ ...current, [selectedClient]: false }))
     setSourceErrors([]); setEditorMode('form')
+  }
+  function toggleSelectedClient() {
+    if (!config || !selectedCard) return
+    patch({ client_cards: config.client_cards.map((card) => card.client === selectedClient ? { ...card, enabled: !card.enabled } : card) })
   }
   async function openSource() {
     if (!payload || (selectedClient !== 'clash' && selectedClient !== 'surge')) return
@@ -193,13 +198,12 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     {hasDirtySource && <div className="inline-warning">{say(locale, '源码有尚未同步到表单的修改；同步后才能校验或保存。', 'Apply source changes to the form before validating or saving.')}</div>}
 
     <section className="subscription-client-cards" aria-label={say(locale, '客户端入口', 'Client entries')}>
-      {config.client_cards.map((card, index) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
-        <button className="client-card-select" aria-label={`${say(locale, '选择', 'Select')} ${clientNames[card.client]}`} aria-pressed={selectedClient === card.client} onClick={() => selectClient(card.client)}><strong>{clientNames[card.client]}</strong><span>{card.enabled ? say(locale, '已启用', 'Enabled') : say(locale, '未启用', 'Disabled')}</span></button>
-        <div className="client-card-controls"><label><input aria-label={`${say(locale, '启用', 'Enable')} ${clientNames[card.client]}`} type="checkbox" disabled={!editable || saving || hasDirtySource || (card.enabled && config.client_cards.filter((item) => item.enabled).length === 1)} checked={card.enabled} onChange={(e) => patch({ client_cards: config.client_cards.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item) })}/><span aria-hidden="true">{say(locale, '启用', 'Enable')}</span></label><button disabled={!editable || saving || hasDirtySource || index === 0} aria-label={`${say(locale, '上移', 'Move up')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index - 1) })}><ArrowUp size={15}/></button><button disabled={!editable || saving || hasDirtySource || index === config.client_cards.length - 1} aria-label={`${say(locale, '下移', 'Move down')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index + 1) })}><ArrowDown size={15}/></button></div>
+      {config.client_cards.map((card) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
+        <button className="client-card-select" aria-label={`${say(locale, '选择', 'Select')} ${clientNames[card.client]}`} aria-pressed={selectedClient === card.client} onClick={() => selectClient(card.client)}><strong>{clientNames[card.client]}</strong></button>
       </div>)}
     </section>
 
-    <section className="panel subscription-config-section subscription-client-editor"><div className="section-heading"><div><h2>{clientNames[selectedClient]}</h2><p>{selectedClient === 'clash' || selectedClient === 'surge' ? say(locale, '表单和安全源码共用同一份配置', 'Form and protected source share one configuration') : say(locale, '此格式由系统根据公共配置自动生成', 'This format is generated from shared settings')}</p></div>{editable && (selectedClient === 'clash' || selectedClient === 'surge') && <div className="editor-mode-tabs"><button className={editorMode === 'form' ? 'table-button active' : 'table-button'} disabled={saving} onClick={() => { if (leaveSourceAllowed()) discardCurrentSource() }}><FileSliders size={15}/>{say(locale, '表单编辑', 'Form')}</button><button className={editorMode === 'source' ? 'table-button active' : 'table-button'} disabled={sourceLoading || saving} onClick={() => void openSource()}><Code2 size={15}/>{say(locale, '源码编辑', 'Source')}</button></div>}</div>
+    <section className="panel subscription-config-section subscription-client-editor"><div className="section-heading"><div><h2>{clientNames[selectedClient]}</h2><p>{selectedClient === 'clash' || selectedClient === 'surge' ? say(locale, '表单和安全源码共用同一份配置', 'Form and protected source share one configuration') : say(locale, '此格式由系统根据公共配置自动生成', 'This format is generated from shared settings')}</p></div><div className="header-actions">{editable && selectedCard && <button className={selectedCard.enabled ? 'table-button' : 'primary'} aria-label={`${selectedCard.enabled ? say(locale, '停用', 'Disable') : say(locale, '启用', 'Enable')} ${clientNames[selectedClient]}`} disabled={saving || hasDirtySource || (selectedCard.enabled && config.client_cards.filter((card) => card.enabled).length === 1)} onClick={toggleSelectedClient}>{selectedCard.enabled ? say(locale, '停用', 'Disable') : say(locale, '启用', 'Enable')}</button>}{editable && (selectedClient === 'clash' || selectedClient === 'surge') && <div className="editor-mode-tabs"><button className={editorMode === 'form' ? 'table-button active' : 'table-button'} disabled={saving} onClick={() => { if (leaveSourceAllowed()) discardCurrentSource() }}><FileSliders size={15}/>{say(locale, '表单编辑', 'Form')}</button><button className={editorMode === 'source' ? 'table-button active' : 'table-button'} disabled={sourceLoading || saving} onClick={() => void openSource()}><Code2 size={15}/>{say(locale, '源码编辑', 'Source')}</button></div>}</div></div>
       {(selectedClient === 'clash' || selectedClient === 'surge') && editorMode === 'form' ? <div className="subscription-settings-grid">
         <label>{say(locale, '页面标题（公共）', 'Page title (shared)')}<input disabled={!editable} value={config.title} onChange={(e) => patch({ title: e.target.value })}/></label>
         {selectedClient === 'clash' ? <label>{say(locale, 'Clash Mixed Port', 'Clash mixed port')}<input aria-label="Clash Mixed Port" disabled={!editable} type="number" value={config.clash_mixed_port} onChange={(e) => patch({ clash_mixed_port: Number(e.target.value) })}/></label> : <label>{say(locale, 'Surge 日志级别', 'Surge log level')}<select aria-label="Surge 日志级别" disabled={!editable} value={config.surge_log_level} onChange={(e) => patch({ surge_log_level: e.target.value as SubscriptionConfig['surge_log_level'] })}>{['notify','info','verbose','warning'].map((v) => <option key={v}>{v}</option>)}</select></label>}
