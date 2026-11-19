@@ -1,5 +1,6 @@
 # Claude Code local settings (machine-local)
 .claude/
+.worktrees/
 
 # Python cache (Phase 0/0.5 PoC scripts)
 __pycache__/
