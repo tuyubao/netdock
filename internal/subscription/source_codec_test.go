@@ -1,0 +1,92 @@
+package subscription
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestEditableSourceClashRoundTripPreservesStableIDs(t *testing.T) {
+	current, problems := NormalizeAndValidateConfig(validSubscriptionConfig())
+	if len(problems) != 0 {
+		t.Fatalf("fixture: %+v", problems)
+	}
+	source, err := RenderEditableSource(current, FormatClash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(source), "password") || !strings.Contains(string(source), "proxies: NETDOCK_MANAGED") {
+		t.Fatalf("unsafe Clash source:\n%s", source)
+	}
+	edited := strings.Replace(string(source), "mixed-port: 7890", "mixed-port: 7891", 1)
+	edited = strings.Replace(edited, "name: Main", "name: Primary", 1)
+	next, sourceProblems := ParseEditableSource(current, FormatClash, []byte(edited))
+	if len(sourceProblems) != 0 {
+		t.Fatalf("parse problems: %+v", sourceProblems)
+	}
+	if next.ClashMixedPort != 7891 || next.Groups[0].ID != "group-main" || next.Groups[0].Name != "Primary" {
+		t.Fatalf("round trip = %+v", next)
+	}
+}
+
+func TestEditableSourceSurgeRoundTripPreservesStableIDs(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	source, err := RenderEditableSource(current, FormatSurge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(source), "password=") || !strings.Contains(string(source), "[Proxy]\n# NETDOCK_MANAGED") {
+		t.Fatalf("unsafe Surge source:\n%s", source)
+	}
+	edited := strings.Replace(string(source), "loglevel = info", "loglevel = warning", 1)
+	next, sourceProblems := ParseEditableSource(current, FormatSurge, []byte(edited))
+	if len(sourceProblems) != 0 {
+		t.Fatalf("parse problems: %+v", sourceProblems)
+	}
+	if next.SurgeLogLevel != "warning" || next.Groups[0].ID != "group-main" || next.Rules[0].ID != "rule-domain" {
+		t.Fatalf("round trip = %+v", next)
+	}
+}
+
+func TestEditableSourceRejectsManagedProxyEdits(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	tests := []struct {
+		format Format
+		source string
+	}{
+		{FormatClash, "mixed-port: 7890\nproxies:\n  - name: stolen\n"},
+		{FormatSurge, "[General]\nloglevel = info\n[Proxy]\nstolen = trojan, example.com, 443\n"},
+	}
+	for _, test := range tests {
+		_, problems := ParseEditableSource(current, test.format, []byte(test.source))
+		if !hasSourceProblem(problems, "managed") {
+			t.Fatalf("%s problems = %+v", test.format, problems)
+		}
+	}
+}
+
+func TestEditableSourceRejectsDuplicateGroupNames(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	source, _ := RenderEditableSource(current, FormatClash)
+	edited := strings.Replace(string(source), "name: Auto", "name: Main", 1)
+	_, problems := ParseEditableSource(current, FormatClash, []byte(edited))
+	if !hasSourceProblem(problems, "duplicate") {
+		t.Fatalf("problems = %+v", problems)
+	}
+}
+
+func TestEditableSourceReportsSyntaxLine(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	_, problems := ParseEditableSource(current, FormatClash, []byte("mixed-port: [\n"))
+	if len(problems) == 0 || problems[0].Line != 1 || problems[0].Code != "syntax" {
+		t.Fatalf("problems = %+v", problems)
+	}
+}
+
+func hasSourceProblem(problems []SourceError, code string) bool {
+	for _, problem := range problems {
+		if problem.Code == code {
+			return true
+		}
+	}
+	return false
+}
