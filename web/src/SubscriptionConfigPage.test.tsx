@@ -36,7 +36,7 @@ describe('SubscriptionConfigPage', () => {
     apiMock.updateSubscriptionConfig.mockImplementation(async (value) => ({ ...structuredClone(baseConfig), ...value, revision: 2 }))
     apiMock.validateSubscriptionConfig.mockResolvedValue({ valid: true, errors: [], config: structuredClone(baseConfig) })
     apiMock.previewSubscriptionConfig.mockResolvedValue({ text: 'mixed-port: 7890\nrules:\n  - MATCH,AUTO\n', warnings: 0, contentType: 'application/yaml' })
-    apiMock.renderSubscriptionSource.mockResolvedValue({ source: '# managed\nmixed-port: 7890\nproxies: NETDOCK_MANAGED\n' })
+    apiMock.renderSubscriptionSource.mockResolvedValue({ source: '# managed\ntitle: NetDock Subscription\ndescription: Refresh for current rules\nmixed-port: 7890\nproxies: NETDOCK_MANAGED\n' })
     apiMock.parseSubscriptionSource.mockResolvedValue({ valid: true, errors: [], config: { ...structuredClone(baseConfig), clash_mixed_port: 7891 } })
   })
   afterEach(cleanup)
@@ -44,7 +44,10 @@ describe('SubscriptionConfigPage', () => {
   test('selects client cards, edits ordered clients and rules, and saves the current revision', async () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
     await screen.findByRole('heading', { name: '订阅配置' })
-    expect(screen.getByDisplayValue('NetDock Subscription')).toBeTruthy()
+    expect(screen.queryByDisplayValue('NetDock Subscription')).toBeNull()
+    expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
+    const policyForm = screen.getByRole('region', { name: '策略与规则' })
+    expect(policyForm.querySelectorAll('.subscription-config-subsection')).toHaveLength(2)
 
     fireEvent.click(screen.getByRole('button', { name: '新增规则' }))
     const dialog = screen.getByRole('dialog', { name: '新增规则' })
@@ -60,7 +63,7 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.queryByRole('button', { name: '下移 Clash / Mihomo' })).toBeNull()
     expect(screen.getByRole('button', { name: '停用 Clash / Mihomo' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '选择 Surge' }))
-    expect(screen.getByLabelText('Surge 日志级别')).toBeTruthy()
+    expect(screen.queryByLabelText('Surge 日志级别')).toBeNull()
     expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '选择 Links' }))
     await waitFor(() => expect(apiMock.previewSubscriptionConfig).toHaveBeenCalledWith(expect.anything(), 'links'))
@@ -70,6 +73,10 @@ describe('SubscriptionConfigPage', () => {
     await waitFor(() => expect(apiMock.updateSubscriptionConfig).toHaveBeenCalledTimes(1))
     const sent = apiMock.updateSubscriptionConfig.mock.calls[0][0]
     expect(sent.expected_revision).toBe(1)
+    expect(sent).toMatchObject({
+      title: 'NetDock Subscription', description: 'Refresh for current rules',
+      default_policy: 'group-auto', clash_mixed_port: 7890, surge_log_level: 'info',
+    })
     expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['clash', 'surge', 'links'])
     expect(sent.rules[0]).toMatchObject({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto' })
   })
@@ -77,15 +84,17 @@ describe('SubscriptionConfigPage', () => {
   test('synchronizes Clash form and protected source without discarding invalid drafts', async () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
     await screen.findByRole('heading', { name: '订阅配置' })
-    expect(screen.getByLabelText('Clash Mixed Port')).toBeTruthy()
+    expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     await waitFor(() => expect(apiMock.renderSubscriptionSource).toHaveBeenCalledWith(expect.objectContaining({ expected_revision: 1 }), 'clash'))
     const editor = await screen.findByLabelText('Clash 配置源码') as HTMLTextAreaElement
+    expect(editor.value).toContain('title: NetDock Subscription')
+    expect(editor.value).toContain('mixed-port: 7890')
     fireEvent.change(editor, { target: { value: editor.value.replace('7890', '7891') } })
     fireEvent.click(screen.getByRole('button', { name: '同步到表单' }))
     await waitFor(() => expect(apiMock.parseSubscriptionSource).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('7891'), 'clash'))
     fireEvent.click(screen.getByRole('button', { name: '表单编辑' }))
-    expect((screen.getByLabelText('Clash Mixed Port') as HTMLInputElement).value).toBe('7891')
+    expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     const invalid = await screen.findByLabelText('Clash 配置源码') as HTMLTextAreaElement
@@ -115,7 +124,7 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     await screen.findByLabelText('Clash 配置源码')
     fireEvent.click(screen.getByRole('button', { name: '表单编辑' }))
-    fireEvent.change(screen.getByLabelText('Clash Mixed Port'), { target: { value: '7999' } })
+    fireEvent.change(screen.getByLabelText('策略组名称'), { target: { value: 'AUTO-UPDATED' } })
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     await waitFor(() => expect(apiMock.renderSubscriptionSource).toHaveBeenCalledTimes(2))
 
@@ -148,7 +157,8 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.getByText('只读角色可以查看配置和顺序，但不能修改或预览凭据结构。')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull()
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
-    expect((screen.getByDisplayValue('NetDock Subscription') as HTMLInputElement).disabled).toBe(true)
+    expect(screen.queryByDisplayValue('NetDock Subscription')).toBeNull()
+    expect((screen.getByLabelText('策略组名称') as HTMLInputElement).disabled).toBe(true)
     expect(screen.queryByRole('button', { name: '源码编辑' })).toBeNull()
   })
 
