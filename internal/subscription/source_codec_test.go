@@ -82,6 +82,60 @@ func TestEditableSourceReportsSyntaxLine(t *testing.T) {
 	}
 }
 
+func TestEditableSourceRejectsUnknownAndIncompleteDocuments(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	tests := []struct {
+		format Format
+		source string
+	}{
+		{FormatClash, "mixed-port: 7890\nproxies: NETDOCK_MANAGED\nunknown-secret: value\n"},
+		{FormatClash, "mixed-port: 7890\nproxies: NETDOCK_MANAGED\n---\nproxies: NETDOCK_MANAGED\n"},
+		{FormatSurge, "[General]\nunknown = value\n[Proxy]\n# NETDOCK_MANAGED\n[Proxy Group]\n[Rule]\n"},
+		{FormatSurge, "[General]\nloglevel = info\nfinal-policy = DIRECT\n[Proxy Group]\n[Rule]\n"},
+		{FormatSurge, "[General]\nloglevel = info\nfinal-policy = DIRECT\n[Proxy]\n# NETDOCK_MANAGED\n[Proxy Group]\n[Rule]\nDOMAIN,example.com,DIRECT,unsupported\n"},
+	}
+	for _, test := range tests {
+		_, problems := ParseEditableSource(current, test.format, []byte(test.source))
+		if len(problems) == 0 || problems[0].Line == 0 {
+			t.Fatalf("%s accepted invalid source or omitted line: %+v", test.format, problems)
+		}
+	}
+}
+
+func TestEditableSourceDoesNotEchoMalformedSecrets(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	_, problems := ParseEditableSource(current, FormatClash, []byte("mixed-port: [TOP_SECRET\n"))
+	if len(problems) == 0 || strings.Contains(problems[0].Message, "TOP_SECRET") {
+		t.Fatalf("unsafe problems = %+v", problems)
+	}
+}
+
+func TestEditableSourceNewRowsGetNewStableIDs(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	source, _ := RenderEditableSource(current, FormatClash)
+	edited := strings.Replace(string(source), "proxy-groups:\n", "proxy-groups:\n  - name: Inserted\n    type: select\n    proxies: [DIRECT]\n", 1)
+	next, problems := ParseEditableSource(current, FormatClash, []byte(edited))
+	if len(problems) != 0 || next.Groups[0].ID == current.Groups[0].ID || next.Groups[1].ID != current.Groups[0].ID {
+		t.Fatalf("next=%+v problems=%+v", next.Groups, problems)
+	}
+}
+
+func TestEditableSourceSurgeRoundTripsCommaURLAndHashGroupName(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	current.Groups[0].Name = "#Primary"
+	current.Groups[0].Type = GroupURLTest
+	current.Groups[0].TestURL = "https://example.com/probe,a"
+	current.Groups[0].IntervalSeconds = 300
+	source, err := RenderEditableSource(current, FormatSurge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, problems := ParseEditableSource(current, FormatSurge, source)
+	if len(problems) != 0 || next.Groups[0].Name != "#Primary" || next.Groups[0].TestURL != current.Groups[0].TestURL {
+		t.Fatalf("source=%s next=%+v problems=%+v", source, next.Groups, problems)
+	}
+}
+
 func hasSourceProblem(problems []SourceError, code string) bool {
 	for _, problem := range problems {
 		if problem.Code == code {

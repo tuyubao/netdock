@@ -28,6 +28,7 @@ export function App() {
   const [bootError, setBootError] = useState('')
   const [bootKey, setBootKey] = useState(0)
   const [page, setPage] = useState<Page>('overview')
+  const [subscriptionConfigDirty, setSubscriptionConfigDirty] = useState(false)
   const [status, setStatus] = useState<import('./types').SystemStatus | null>(null)
   const [statusError, setStatusError] = useState('')
   const [nodesError, setNodesError] = useState('')
@@ -228,7 +229,11 @@ export function App() {
       </div>
     </header>
     <aside className="sidebar">
-      <nav>{nav.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => setPage(id)}>
+      <nav>{nav.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => {
+        if (id !== page && page === 'subscription-config' && subscriptionConfigDirty && !window.confirm(say(locale, '源码有尚未同步到表单的修改，确定离开吗？', 'The source has unapplied changes. Leave anyway?'))) return
+        if (id !== page) setSubscriptionConfigDirty(false)
+        setPage(id)
+      }}>
         <Icon size={18} /><span>{label}</span>{id === 'health' && status && !healthy && <span className="alert-count">!</span>}
       </button>)}</nav>
       <div className="sidebar-foot"><HeartPulse size={17} /><span>API</span><Dot ok={!!status} /></div>
@@ -240,7 +245,7 @@ export function App() {
         {page === 'nodes' && <NodesPage locale={locale} role={admin.role} selected={managementNode} initialNodes={nodes} onSelect={setManagementNode} onChanged={() => { void refreshNodes() }} fail={notify} />}
         {page === 'inbounds' && (nodes.length ? <Inbounds locale={locale} nodes={nodes} role={admin.role} fail={notify} /> : <NodeScopeGate locale={locale} openNodes={() => setPage('nodes')} />)}
         {page === 'users' && (node ? <UsersPage locale={locale} node={node} role={admin.role} fail={notify} /> : <NodeScopeGate locale={locale} openNodes={() => setPage('nodes')} />)}
-        {page === 'subscription-config' && <SubscriptionConfigPage locale={locale} role={admin.role} fail={notify} />}
+        {page === 'subscription-config' && <SubscriptionConfigPage locale={locale} role={admin.role} fail={notify} onDirtyChange={setSubscriptionConfigDirty} />}
         {page === 'config' && (node ? <ConfigWithRevisions locale={locale} node={node} role={admin.role} agentManaged={controlMode || !!nodeInfo?.agent_managed} fail={notify} /> : <NodeScopeGate locale={locale} openNodes={() => setPage('nodes')} />)}
         {page === 'health' && (node ? <Health locale={locale} status={status} node={node} role={admin.role} agentManaged={controlMode || !!nodeInfo?.agent_managed} refresh={() => { void refreshStatus() }} fail={notify} /> : <NodeScopeGate locale={locale} openNodes={() => setPage('nodes')} />)}
         {page === 'events' && <EventsPage locale={locale} node={node} role={admin.role} fail={notify} />}

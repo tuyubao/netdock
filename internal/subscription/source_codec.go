@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -82,7 +83,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 				fmt.Fprintf(&out, ", %s", member.Target)
 			}
 			if group.Type != GroupSelect {
-				fmt.Fprintf(&out, ", url=%s, interval=%d", group.TestURL, group.IntervalSeconds)
+				fmt.Fprintf(&out, ", url=%s, interval=%d", strings.ReplaceAll(group.TestURL, ",", "%2C"), group.IntervalSeconds)
 			}
 			out.WriteByte('\n')
 		}
@@ -115,11 +116,21 @@ func ParseEditableSource(current Config, format Format, source []byte) (Config, 
 
 func parseEditableClash(current Config, source []byte) (Config, []SourceError) {
 	var doc editableClash
-	if err := yaml.Unmarshal(source, &doc); err != nil {
-		return current, []SourceError{{Line: yamlErrorLine(err), Path: "source", Code: "syntax", Message: err.Error()}}
+	decoder := yaml.NewDecoder(bytes.NewReader(source))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&doc); err != nil {
+		return current, []SourceError{{Line: yamlErrorLine(err), Path: "source", Code: "syntax", Message: "invalid or unsupported YAML configuration"}}
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		line := yamlErrorLine(err)
+		if line == 0 {
+			line = 1
+		}
+		return current, []SourceError{{Line: line, Path: "source", Code: "syntax", Message: "only one YAML document is allowed"}}
 	}
 	if marker, ok := doc.Proxies.(string); !ok || marker != managedProxyMarker {
-		return current, []SourceError{{Path: "proxies", Code: "managed", Message: "proxy nodes and credentials are managed by NetDock"}}
+		return current, []SourceError{{Line: yamlKeyLine(source, "proxies"), Path: "proxies", Code: "managed", Message: "proxy nodes and credentials are managed by NetDock"}}
 	}
 	next := current
 	next.ClashMixedPort = doc.MixedPort
@@ -133,11 +144,8 @@ func groupsFromEditable(current []PolicyGroup, source []editableGroup) []PolicyG
 	out := make([]PolicyGroup, 0, len(source))
 	for index, item := range source {
 		id := strings.TrimSpace(item.ID)
-		if id == "" && index < len(current) {
-			id = current[index].ID
-		}
 		if id == "" {
-			id = fmt.Sprintf("source-group-%d", index+1)
+			id = nextSourceID("source-group", index+1, currentGroupIDs(current))
 		}
 		group := PolicyGroup{ID: id, Name: item.Name, Type: item.Type, Position: index, TestURL: item.TestURL, IntervalSeconds: item.IntervalSeconds}
 		for memberIndex, target := range item.Members {
@@ -152,11 +160,8 @@ func rulesFromEditable(current []RoutingRule, source []editableRule) []RoutingRu
 	out := make([]RoutingRule, 0, len(source))
 	for index, item := range source {
 		id := strings.TrimSpace(item.ID)
-		if id == "" && index < len(current) {
-			id = current[index].ID
-		}
 		if id == "" {
-			id = fmt.Sprintf("source-rule-%d", index+1)
+			id = nextSourceID("source-rule", index+1, currentRuleIDs(current))
 		}
 		out = append(out, RoutingRule{ID: id, Enabled: item.Enabled, Type: item.Type, Value: item.Value, Policy: item.Policy, NoResolve: item.NoResolve, Position: index})
 	}
@@ -170,7 +175,7 @@ func validateEditableResult(current, next Config) (Config, []SourceError) {
 	}
 	out := make([]SourceError, 0, len(problems))
 	for _, problem := range problems {
-		out = append(out, SourceError{Path: problem.Path, Code: problem.Code, Message: problem.Message})
+		out = append(out, SourceError{Line: 1, Path: problem.Path, Code: problem.Code, Message: problem.Message})
 	}
 	return current, out
 }
@@ -178,12 +183,50 @@ func validateEditableResult(current, next Config) (Config, []SourceError) {
 var yamlLinePattern = regexp.MustCompile(`line ([0-9]+)`)
 
 func yamlErrorLine(err error) int {
+	if err == nil {
+		return 0
+	}
 	match := yamlLinePattern.FindStringSubmatch(err.Error())
 	if len(match) != 2 {
 		return 0
 	}
 	line, _ := strconv.Atoi(match[1])
 	return line
+}
+
+func yamlKeyLine(source []byte, key string) int {
+	var node yaml.Node
+	if err := yaml.Unmarshal(source, &node); err == nil && len(node.Content) > 0 {
+		for i := 0; i+1 < len(node.Content[0].Content); i += 2 {
+			if node.Content[0].Content[i].Value == key {
+				return node.Content[0].Content[i].Line
+			}
+		}
+	}
+	return 1
+}
+
+func currentGroupIDs(items []PolicyGroup) map[string]bool {
+	out := map[string]bool{}
+	for _, item := range items {
+		out[item.ID] = true
+	}
+	return out
+}
+func currentRuleIDs(items []RoutingRule) map[string]bool {
+	out := map[string]bool{}
+	for _, item := range items {
+		out[item.ID] = true
+	}
+	return out
+}
+func nextSourceID(prefix string, start int, used map[string]bool) string {
+	for n := start; ; n++ {
+		id := fmt.Sprintf("%s-%d", prefix, n)
+		if !used[id] {
+			return id
+		}
+	}
 }
 
 func renderEditableSurgeRule(rule RoutingRule) string {
@@ -199,6 +242,8 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 	next := current
 	next.Groups, next.Rules = nil, nil
 	section, pendingID := "", ""
+	seenSections := map[string]bool{}
+	managedMarker := false
 	scanner := bufio.NewScanner(bytes.NewReader(source))
 	lineNumber := 0
 	for scanner.Scan() {
@@ -212,6 +257,13 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 				return current, syntaxSourceError(lineNumber, "invalid section header")
 			}
 			section = strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
+			if section != "General" && section != "Proxy" && section != "Proxy Group" && section != "Rule" {
+				return current, syntaxSourceError(lineNumber, "unsupported section")
+			}
+			if seenSections[section] {
+				return current, syntaxSourceError(lineNumber, "duplicate section")
+			}
+			seenSections[section] = true
 			pendingID = ""
 			continue
 		}
@@ -220,12 +272,16 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 			continue
 		}
 		if section == "Proxy" {
-			if raw != "# "+managedProxyMarker && !strings.HasPrefix(raw, "#") {
+			if raw == "# "+managedProxyMarker {
+				managedMarker = true
+				continue
+			}
+			if !strings.HasPrefix(raw, "#") {
 				return current, []SourceError{{Line: lineNumber, Path: "proxy", Code: "managed", Message: "proxy nodes and credentials are managed by NetDock"}}
 			}
 			continue
 		}
-		if strings.HasPrefix(raw, "#") && !strings.HasPrefix(raw, "# disabled ") {
+		if strings.HasPrefix(raw, "#") && !strings.HasPrefix(raw, "# disabled ") && !(section == "Proxy Group" && strings.Contains(raw, "=")) {
 			continue
 		}
 		switch section {
@@ -239,6 +295,8 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 				next.SurgeLogLevel = value
 			case "final-policy":
 				next.DefaultPolicy = value
+			default:
+				return current, syntaxSourceError(lineNumber, "unsupported General setting")
 			}
 		case "Proxy Group":
 			name, value, ok := splitAssignment(raw)
@@ -250,18 +308,21 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 				return current, syntaxSourceError(lineNumber, "proxy group requires a type and member")
 			}
 			id := pendingID
-			if id == "" && len(next.Groups) < len(current.Groups) {
-				id = current.Groups[len(next.Groups)].ID
-			}
 			if id == "" {
-				id = fmt.Sprintf("source-group-%d", len(next.Groups)+1)
+				id = nextSourceID("source-group", len(next.Groups)+1, currentGroupIDs(current.Groups))
 			}
 			group := PolicyGroup{ID: id, Name: name, Type: parseSurgeGroupType(parts[0]), Position: len(next.Groups)}
 			for _, part := range parts[1:] {
 				if strings.HasPrefix(part, "url=") {
-					group.TestURL = strings.TrimPrefix(part, "url=")
+					group.TestURL = strings.ReplaceAll(strings.TrimPrefix(part, "url="), "%2C", ",")
 				} else if strings.HasPrefix(part, "interval=") {
-					group.IntervalSeconds, _ = strconv.Atoi(strings.TrimPrefix(part, "interval="))
+					var err error
+					group.IntervalSeconds, err = strconv.Atoi(strings.TrimPrefix(part, "interval="))
+					if err != nil {
+						return current, syntaxSourceError(lineNumber, "invalid interval")
+					}
+				} else if strings.Contains(part, "=") {
+					return current, syntaxSourceError(lineNumber, "unsupported proxy group option")
 				} else {
 					group.Members = append(group.Members, GroupMember{Target: part, Position: len(group.Members)})
 				}
@@ -279,24 +340,32 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 				return current, syntaxSourceError(lineNumber, "rule requires type, value, and policy")
 			}
 			id := pendingID
-			if id == "" && len(next.Rules) < len(current.Rules) {
-				id = current.Rules[len(next.Rules)].ID
-			}
 			if id == "" {
-				id = fmt.Sprintf("source-rule-%d", len(next.Rules)+1)
+				id = nextSourceID("source-rule", len(next.Rules)+1, currentRuleIDs(current.Rules))
 			}
 			ruleType, ok := parseSurgeRuleType(parts[0])
 			if !ok {
 				return current, []SourceError{{Line: lineNumber, Path: "rules", Code: "enum", Message: "unsupported rule type"}}
 			}
-			next.Rules = append(next.Rules, RoutingRule{ID: id, Enabled: enabled, Type: ruleType, Value: parts[1], Policy: parts[2], NoResolve: len(parts) > 3 && parts[3] == "no-resolve", Position: len(next.Rules)})
+			if len(parts) > 4 || (len(parts) == 4 && parts[3] != "no-resolve") {
+				return current, syntaxSourceError(lineNumber, "unsupported rule option")
+			}
+			next.Rules = append(next.Rules, RoutingRule{ID: id, Enabled: enabled, Type: ruleType, Value: parts[1], Policy: parts[2], NoResolve: len(parts) == 4, Position: len(next.Rules)})
 			pendingID = ""
 		default:
 			return current, syntaxSourceError(lineNumber, "setting appears outside a supported section")
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return current, []SourceError{{Path: "source", Code: "syntax", Message: err.Error()}}
+		return current, []SourceError{{Line: 1, Path: "source", Code: "syntax", Message: "unable to read source"}}
+	}
+	for _, required := range []string{"General", "Proxy", "Proxy Group", "Rule"} {
+		if !seenSections[required] {
+			return current, syntaxSourceError(1, "missing required section: "+required)
+		}
+	}
+	if !managedMarker {
+		return current, []SourceError{{Line: 1, Path: "proxy", Code: "managed", Message: "managed proxy marker is required"}}
 	}
 	return validateEditableResult(current, next)
 }

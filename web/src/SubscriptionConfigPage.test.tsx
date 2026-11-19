@@ -82,7 +82,7 @@ describe('SubscriptionConfigPage', () => {
     expect((screen.getByLabelText('Clash Mixed Port') as HTMLInputElement).value).toBe('7891')
 
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
-    const invalid = screen.getByLabelText('Clash 配置源码') as HTMLTextAreaElement
+    const invalid = await screen.findByLabelText('Clash 配置源码') as HTMLTextAreaElement
     fireEvent.change(invalid, { target: { value: 'proxies:\n  - password: leaked' } })
     apiMock.parseSubscriptionSource.mockResolvedValueOnce({ valid: false, errors: [{ line: 2, path: 'proxies', code: 'managed', message: 'managed by NetDock' }], config: structuredClone(baseConfig) })
     fireEvent.click(screen.getByRole('button', { name: '同步到表单' }))
@@ -101,6 +101,28 @@ describe('SubscriptionConfigPage', () => {
     expect(confirm).toHaveBeenCalled()
     expect(screen.getByLabelText('Clash 配置源码')).toBeTruthy()
     confirm.mockRestore()
+  })
+
+  test('invalidates cached source after form changes and ignores a stale parse response', async () => {
+    render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
+    await screen.findByRole('heading', { name: '订阅配置' })
+    fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
+    await screen.findByLabelText('Clash 配置源码')
+    fireEvent.click(screen.getByRole('button', { name: '表单编辑' }))
+    fireEvent.change(screen.getByLabelText('Clash Mixed Port'), { target: { value: '7999' } })
+    fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
+    await waitFor(() => expect(apiMock.renderSubscriptionSource).toHaveBeenCalledTimes(2))
+
+    let resolveParse!: (value: unknown) => void
+    apiMock.parseSubscriptionSource.mockReturnValueOnce(new Promise((resolve) => { resolveParse = resolve }))
+    const editor = screen.getByLabelText('Clash 配置源码') as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: `${editor.value}\n# first` } })
+    fireEvent.click(screen.getByRole('button', { name: '同步到表单' }))
+    fireEvent.change(editor, { target: { value: `${editor.value}\n# newer` } })
+    resolveParse({ valid: true, errors: [], config: { ...structuredClone(baseConfig), clash_mixed_port: 7000 } })
+    await waitFor(() => expect((screen.getByLabelText('Clash 配置源码') as HTMLTextAreaElement).value).toContain('# newer'))
+    expect((screen.getByRole('button', { name: '保存配置' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByText('源码有尚未同步到表单的修改；同步后才能校验或保存。')).toBeTruthy()
   })
 
   test('adds, edits, and removes policy groups with stable IDs', async () => {

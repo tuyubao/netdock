@@ -193,7 +193,7 @@ export const api = {
   validateSubscriptionConfig: (value: unknown) => request<{ valid:boolean;errors:SubscriptionFieldError[];config:SubscriptionConfig }>('/api/v1/subscription-config/validate', { method: 'POST', body: JSON.stringify(value) }),
   previewSubscriptionConfig: (value: unknown, format: 'clash'|'surge') => requestText(`/api/v1/subscription-config/preview?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
   renderSubscriptionSource: (value: unknown, format: 'clash'|'surge') => request<{source:string}>(`/api/v1/subscription-config/source/render?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
-  parseSubscriptionSource: (config: unknown, source: string, format: 'clash'|'surge') => request<{valid:boolean;errors:SubscriptionSourceError[];config:SubscriptionConfig}>(`/api/v1/subscription-config/source/parse?format=${format}`, { method: 'POST', body: JSON.stringify({ config, source }) }),
+  parseSubscriptionSource: (config: unknown, source: string, format: 'clash'|'surge') => request<{valid:true;errors:[];config:SubscriptionConfig}|{valid:false;errors:SubscriptionSourceError[]}>(`/api/v1/subscription-config/source/parse?format=${format}`, { method: 'POST', body: JSON.stringify({ config, source }) }),
   policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),
   policyActions: (userID: string) => request<{ actions: PolicyAction[] }>(`/api/v1/policies/${encodeURIComponent(userID)}/actions?limit=50`),
   updatePolicy: (userID: string, value: unknown) => request<PolicyStatus>(`/api/v1/users/${encodeURIComponent(userID)}/policy`, { method: 'PATCH', body: JSON.stringify(value) }),

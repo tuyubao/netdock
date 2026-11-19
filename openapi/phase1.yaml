@@ -498,8 +498,8 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/SubscriptionSourceParseRequest" }
       responses:
-        "200": { description: Parsed canonical configuration }
-        "400": { description: INVALID_FORMAT, syntax, validation, or managed-section errors }
+        "200": { description: Parsed canonical configuration, or valid=false with structured source errors }
+        "400": { description: INVALID_FORMAT or invalid request envelope }
         "403": { description: READ_ONLY }
   /api/v1/subscriptions:
     get:
