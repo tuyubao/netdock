@@ -234,17 +234,15 @@ func clashProblemLine(source []byte, path string) int {
 	if len(match) == 3 {
 		index, _ := strconv.Atoi(match[2])
 		section := rootKey[match[1]]
-		lines := strings.Split(string(source), "\n")
-		inside, seen := false, -1
-		for i, line := range lines {
-			if !strings.HasPrefix(line, " ") {
-				inside = strings.HasPrefix(line, section+":")
-				continue
-			}
-			if inside && strings.HasPrefix(line, "  - ") {
-				seen++
-				if seen == index {
-					return i + 1
+		var node yaml.Node
+		if err := yaml.Unmarshal(source, &node); err == nil && len(node.Content) > 0 {
+			mapping := node.Content[0]
+			for i := 0; i+1 < len(mapping.Content); i += 2 {
+				if mapping.Content[i].Value == section {
+					sequence := mapping.Content[i+1]
+					if sequence.Kind == yaml.SequenceNode && index < len(sequence.Content) {
+						return sequence.Content[index].Line
+					}
 				}
 			}
 		}
