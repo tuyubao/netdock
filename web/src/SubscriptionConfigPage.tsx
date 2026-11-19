@@ -148,6 +148,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   async function save() {
     if (!payload || saving || hasDirtySource) return
     setSaving(true); setConflict(false)
+    sourceVersions.current.clash++; sourceVersions.current.surge++
     const version = configVersion.current
     try {
       const saved = await api.updateSubscriptionConfig(payload)
