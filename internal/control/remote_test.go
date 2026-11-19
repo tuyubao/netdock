@@ -247,6 +247,10 @@ func TestRemoteEffectiveConfigApplyCarriesNoRollbackAndConvergesOperation(t *tes
 	if !payload.NoRollback || payload.OperationID != "apply-remote" || payload.ProposedPlan != "RESTART" {
 		t.Fatalf("payload=%+v", payload)
 	}
+	if payload.NodeAdvertisedHost != "edge.example.com" || len(payload.Inbounds) != 1 ||
+		payload.Inbounds[0].Tag != "trojan-tls" || payload.Inbounds[0].ServerName != "edge.example.com" {
+		t.Fatalf("health metadata missing from effective apply payload: %+v", payload)
+	}
 	commands := mustCommands(t, f.control)
 	if _, err := commands.Lease(ctx, f.nodeID, time.Second); err != nil {
 		t.Fatal(err)
@@ -268,6 +272,45 @@ func TestRemoteEffectiveConfigApplyCarriesNoRollbackAndConvergesOperation(t *tes
 	}
 	if state != "SUCCEEDED" || applied != prepared.SHA256 {
 		t.Fatalf("state=%s applied=%s", state, applied)
+	}
+}
+
+func TestRemoteEffectiveConfigFailureTracksTheConfigurationLeftActive(t *testing.T) {
+	f := newRemoteFixture(t)
+	ctx := context.Background()
+	content := []byte(`{"inbounds":[]}`)
+	prepared := &config.PreparedDocument{Effective: content, SHA256: agentproto.Digest(content), Generation: 7}
+	if _, err := f.control.db.Exec(`INSERT INTO effective_configs(node_id,editable_ciphertext,editable_nonce,key_version,desired_sha256,applied_sha256,created_at_ms,updated_at_ms) VALUES(?,X'01',X'000000000000000000000000',1,?,'old',1,1)`, f.nodeID, prepared.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.control.db.Exec(`INSERT INTO config_apply_operations(id,node_id,state,source,candidate_sha256,generation,created_at_ms,updated_at_ms) VALUES('apply-degraded',?,'VALIDATING','INBOUND',?,7,1,1)`, f.nodeID, prepared.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	command, err := f.remote.ApplyEffective(ctx, f.nodeID, "apply-degraded", prepared, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := mustCommands(t, f.control)
+	if _, err := commands.Lease(ctx, f.nodeID, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	result := agentproto.ApplyConfigResult{OperationID: "apply-degraded", AppliedPlan: "RESTART", Generation: 7, ConfigSHA256: prepared.SHA256, ObservedActiveSHA256: prepared.SHA256, Healthy: false, Degraded: true}
+	encoded, _ := json.Marshal(result)
+	if _, err := commands.RecordResult(ctx, f.nodeID, agentproto.CommandResult{CommandID: command.ID, NodeID: f.nodeID, State: agentproto.StateFailed, Result: encoded, ResultSHA256: agentproto.Digest(encoded), ErrorCode: "HEALTH_CHECK_FAILED"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.worker.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var state, applied string
+	if err := f.control.db.QueryRow(`SELECT state FROM config_apply_operations WHERE id='apply-degraded'`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.control.db.QueryRow(`SELECT applied_sha256 FROM effective_configs WHERE node_id=?`, f.nodeID).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if state != "FAILED" || applied != prepared.SHA256 {
+		t.Fatalf("state=%s applied=%s want failed operation with active digest %s", state, applied, prepared.SHA256)
 	}
 }
 

@@ -461,11 +461,19 @@ func (r *RemoteService) ApplyEffective(ctx context.Context, nodeID, operationID 
 	if prepared == nil || prepared.SHA256 == "" {
 		return nil, core.NewError(core.ErrInvalidArgument, "control.RemoteService.ApplyEffective", "prepared configuration is required")
 	}
+	node, err := r.nodes.Find(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	inbounds, err := r.inboundSpecs(ctx, nodeID, node.AdvertisedHost)
+	if err != nil {
+		return nil, err
+	}
 	payload := agentproto.ApplyConfigPayload{
 		OperationID: operationID, ProposedPlan: "RESTART", NoRollback: true,
 		Generation: prepared.Generation, ConfigSHA256: prepared.SHA256,
 		Config: prepared.Effective, ExpectedActiveSHA256: expectedActiveSHA256,
-		Reason: "effective-config",
+		Reason: "effective-config", Inbounds: inbounds, NodeAdvertisedHost: node.AdvertisedHost,
 	}
 	command, err := r.commands.Enqueue(ctx, EnqueueRequest{NodeID: nodeID,
 		Type: agentproto.CommandApplyConfig, Generation: prepared.Generation,
@@ -714,8 +722,8 @@ func (w *ResultWorker) convergeEffectiveApply(ctx context.Context, command Comma
 	now := w.now().UnixMilli()
 	var result agentproto.ApplyConfigResult
 	_ = json.Unmarshal(command.Result, &result)
-	succeeded := command.State == agentproto.StateSucceeded && result.Healthy && !result.RolledBack &&
-		result.ObservedActiveSHA256 == subject && result.OperationID == operationID
+	activeObserved := !result.RolledBack && result.ObservedActiveSHA256 == subject && result.OperationID == operationID
+	succeeded := command.State == agentproto.StateSucceeded && result.Healthy && activeObserved
 	state, code, message := "FAILED", command.ErrorCode, "the remote configuration apply failed"
 	if succeeded {
 		state, code, message = "SUCCEEDED", "", ""
@@ -724,7 +732,7 @@ func (w *ResultWorker) convergeEffectiveApply(ctx context.Context, command Comma
 		if _, err := tx.ExecContext(ctx, `UPDATE config_apply_operations SET state=?,error_code=NULLIF(?,''),error_message=?,updated_at_ms=?,finished_at_ms=? WHERE id=? AND node_id=?`, state, code, message, now, now, operationID, nodeID); err != nil {
 			return err
 		}
-		if succeeded {
+		if activeObserved {
 			if _, err := tx.ExecContext(ctx, `UPDATE effective_configs SET applied_sha256=?,updated_at_ms=? WHERE node_id=? AND desired_sha256=?`, subject, now, nodeID, subject); err != nil {
 				return err
 			}
