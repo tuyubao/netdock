@@ -241,6 +241,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.PUT("/subscription-config", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.updateSubscriptionConfig)
 	protected.POST("/subscription-config/validate", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.validateSubscriptionConfig)
 	protected.POST("/subscription-config/preview", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.previewSubscriptionConfig)
+	protected.POST("/subscription-config/source/render", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.renderSubscriptionConfigSource)
+	protected.POST("/subscription-config/source/parse", auth.RequireRoles(auth.RoleOwner, auth.RoleAdmin), s.parseSubscriptionConfigSource)
 	protected.POST("/subscriptions", s.createSubscription)
 	protected.POST("/subscriptions/:id/rotate", s.rotateSubscription)
 	protected.DELETE("/subscriptions/:id", s.revokeSubscription)

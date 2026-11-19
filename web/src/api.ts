@@ -1,4 +1,4 @@
-import type { Admin, AgentCertificate, AgentCommand, Announcement, AuditEntry, ClientDownload, ConfigApplyOperation, CreatedSubscription, CurrentSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EffectiveConfig, EnrollmentToken, Inbound, InboundApplyResult, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, NodeStatus, Overview, PolicyAction, PolicyStatus, PortalOverview, RemoteAccepted, Revision, SubscriptionConfig, SubscriptionFieldError, SubscriptionPreview, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
+import type { Admin, AgentCertificate, AgentCommand, Announcement, AuditEntry, ClientDownload, ConfigApplyOperation, CreatedSubscription, CurrentSubscription, Deployment, DiagnosticRun, DiagnosticTarget, Draft, EffectiveConfig, EnrollmentToken, Inbound, InboundApplyResult, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, NodeStatus, Overview, PolicyAction, PolicyStatus, PortalOverview, RemoteAccepted, Revision, SubscriptionConfig, SubscriptionFieldError, SubscriptionPreview, SubscriptionSourceError, SubscriptionToken, SystemStatus, TrafficReport, WebhookView, Worker } from './types'
 
 const CSRF_STORAGE = 'netdock.csrf'
 const CSRF_COOKIE = 'netdock_session_csrf'
@@ -192,6 +192,8 @@ export const api = {
   updateSubscriptionConfig: (value: unknown) => request<SubscriptionConfig>('/api/v1/subscription-config', { method: 'PUT', body: JSON.stringify(value) }),
   validateSubscriptionConfig: (value: unknown) => request<{ valid:boolean;errors:SubscriptionFieldError[];config:SubscriptionConfig }>('/api/v1/subscription-config/validate', { method: 'POST', body: JSON.stringify(value) }),
   previewSubscriptionConfig: (value: unknown, format: 'clash'|'surge') => requestText(`/api/v1/subscription-config/preview?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
+  renderSubscriptionSource: (value: unknown, format: 'clash'|'surge') => request<{source:string}>(`/api/v1/subscription-config/source/render?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
+  parseSubscriptionSource: (config: unknown, source: string, format: 'clash'|'surge') => request<{valid:boolean;errors:SubscriptionSourceError[];config:SubscriptionConfig}>(`/api/v1/subscription-config/source/parse?format=${format}`, { method: 'POST', body: JSON.stringify({ config, source }) }),
   policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),
   policyActions: (userID: string) => request<{ actions: PolicyAction[] }>(`/api/v1/policies/${encodeURIComponent(userID)}/actions?limit=50`),
   updatePolicy: (userID: string, value: unknown) => request<PolicyStatus>(`/api/v1/users/${encodeURIComponent(userID)}/policy`, { method: 'PATCH', body: JSON.stringify(value) }),

@@ -32,6 +32,7 @@ export type SubscriptionPolicyGroup = { id:string;name:string;type:'select'|'url
 export type SubscriptionRoutingRule = { id:string;enabled:boolean;type:'domain'|'domain_suffix'|'domain_keyword'|'ip_cidr'|'ip_cidr6'|'geoip';value:string;policy:string;no_resolve:boolean;position:number }
 export type SubscriptionConfig = { revision:number;title:string;description:string;default_policy:string;clash_mixed_port:number;surge_log_level:'notify'|'info'|'verbose'|'warning';client_cards:SubscriptionClientCard[];groups:SubscriptionPolicyGroup[];rules:SubscriptionRoutingRule[];updated_at_ms:number;updated_by_admin_id?:string }
 export type SubscriptionFieldError = { path:string;code:string;message:string }
+export type SubscriptionSourceError = { line:number;path:string;code:string;message:string }
 export type CreatedSubscription = { token:string;url:string;url_complete:boolean;subscription:SubscriptionToken }
 export type SubscriptionPreview = { contentType:string;warnings:number;text:string }
 export type PolicyAction = { id:string;kind:string;trigger_key:string;action:string;state:string;usage_cycle_id?:string;attempts:number;error_code?:string;created_at_ms:number;updated_at_ms:number }

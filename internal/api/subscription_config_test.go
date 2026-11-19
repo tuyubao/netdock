@@ -106,3 +106,54 @@ func TestSubscriptionConfigRejectsUnknownFieldsAndRequiresCSRF(t *testing.T) {
 		t.Fatalf("missing CSRF status=%d body=%s", response.Code, response.Body.String())
 	}
 }
+
+func TestSubscriptionConfigSourceRenderParseAndProtection(t *testing.T) {
+	e := newAPIEnv(t)
+	owner := e.login(t)
+	config := validSubscriptionConfigBody(1)
+	body, _ := json.Marshal(config)
+	rendered := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/render?format=clash", body, owner.cookie, owner.csrf)
+	if rendered.Code != http.StatusOK || !strings.Contains(rendered.Body.String(), `mixed-port: 7890`) || !strings.Contains(rendered.Body.String(), `NETDOCK_MANAGED`) {
+		t.Fatalf("render status=%d body=%s", rendered.Code, rendered.Body.String())
+	}
+	var sourceBody struct {
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(rendered.Body.Bytes(), &sourceBody); err != nil {
+		t.Fatal(err)
+	}
+	sourceBody.Source = strings.Replace(sourceBody.Source, "mixed-port: 7890", "mixed-port: 7891", 1)
+	parseBody, _ := json.Marshal(map[string]any{"config": config, "source": sourceBody.Source})
+	parsed := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/parse?format=clash", parseBody, owner.cookie, owner.csrf)
+	if parsed.Code != http.StatusOK || !strings.Contains(parsed.Body.String(), `"valid":true`) || !strings.Contains(parsed.Body.String(), `"clash_mixed_port":7891`) {
+		t.Fatalf("parse status=%d body=%s", parsed.Code, parsed.Body.String())
+	}
+	protectedBody, _ := json.Marshal(map[string]any{"config": config, "source": "mixed-port: 7890\nproxies:\n  - name: injected\n"})
+	protected := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/parse?format=clash", protectedBody, owner.cookie, owner.csrf)
+	if protected.Code != http.StatusBadRequest || !strings.Contains(protected.Body.String(), `"code":"managed"`) {
+		t.Fatalf("protected status=%d body=%s", protected.Code, protected.Body.String())
+	}
+	malformedBody, _ := json.Marshal(map[string]any{"config": config, "source": "mixed-port: [\n"})
+	malformed := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/parse?format=clash", malformedBody, owner.cookie, owner.csrf)
+	if malformed.Code != http.StatusBadRequest || !strings.Contains(malformed.Body.String(), `"line":1`) || !strings.Contains(malformed.Body.String(), `"code":"syntax"`) {
+		t.Fatalf("malformed status=%d body=%s", malformed.Code, malformed.Body.String())
+	}
+	unknown := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/render?format=links", body, owner.cookie, owner.csrf)
+	if unknown.Code != http.StatusBadRequest || !strings.Contains(unknown.Body.String(), "INVALID_FORMAT") {
+		t.Fatalf("unknown status=%d body=%s", unknown.Code, unknown.Body.String())
+	}
+}
+
+func TestSubscriptionConfigSourceRequiresOwnerOrAdmin(t *testing.T) {
+	e := newAPIEnv(t)
+	if _, err := e.adminRepo.CreateWithRole(context.Background(), "viewer-source", "viewer correct horse battery", auth.RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	viewer := e.loginAs(t, "viewer-source", "viewer correct horse battery")
+	body, _ := json.Marshal(validSubscriptionConfigBody(1))
+	for _, path := range []string{"/api/v1/subscription-config/source/render?format=surge", "/api/v1/subscription-config/source/parse?format=surge"} {
+		if response := e.do(t, http.MethodPost, path, body, viewer.cookie, viewer.csrf); response.Code != http.StatusForbidden {
+			t.Fatalf("viewer %s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+	}
+}

@@ -465,6 +465,42 @@ paths:
         "200": { description: Rendered credential-free preview }
         "400": { description: INVALID_FORMAT or validation errors }
         "403": { description: READ_ONLY }
+  /api/v1/subscription-config/source/render:
+    post:
+      summary: Render credential-safe editable source from a proposed subscription configuration
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - name: format
+          in: query
+          required: true
+          schema: { type: string, enum: [clash, surge] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionConfigUpdate" }
+      responses:
+        "200": { description: Editable source with managed proxy placeholders }
+        "400": { description: INVALID_FORMAT or validation errors }
+        "403": { description: READ_ONLY }
+  /api/v1/subscription-config/source/parse:
+    post:
+      summary: Parse credential-safe editable source into the canonical subscription configuration
+      security: [{ sessionCookie: [], csrfToken: [] }]
+      parameters:
+        - name: format
+          in: query
+          required: true
+          schema: { type: string, enum: [clash, surge] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionSourceParseRequest" }
+      responses:
+        "200": { description: Parsed canonical configuration }
+        "400": { description: INVALID_FORMAT, syntax, validation, or managed-section errors }
+        "403": { description: READ_ONLY }
   /api/v1/subscriptions:
     get:
       summary: List subscription token metadata
@@ -2203,6 +2239,12 @@ components:
           required: [expected_revision]
           properties:
             expected_revision: { type: integer, format: int64, minimum: 1 }
+    SubscriptionSourceParseRequest:
+      type: object
+      required: [config, source]
+      properties:
+        config: { $ref: "#/components/schemas/SubscriptionConfigUpdate" }
+        source: { type: string }
     Node:
       type: object
       properties:

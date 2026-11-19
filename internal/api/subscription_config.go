@@ -23,6 +23,11 @@ type subscriptionConfigRequest struct {
 	Rules            []subscription.RoutingRule `json:"rules"`
 }
 
+type subscriptionSourceParseRequest struct {
+	Config subscriptionConfigRequest `json:"config"`
+	Source string                    `json:"source"`
+}
+
 func (r subscriptionConfigRequest) config() subscription.Config {
 	return subscription.Config{
 		Title: r.Title, Description: r.Description, DefaultPolicy: r.DefaultPolicy,
@@ -80,6 +85,58 @@ func (s *server) previewSubscriptionConfig(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-NetDock-Warnings", itoaHeader(len(rendered.Warnings)))
 	c.Data(http.StatusOK, rendered.ContentType, rendered.Content)
+}
+
+func editableSubscriptionFormat(c *gin.Context) (subscription.Format, bool) {
+	format, err := subscription.ParseFormat(strings.TrimSpace(c.Query("format")))
+	if err != nil || (format != subscription.FormatClash && format != subscription.FormatSurge) {
+		writeError(c, http.StatusBadRequest, "INVALID_FORMAT", "the subscription format is invalid")
+		return "", false
+	}
+	return format, true
+}
+
+func (s *server) renderSubscriptionConfigSource(c *gin.Context) {
+	format, ok := editableSubscriptionFormat(c)
+	if !ok {
+		return
+	}
+	req, ok := decodeSubscriptionConfig(c)
+	if !ok {
+		return
+	}
+	normalized, problems := s.cfg.Subscriptions.ValidateConfig(req.config())
+	if len(problems) != 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"valid": false, "errors": problems})
+		return
+	}
+	source, err := subscription.RenderEditableSource(normalized, format)
+	if err != nil {
+		mapError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"source": string(source)})
+}
+
+func (s *server) parseSubscriptionConfigSource(c *gin.Context) {
+	format, ok := editableSubscriptionFormat(c)
+	if !ok {
+		return
+	}
+	var req subscriptionSourceParseRequest
+	if err := decodeJSON(c, &req); err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "the request body is invalid")
+		return
+	}
+	current := req.Config.config()
+	current.Revision = req.Config.ExpectedRevision
+	parsed, problems := subscription.ParseEditableSource(current, format, []byte(req.Source))
+	if len(problems) != 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"valid": false, "errors": problems})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"valid": true, "errors": []subscription.SourceError{}, "config": parsed})
 }
 
 func (s *server) updateSubscriptionConfig(c *gin.Context) {
