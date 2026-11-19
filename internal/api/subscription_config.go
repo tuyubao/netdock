@@ -69,7 +69,7 @@ func (s *server) previewSubscriptionConfig(c *gin.Context) {
 		return
 	}
 	format, err := subscription.ParseFormat(strings.TrimSpace(c.Query("format")))
-	if err != nil || (format != subscription.FormatClash && format != subscription.FormatSurge) {
+	if err != nil {
 		writeError(c, http.StatusBadRequest, "INVALID_FORMAT", "the subscription format is invalid")
 		return
 	}

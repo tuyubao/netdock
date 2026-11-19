@@ -59,6 +59,9 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '选择 Surge' }))
     expect(screen.getByLabelText('Surge 日志级别')).toBeTruthy()
     expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '选择 Links' }))
+    await waitFor(() => expect(apiMock.previewSubscriptionConfig).toHaveBeenCalledWith(expect.anything(), 'links'))
+    expect(screen.getByText(/mixed-port: 7890/)).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
     await waitFor(() => expect(apiMock.updateSubscriptionConfig).toHaveBeenCalledTimes(1))

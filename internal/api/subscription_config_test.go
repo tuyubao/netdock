@@ -55,6 +55,12 @@ func TestSubscriptionConfigManagementRBACValidationPreviewAndConflict(t *testing
 	if preview.Code != http.StatusOK || !strings.Contains(preview.Body.String(), "[Proxy Group]") || strings.Contains(preview.Body.String(), "setup-secret") {
 		t.Fatalf("preview status=%d body=%s", preview.Code, preview.Body.String())
 	}
+	for _, format := range []string{"links", "singbox", "netdock"} {
+		preview = e.do(t, http.MethodPost, "/api/v1/subscription-config/preview?format="+format, body, owner.cookie, owner.csrf)
+		if preview.Code != http.StatusOK || preview.Body.Len() == 0 {
+			t.Fatalf("%s preview status=%d body=%s", format, preview.Code, preview.Body.String())
+		}
+	}
 
 	updated := e.do(t, http.MethodPut, "/api/v1/subscription-config", body, owner.cookie, owner.csrf)
 	if updated.Code != http.StatusOK || !strings.Contains(updated.Body.String(), `"revision":2`) {

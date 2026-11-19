@@ -90,6 +90,7 @@ func TestEditableSourceRejectsUnknownAndIncompleteDocuments(t *testing.T) {
 	}{
 		{FormatClash, "mixed-port: 7890\nproxies: NETDOCK_MANAGED\nunknown-secret: value\n"},
 		{FormatClash, "mixed-port: 7890\nproxies: NETDOCK_MANAGED\n---\nproxies: NETDOCK_MANAGED\n"},
+		{FormatClash, "mixed-port: 7890\nproxies: NETDOCK_MANAGED\nfinal-policy: DIRECT\n"},
 		{FormatSurge, "[General]\nunknown = value\n[Proxy]\n# NETDOCK_MANAGED\n[Proxy Group]\n[Rule]\n"},
 		{FormatSurge, "[General]\nloglevel = info\nfinal-policy = DIRECT\n[Proxy Group]\n[Rule]\n"},
 		{FormatSurge, "[General]\nloglevel = info\nfinal-policy = DIRECT\n[Proxy]\n# NETDOCK_MANAGED\n[Proxy Group]\n[Rule]\nDOMAIN,example.com,DIRECT,unsupported\n"},

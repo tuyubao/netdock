@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -83,7 +84,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 				fmt.Fprintf(&out, ", %s", member.Target)
 			}
 			if group.Type != GroupSelect {
-				fmt.Fprintf(&out, ", url=%s, interval=%d", strings.ReplaceAll(group.TestURL, ",", "%2C"), group.IntervalSeconds)
+				fmt.Fprintf(&out, ", url=%s, interval=%d", url.QueryEscape(group.TestURL), group.IntervalSeconds)
 			}
 			out.WriteByte('\n')
 		}
@@ -130,23 +131,34 @@ func parseEditableClash(current Config, source []byte) (Config, []SourceError) {
 		return current, []SourceError{{Line: line, Path: "source", Code: "syntax", Message: "only one YAML document is allowed"}}
 	}
 	if marker, ok := doc.Proxies.(string); !ok || marker != managedProxyMarker {
-		return current, []SourceError{{Line: yamlKeyLine(source, "proxies"), Path: "proxies", Code: "managed", Message: "proxy nodes and credentials are managed by NetDock"}}
+		line := yamlKeyLine(source, "proxies")
+		if line == 0 {
+			line = 1
+		}
+		return current, []SourceError{{Line: line, Path: "proxies", Code: "managed", Message: "proxy nodes and credentials are managed by NetDock"}}
+	}
+	for _, key := range []string{"mixed-port", "proxy-groups", "rules", "final-policy"} {
+		if !yamlHasRootKey(source, key) {
+			return current, []SourceError{{Line: 1, Path: key, Code: "required", Message: "required editable section is missing"}}
+		}
 	}
 	next := current
 	next.ClashMixedPort = doc.MixedPort
 	next.DefaultPolicy = doc.FinalPolicy
 	next.Groups = groupsFromEditable(current.Groups, doc.ProxyGroups)
 	next.Rules = rulesFromEditable(current.Rules, doc.Rules)
-	return validateEditableResult(current, next)
+	return validateEditableResult(current, next, func(path string) int { return clashProblemLine(source, path) })
 }
 
 func groupsFromEditable(current []PolicyGroup, source []editableGroup) []PolicyGroup {
 	out := make([]PolicyGroup, 0, len(source))
+	used := currentGroupIDs(current)
 	for index, item := range source {
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
-			id = nextSourceID("source-group", index+1, currentGroupIDs(current))
+			id = nextSourceID("source-group", index+1, used)
 		}
+		used[id] = true
 		group := PolicyGroup{ID: id, Name: item.Name, Type: item.Type, Position: index, TestURL: item.TestURL, IntervalSeconds: item.IntervalSeconds}
 		for memberIndex, target := range item.Members {
 			group.Members = append(group.Members, GroupMember{Target: strings.TrimSpace(target), Position: memberIndex})
@@ -158,24 +170,30 @@ func groupsFromEditable(current []PolicyGroup, source []editableGroup) []PolicyG
 
 func rulesFromEditable(current []RoutingRule, source []editableRule) []RoutingRule {
 	out := make([]RoutingRule, 0, len(source))
+	used := currentRuleIDs(current)
 	for index, item := range source {
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
-			id = nextSourceID("source-rule", index+1, currentRuleIDs(current))
+			id = nextSourceID("source-rule", index+1, used)
 		}
+		used[id] = true
 		out = append(out, RoutingRule{ID: id, Enabled: item.Enabled, Type: item.Type, Value: item.Value, Policy: item.Policy, NoResolve: item.NoResolve, Position: index})
 	}
 	return out
 }
 
-func validateEditableResult(current, next Config) (Config, []SourceError) {
+func validateEditableResult(current, next Config, lineForPath func(string) int) (Config, []SourceError) {
 	normalized, problems := NormalizeAndValidateConfig(next)
 	if len(problems) == 0 {
 		return normalized, nil
 	}
 	out := make([]SourceError, 0, len(problems))
 	for _, problem := range problems {
-		out = append(out, SourceError{Line: 1, Path: problem.Path, Code: problem.Code, Message: problem.Message})
+		line := lineForPath(problem.Path)
+		if line == 0 {
+			line = 1
+		}
+		out = append(out, SourceError{Line: line, Path: problem.Path, Code: problem.Code, Message: problem.Message})
 	}
 	return current, out
 }
@@ -201,6 +219,39 @@ func yamlKeyLine(source []byte, key string) int {
 			if node.Content[0].Content[i].Value == key {
 				return node.Content[0].Content[i].Line
 			}
+		}
+	}
+	return 0
+}
+
+func yamlHasRootKey(source []byte, key string) bool { return yamlKeyLine(source, key) > 0 }
+
+var indexedSourcePath = regexp.MustCompile(`^(groups|rules)\[([0-9]+)\]`)
+
+func clashProblemLine(source []byte, path string) int {
+	rootKey := map[string]string{"clash_mixed_port": "mixed-port", "default_policy": "final-policy", "groups": "proxy-groups", "rules": "rules"}
+	match := indexedSourcePath.FindStringSubmatch(path)
+	if len(match) == 3 {
+		index, _ := strconv.Atoi(match[2])
+		section := rootKey[match[1]]
+		lines := strings.Split(string(source), "\n")
+		inside, seen := false, -1
+		for i, line := range lines {
+			if !strings.HasPrefix(line, " ") {
+				inside = strings.HasPrefix(line, section+":")
+				continue
+			}
+			if inside && strings.HasPrefix(line, "  - ") {
+				seen++
+				if seen == index {
+					return i + 1
+				}
+			}
+		}
+	}
+	for prefix, key := range rootKey {
+		if strings.HasPrefix(path, prefix) {
+			return yamlKeyLine(source, key)
 		}
 	}
 	return 1
@@ -244,6 +295,8 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 	section, pendingID := "", ""
 	seenSections := map[string]bool{}
 	managedMarker := false
+	pathLines := map[string]int{}
+	usedGroupIDs, usedRuleIDs := currentGroupIDs(current.Groups), currentRuleIDs(current.Rules)
 	scanner := bufio.NewScanner(bytes.NewReader(source))
 	lineNumber := 0
 	for scanner.Scan() {
@@ -293,8 +346,10 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 			switch key {
 			case "loglevel":
 				next.SurgeLogLevel = value
+				pathLines["surge_log_level"] = lineNumber
 			case "final-policy":
 				next.DefaultPolicy = value
+				pathLines["default_policy"] = lineNumber
 			default:
 				return current, syntaxSourceError(lineNumber, "unsupported General setting")
 			}
@@ -309,12 +364,18 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 			}
 			id := pendingID
 			if id == "" {
-				id = nextSourceID("source-group", len(next.Groups)+1, currentGroupIDs(current.Groups))
+				id = nextSourceID("source-group", len(next.Groups)+1, usedGroupIDs)
 			}
+			usedGroupIDs[id] = true
+			pathLines[fmt.Sprintf("groups[%d]", len(next.Groups))] = lineNumber
 			group := PolicyGroup{ID: id, Name: name, Type: parseSurgeGroupType(parts[0]), Position: len(next.Groups)}
 			for _, part := range parts[1:] {
 				if strings.HasPrefix(part, "url=") {
-					group.TestURL = strings.ReplaceAll(strings.TrimPrefix(part, "url="), "%2C", ",")
+					decoded, err := url.QueryUnescape(strings.TrimPrefix(part, "url="))
+					if err != nil {
+						return current, syntaxSourceError(lineNumber, "invalid encoded probe URL")
+					}
+					group.TestURL = decoded
 				} else if strings.HasPrefix(part, "interval=") {
 					var err error
 					group.IntervalSeconds, err = strconv.Atoi(strings.TrimPrefix(part, "interval="))
@@ -341,8 +402,10 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 			}
 			id := pendingID
 			if id == "" {
-				id = nextSourceID("source-rule", len(next.Rules)+1, currentRuleIDs(current.Rules))
+				id = nextSourceID("source-rule", len(next.Rules)+1, usedRuleIDs)
 			}
+			usedRuleIDs[id] = true
+			pathLines[fmt.Sprintf("rules[%d]", len(next.Rules))] = lineNumber
 			ruleType, ok := parseSurgeRuleType(parts[0])
 			if !ok {
 				return current, []SourceError{{Line: lineNumber, Path: "rules", Code: "enum", Message: "unsupported rule type"}}
@@ -367,7 +430,17 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 	if !managedMarker {
 		return current, []SourceError{{Line: 1, Path: "proxy", Code: "managed", Message: "managed proxy marker is required"}}
 	}
-	return validateEditableResult(current, next)
+	return validateEditableResult(current, next, func(path string) int {
+		if line := pathLines[path]; line != 0 {
+			return line
+		}
+		for prefix, line := range pathLines {
+			if strings.HasPrefix(path, prefix+".") {
+				return line
+			}
+		}
+		return 1
+	})
 }
 
 func splitAssignment(value string) (string, string, bool) {

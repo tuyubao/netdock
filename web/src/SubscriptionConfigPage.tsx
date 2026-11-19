@@ -22,7 +22,9 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   const [sourceDirty, setSourceDirty] = useState<Partial<Record<SourceFormat,boolean>>>({})
   const [sourceErrors, setSourceErrors] = useState<SubscriptionSourceError[]>([])
   const [sourceLoading, setSourceLoading] = useState(false)
+  const [generatedPreview, setGeneratedPreview] = useState('')
   const sourceVersions = useRef<Record<SourceFormat,number>>({ clash: 0, surge: 0 })
+  const configVersion = useRef(0)
   const [conflict, setConflict] = useState(false)
   const [ruleDraft, setRuleDraft] = useState<RuleDraft | null>(null)
   const [ruleSearch, setRuleSearch] = useState('')
@@ -65,8 +67,17 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   const visibleRuleCount = useMemo(() => config?.rules.filter((rule) =>
     `${rule.type} ${rule.value} ${rule.policy}`.toLowerCase().includes(ruleSearch.trim().toLowerCase())).length ?? 0, [config, ruleSearch])
 
+  useEffect(() => {
+    if (!payload || selectedClient === 'clash' || selectedClient === 'surge') { setGeneratedPreview(''); return }
+    let active = true
+    api.previewSubscriptionConfig(payload, selectedClient).then((result) => { if (active) setGeneratedPreview(result.text) }).catch((error) => { if (active) fail(errorText(locale, error)) })
+    return () => { active = false }
+  }, [payload, selectedClient])
+
   function patch(value: Partial<SubscriptionConfig>) {
+    if (hasDirtySource) return
     setConfig((current) => current ? { ...current, ...value } : current)
+    configVersion.current++
     setSourceDrafts({}); setSourceDirty({}); setSourceErrors([])
     sourceVersions.current.clash++; sourceVersions.current.surge++
   }
@@ -86,6 +97,10 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   function selectClient(client: ClientKey) {
     if (client === selectedClient || !leaveSourceAllowed()) return
     if (selectedClient === 'clash' || selectedClient === 'surge') sourceVersions.current[selectedClient]++
+    if (selectedClient === 'clash' || selectedClient === 'surge') {
+      setSourceDrafts((current) => { const next = { ...current }; delete next[selectedClient]; return next })
+      setSourceDirty((current) => ({ ...current, [selectedClient]: false }))
+    }
     setSelectedClient(client); setEditorMode('form'); setSourceErrors([])
   }
   async function openSource() {
@@ -94,9 +109,10 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     if (sourceDrafts[format] !== undefined) { setEditorMode('source'); return }
     setSourceLoading(true); setSourceErrors([])
     const version = sourceVersions.current[format]
+    const canonicalVersion = configVersion.current
     try {
       const result = await api.renderSubscriptionSource(payload, format)
-      if (sourceVersions.current[format] !== version || selectedClient !== format) return
+      if (sourceVersions.current[format] !== version || configVersion.current !== canonicalVersion || selectedClient !== format) return
       setSourceDrafts((current) => ({ ...current, [format]: result.source }))
       setSourceDirty((current) => ({ ...current, [format]: false }))
       setEditorMode('source')
@@ -107,12 +123,14 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     if (!payload || (selectedClient !== 'clash' && selectedClient !== 'surge')) return
     const format = selectedClient as SourceFormat
     const version = sourceVersions.current[format]
+    const canonicalVersion = configVersion.current
     const source = sourceDrafts[format] ?? ''
     try {
       const result = await api.parseSubscriptionSource(payload, source, format)
-      if (sourceVersions.current[format] !== version || selectedClient !== format) return
+      if (sourceVersions.current[format] !== version || configVersion.current !== canonicalVersion || selectedClient !== format) return
       if (!result.valid) { setSourceErrors(result.errors); return }
       setConfig({ ...result.config, client_cards: result.config.client_cards ?? [], groups: result.config.groups ?? [], rules: result.config.rules ?? [] })
+      configVersion.current++
       setSourceErrors([]); setSourceDrafts({}); setSourceDirty({}); setEditorMode('form')
       sourceVersions.current.clash++; sourceVersions.current.surge++
     } catch (error) { fail(errorText(locale, error)) }
@@ -120,7 +138,14 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   async function save() {
     if (!payload || saving || hasDirtySource) return
     setSaving(true); setConflict(false)
-    try { setConfig(await api.updateSubscriptionConfig(payload)); setProblems([]) }
+    const version = configVersion.current
+    try {
+      const saved = await api.updateSubscriptionConfig(payload)
+      if (configVersion.current !== version) return
+      setConfig(saved); configVersion.current++
+      sourceVersions.current.clash++; sourceVersions.current.surge++
+      setSourceDrafts({}); setProblems([])
+    }
     catch (error) {
       if ((error as APIError).status === 409) setConflict(true)
       else fail(errorText(locale, error))
@@ -152,27 +177,27 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       {editable && <div className="header-actions"><button className="table-button" onClick={validate} disabled={hasDirtySource}><Check size={15}/>{say(locale, '校验', 'Validate')}</button><button className="primary" onClick={save} disabled={saving || hasDirtySource}><Save size={15}/>{say(locale, '保存配置', 'Save configuration')}</button></div>}
     </div>
     {!editable && <div className="read-only-note">{say(locale, '只读角色可以查看配置和顺序，但不能修改或预览凭据结构。', 'Viewers can inspect configuration and ordering, but cannot modify it or preview credential structure.')}</div>}
-    {conflict && <div className="inline-warning subscription-conflict"><span>{say(locale, '配置已被其他管理员更新，请重新加载。', 'Another administrator updated this configuration. Reload it.')}</span><button className="table-button" onClick={() => void load()}>{say(locale, '重新加载', 'Reload')}</button></div>}
+    {conflict && <div className="inline-warning subscription-conflict"><span>{say(locale, '配置已被其他管理员更新，请重新加载。', 'Another administrator updated this configuration. Reload it.')}</span><button className="table-button" onClick={() => { if (leaveSourceAllowed()) void load() }}>{say(locale, '重新加载', 'Reload')}</button></div>}
     {problems.length > 0 && <div className="inline-warning"><strong>{say(locale, '配置未通过校验', 'Configuration validation failed')}</strong><ul>{problems.map((item) => <li key={`${item.path}-${item.code}`}><code>{item.path}</code> {item.message}</li>)}</ul></div>}
     {hasDirtySource && <div className="inline-warning">{say(locale, '源码有尚未同步到表单的修改；同步后才能校验或保存。', 'Apply source changes to the form before validating or saving.')}</div>}
 
     <section className="subscription-client-cards" aria-label={say(locale, '客户端入口', 'Client entries')}>
       {config.client_cards.map((card, index) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
         <button className="client-card-select" aria-label={`${say(locale, '选择', 'Select')} ${clientNames[card.client]}`} aria-pressed={selectedClient === card.client} onClick={() => selectClient(card.client)}><strong>{clientNames[card.client]}</strong><span>{card.enabled ? say(locale, '已启用', 'Enabled') : say(locale, '未启用', 'Disabled')}</span></button>
-        <div className="client-card-controls"><label><input aria-label={`${say(locale, '启用', 'Enable')} ${clientNames[card.client]}`} type="checkbox" disabled={!editable || (card.enabled && config.client_cards.filter((item) => item.enabled).length === 1)} checked={card.enabled} onChange={(e) => patch({ client_cards: config.client_cards.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item) })}/><span aria-hidden="true">{say(locale, '启用', 'Enable')}</span></label><button disabled={!editable || index === 0} aria-label={`${say(locale, '上移', 'Move up')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index - 1) })}><ArrowUp size={15}/></button><button disabled={!editable || index === config.client_cards.length - 1} aria-label={`${say(locale, '下移', 'Move down')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index + 1) })}><ArrowDown size={15}/></button></div>
+        <div className="client-card-controls"><label><input aria-label={`${say(locale, '启用', 'Enable')} ${clientNames[card.client]}`} type="checkbox" disabled={!editable || saving || hasDirtySource || (card.enabled && config.client_cards.filter((item) => item.enabled).length === 1)} checked={card.enabled} onChange={(e) => patch({ client_cards: config.client_cards.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item) })}/><span aria-hidden="true">{say(locale, '启用', 'Enable')}</span></label><button disabled={!editable || saving || hasDirtySource || index === 0} aria-label={`${say(locale, '上移', 'Move up')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index - 1) })}><ArrowUp size={15}/></button><button disabled={!editable || saving || hasDirtySource || index === config.client_cards.length - 1} aria-label={`${say(locale, '下移', 'Move down')} ${clientNames[card.client]}`} onClick={() => patch({ client_cards: move(config.client_cards, index, index + 1) })}><ArrowDown size={15}/></button></div>
       </div>)}
     </section>
 
-    <section className="panel subscription-config-section subscription-client-editor"><div className="section-heading"><div><h2>{clientNames[selectedClient]}</h2><p>{selectedClient === 'clash' || selectedClient === 'surge' ? say(locale, '表单和安全源码共用同一份配置', 'Form and protected source share one configuration') : say(locale, '此格式由系统根据公共配置自动生成', 'This format is generated from shared settings')}</p></div>{editable && (selectedClient === 'clash' || selectedClient === 'surge') && <div className="editor-mode-tabs"><button className={editorMode === 'form' ? 'table-button active' : 'table-button'} onClick={() => { if (leaveSourceAllowed()) setEditorMode('form') }}><FileSliders size={15}/>{say(locale, '表单编辑', 'Form')}</button><button className={editorMode === 'source' ? 'table-button active' : 'table-button'} disabled={sourceLoading} onClick={() => void openSource()}><Code2 size={15}/>{say(locale, '源码编辑', 'Source')}</button></div>}</div>
+    <section className="panel subscription-config-section subscription-client-editor"><div className="section-heading"><div><h2>{clientNames[selectedClient]}</h2><p>{selectedClient === 'clash' || selectedClient === 'surge' ? say(locale, '表单和安全源码共用同一份配置', 'Form and protected source share one configuration') : say(locale, '此格式由系统根据公共配置自动生成', 'This format is generated from shared settings')}</p></div>{editable && (selectedClient === 'clash' || selectedClient === 'surge') && <div className="editor-mode-tabs"><button className={editorMode === 'form' ? 'table-button active' : 'table-button'} disabled={saving} onClick={() => { if (leaveSourceAllowed()) { sourceVersions.current[selectedClient]++; setEditorMode('form') } }}><FileSliders size={15}/>{say(locale, '表单编辑', 'Form')}</button><button className={editorMode === 'source' ? 'table-button active' : 'table-button'} disabled={sourceLoading || saving} onClick={() => void openSource()}><Code2 size={15}/>{say(locale, '源码编辑', 'Source')}</button></div>}</div>
       {(selectedClient === 'clash' || selectedClient === 'surge') && editorMode === 'form' ? <div className="subscription-settings-grid">
         <label>{say(locale, '页面标题（公共）', 'Page title (shared)')}<input disabled={!editable} value={config.title} onChange={(e) => patch({ title: e.target.value })}/></label>
         {selectedClient === 'clash' ? <label>{say(locale, 'Clash Mixed Port', 'Clash mixed port')}<input aria-label="Clash Mixed Port" disabled={!editable} type="number" value={config.clash_mixed_port} onChange={(e) => patch({ clash_mixed_port: Number(e.target.value) })}/></label> : <label>{say(locale, 'Surge 日志级别', 'Surge log level')}<select aria-label="Surge 日志级别" disabled={!editable} value={config.surge_log_level} onChange={(e) => patch({ surge_log_level: e.target.value as SubscriptionConfig['surge_log_level'] })}>{['notify','info','verbose','warning'].map((v) => <option key={v}>{v}</option>)}</select></label>}
         <label>{say(locale, '最终策略（公共）', 'Final policy (shared)')}<select disabled={!editable} value={config.default_policy} onChange={(e) => patch({ default_policy: e.target.value })}><option value="DIRECT">DIRECT</option><option value="REJECT">REJECT</option>{config.groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select></label>
         <label className="wide">{say(locale, '页面说明（公共）', 'Page description (shared)')}<textarea disabled={!editable} value={config.description} onChange={(e) => patch({ description: e.target.value })}/></label>
-      </div> : (selectedClient === 'clash' || selectedClient === 'surge') ? <div className="subscription-source-editor"><div className="protected-source-note">{say(locale, '节点、用户凭据和受管代理由 NetDock 生成，源码中不可修改。', 'Nodes, credentials, and managed proxies are generated by NetDock and cannot be edited here.')}</div><textarea aria-label={`${clientNames[selectedClient].split(' / ')[0]} ${say(locale, '配置源码', 'configuration source')}`} value={sourceDrafts[selectedClient] ?? ''} onChange={(e) => { sourceVersions.current[selectedClient]++; setSourceDrafts((current) => ({ ...current, [selectedClient]: e.target.value })); setSourceDirty((current) => ({ ...current, [selectedClient]: true })) }}/>{sourceErrors.length > 0 && <div className="source-errors">{sourceErrors.map((item, index) => <div key={`${item.path}-${item.code}-${index}`}>{item.line ? `${say(locale, '第', 'Line ')} ${item.line} ${say(locale, '行', '')} · ` : ''}{item.path}: {item.message}</div>)}</div>}<div className="source-actions"><button className="primary" onClick={() => void applySource()}>{say(locale, '同步到表单', 'Apply to form')}</button></div></div> : <div className="generated-client-note"><Code2 size={28}/><strong>{say(locale, '系统生成格式（只读）', 'System-generated format (read-only)')}</strong><span>{say(locale, '启用并保存后，订阅地址会按当前公共策略、规则和节点自动生成内容。', 'After enabling and saving, the subscription endpoint generates this format from shared policies, rules, and nodes.')}</span><pre>{JSON.stringify({ format: selectedClient, enabled: config.client_cards.find((card) => card.client === selectedClient)?.enabled, default_policy: config.default_policy, groups: config.groups.length, rules: config.rules.length }, null, 2)}</pre></div>}
+      </div> : (selectedClient === 'clash' || selectedClient === 'surge') ? <div className="subscription-source-editor"><div className="protected-source-note">{say(locale, '节点、用户凭据和受管代理由 NetDock 生成，源码中不可修改。', 'Nodes, credentials, and managed proxies are generated by NetDock and cannot be edited here.')}</div><textarea aria-label={`${clientNames[selectedClient].split(' / ')[0]} ${say(locale, '配置源码', 'configuration source')}`} value={sourceDrafts[selectedClient] ?? ''} onChange={(e) => { sourceVersions.current[selectedClient]++; setSourceDrafts((current) => ({ ...current, [selectedClient]: e.target.value })); setSourceDirty((current) => ({ ...current, [selectedClient]: true })) }}/>{sourceErrors.length > 0 && <div className="source-errors">{sourceErrors.map((item, index) => <div key={`${item.path}-${item.code}-${index}`}>{item.line ? `${say(locale, '第', 'Line ')} ${item.line} ${say(locale, '行', '')} · ` : ''}{item.path}: {item.message}</div>)}</div>}<div className="source-actions"><button className="primary" onClick={() => void applySource()}>{say(locale, '同步到表单', 'Apply to form')}</button></div></div> : <div className="generated-client-note"><Code2 size={28}/><strong>{say(locale, '系统生成格式（只读）', 'System-generated format (read-only)')}</strong><span>{say(locale, '以下内容根据当前公共策略、规则和节点自动生成。', 'This content is generated from the current shared policies, rules, and nodes.')}</span><pre>{generatedPreview || say(locale, '正在生成预览…', 'Generating preview…')}</pre></div>}
     </section>
 
-    {(selectedClient === 'clash' || selectedClient === 'surge') && <><section className="panel subscription-config-section"><div className="section-heading"><div><h2>{say(locale, '策略组', 'Policy groups')}</h2></div>{editable && <button className="table-button" onClick={addGroup}><Plus size={15}/>{say(locale, '新增策略组', 'Add group')}</button>}</div><div className="subscription-group-list">{config.groups.map((group, index) => <div className="subscription-group-row" key={group.id}>
+    {(selectedClient === 'clash' || selectedClient === 'surge') && editorMode === 'form' && <><section className="panel subscription-config-section"><div className="section-heading"><div><h2>{say(locale, '策略组', 'Policy groups')}</h2></div>{editable && <button className="table-button" onClick={addGroup}><Plus size={15}/>{say(locale, '新增策略组', 'Add group')}</button>}</div><div className="subscription-group-list">{config.groups.map((group, index) => <div className="subscription-group-row" key={group.id}>
       <label>{say(locale, '名称', 'Name')}<input aria-label={say(locale, '策略组名称', 'Policy group name')} disabled={!editable} value={group.name} onChange={(e) => patch({ groups: config.groups.map((item, i) => i === index ? { ...item, name: e.target.value } : item) })}/></label>
       <label>{say(locale, '类型', 'Type')}<select disabled={!editable} value={group.type} onChange={(e) => { const type = e.target.value as typeof group.type; patch({ groups: config.groups.map((item, i) => i === index ? { ...item, type, test_url: type === 'select' ? '' : (item.test_url || 'https://www.gstatic.com/generate_204'), interval_seconds: type === 'select' ? 0 : (item.interval_seconds || 300) } : item) }) }}><option value="select">select</option><option value="url_test">url-test</option><option value="fallback">fallback</option></select></label>
       <label className="group-members">{say(locale, '成员（逗号分隔）', 'Members (comma-separated)')}<input aria-label={say(locale, '策略组成员', 'Policy group members')} disabled={!editable} value={group.members.map((m) => m.target).join(', ')} onChange={(e) => patch({ groups: config.groups.map((item, i) => i === index ? { ...item, members: e.target.value.split(',').map((target, position) => ({ target: target.trim(), position })).filter((m) => m.target) } : item) })}/></label>

@@ -43,6 +43,12 @@ export function App() {
   const accountTriggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const c = t(locale)
+  const changePage = (next: Page) => {
+    if (next !== page && page === 'subscription-config' && subscriptionConfigDirty && !window.confirm(say(locale, '源码有尚未同步到表单的修改，确定离开吗？', 'The source has unapplied changes. Leave anyway?'))) return false
+    if (next !== page) setSubscriptionConfigDirty(false)
+    setPage(next)
+    return true
+  }
 
   const notify = useCallback((message: string) => {
     setNotifications((current) => [{ id: ++noticeSequence, message }, ...current].slice(0, 5))
@@ -210,10 +216,10 @@ export function App() {
               {notifications.map((notice) => <div className="notification-item is-error" key={notice.id}><AlertTriangle size={17} /><div><strong>{say(locale, '操作失败', 'Operation failed')}</strong><p>{notice.message}</p></div><button aria-label={say(locale, '关闭通知', 'Dismiss notification')} onClick={() => setNotifications((current) => current.filter((item) => item.id !== notice.id))}>×</button></div>)}
               {statusError && <button className="notification-item is-warning" onClick={() => { setTopMenu(null); void refreshStatus() }}><AlertTriangle size={17} /><div><strong>{say(locale, '状态读取失败', 'Status unavailable')}</strong><p>{statusError}</p></div></button>}
               {nodesError && <button className="notification-item is-warning" onClick={() => { setTopMenu(null); void refreshNodes() }}><AlertTriangle size={17} /><div><strong>{say(locale, '节点列表读取失败', 'Node list unavailable')}</strong><p>{nodesError}</p></div></button>}
-              {healthIssue && <button className="notification-item is-warning" onClick={() => { setPage('health'); setTopMenu(null) }}><HeartPulse size={17} /><div><strong>{say(locale, '服务健康异常', 'Service health issue')}</strong><p>{say(locale, '节点或核心当前需要处理。', 'The node or core currently needs attention.')}</p></div></button>}
+              {healthIssue && <button className="notification-item is-warning" onClick={() => { if (changePage('health')) setTopMenu(null) }}><HeartPulse size={17} /><div><strong>{say(locale, '服务健康异常', 'Service health issue')}</strong><p>{say(locale, '节点或核心当前需要处理。', 'The node or core currently needs attention.')}</p></div></button>}
               {notificationCount === 0 && <div className="notification-empty"><CheckCircle2 size={20} /><span>{say(locale, '暂无新通知', 'No new notifications')}</span></div>}
             </div>
-            <button className="popover-footer" onClick={() => { setPage('events'); setTopMenu(null) }}>{say(locale, '查看全部事件', 'View all events')}</button>
+            <button className="popover-footer" onClick={() => { if (changePage('events')) setTopMenu(null) }}>{say(locale, '查看全部事件', 'View all events')}</button>
           </div>}
         </div>
         <div className="top-menu">
@@ -223,17 +229,13 @@ export function App() {
             <div className="popover-separator" />
             <button aria-label={say(locale, '切换语言', 'Switch language')} onClick={() => { setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN'); setTopMenu(null) }}><Languages size={17} /><span>{say(locale, '切换语言', 'Switch language')}</span></button>
             <div className="popover-separator" />
-            <button className="signout-button" aria-label={c.logout} onClick={() => { setTopMenu(null); void signOut() }}><LogOut size={17} /><span>{c.logout}</span></button>
+            <button className="signout-button" aria-label={c.logout} onClick={() => { if (page === 'subscription-config' && subscriptionConfigDirty && !window.confirm(say(locale, '源码有尚未同步到表单的修改，确定退出吗？', 'The source has unapplied changes. Sign out anyway?'))) return; setTopMenu(null); void signOut() }}><LogOut size={17} /><span>{c.logout}</span></button>
           </div>}
         </div>
       </div>
     </header>
     <aside className="sidebar">
-      <nav>{nav.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => {
-        if (id !== page && page === 'subscription-config' && subscriptionConfigDirty && !window.confirm(say(locale, '源码有尚未同步到表单的修改，确定离开吗？', 'The source has unapplied changes. Leave anyway?'))) return
-        if (id !== page) setSubscriptionConfigDirty(false)
-        setPage(id)
-      }}>
+      <nav>{nav.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => { changePage(id) }}>
         <Icon size={18} /><span>{label}</span>{id === 'health' && status && !healthy && <span className="alert-count">!</span>}
       </button>)}</nav>
       <div className="sidebar-foot"><HeartPulse size={17} /><span>API</span><Dot ok={!!status} /></div>
