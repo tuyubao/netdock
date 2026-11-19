@@ -33,6 +33,27 @@ describe('PortalPage', () => {
     expect(link.getAttribute('href')).toBe('https://dl.nssurge.com/mac/v6/Surge-latest.zip')
     expect(link.getAttribute('target')).toBeNull()
     expect(link.classList.contains('table-button')).toBe(true)
+    expect(link.querySelector('.lucide-download')).toBeTruthy()
+    expect(link.textContent).toBe('')
+  })
+
+  test('shows each announcement with its publication date', async () => {
+    apiMock.portal.mockResolvedValue({
+      user: { id: 'user-1', username: 'alice', display_name: 'Alice', role: 'USER', status: 'ACTIVE', must_change_password: false },
+      traffic: { uplink_bytes: 0, downlink_bytes: 0, used_bytes: 0 },
+      announcements: [
+        { id: 'notice-1', title: '测试版本发布', body: '测试环境', created_at_ms: Date.UTC(2026, 10, 18) },
+        { id: 'notice-2', title: 'NetDock上线了', body: '欢迎大家使用', created_at_ms: Date.UTC(2026, 10, 17) },
+      ],
+      clients: [],
+    })
+    apiMock.portalSubscriptions.mockResolvedValue({ current: null })
+
+    render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
+
+    expect(await screen.findByText('2026/11/18')).toBeTruthy()
+    expect(screen.getByText('2026/11/17')).toBeTruthy()
+    expect(screen.getByText('测试版本发布').closest('.announcement-heading')).toBeTruthy()
   })
 
   test('shows immediate progress and prevents duplicate subscription creation', async () => {

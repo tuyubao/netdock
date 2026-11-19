@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -117,6 +118,11 @@ func (s *EffectiveService) Preview(ctx context.Context, input ApplyInput) (*Prep
 	if err != nil {
 		return nil, err
 	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, content); err != nil {
+		return nil, core.NewErrorf(core.ErrInternal, "config.EffectiveService.Preview", "compact effective configuration: %v", err)
+	}
+	content = compact.Bytes()
 	sum := sha256.Sum256(content)
 	digest := hex.EncodeToString(sum[:])
 	return &PreparedDocument{Effective: content, Editable: append([]byte(nil), input.Editable...), Secrets: snapshotSecrets(state.Config), SHA256: digest, Generation: state.Generation + 1}, nil

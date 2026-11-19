@@ -30,8 +30,10 @@ describe('responsive page layout', () => {
     expect(styles).toContain('.portal-section>.section-title{padding:0 0 14px;border-bottom:0}')
   })
 
-  test('removes outer portal section frames and keeps compact client cards', () => {
+  test('removes outer portal section frames and lays client cards out responsively', () => {
     expect(styles).toContain('.portal-page>.portal-section{border:0;padding:0;border-radius:0}')
-    expect(styles).toContain('.client-card{max-width:480px')
+    expect(styles).toContain('.client-grid{grid-template-columns:repeat(3,minmax(0,1fr))')
+    expect(styles).toContain('.client-card{max-width:none;width:100%')
+    expect(styles).toContain('@media(max-width:1100px){.client-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}')
   })
 })

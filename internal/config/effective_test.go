@@ -90,6 +90,29 @@ func TestEffectivePrepareComposesManagedSectionsAndRoundTripsEditableSections(t 
 	}
 }
 
+func TestEffectivePreviewProducesTransportStableJSON(t *testing.T) {
+	service := newEffectiveService(t)
+	prepared, err := service.Preview(context.Background(), ApplyInput{NodeID: "node-1", Editable: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	envelope, err := json.Marshal(struct {
+		Config json.RawMessage `json:"config"`
+	}{Config: prepared.Effective})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var received struct {
+		Config json.RawMessage `json:"config"`
+	}
+	if err := json.Unmarshal(envelope, &received); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if !bytes.Equal(received.Config, prepared.Effective) {
+		t.Fatalf("effective JSON changed in transport\nbefore: %s\nafter:  %s", prepared.Effective, received.Config)
+	}
+}
+
 func TestEffectivePrepareRejectsManagedSectionTampering(t *testing.T) {
 	service := newEffectiveService(t)
 	for _, body := range []string{
