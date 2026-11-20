@@ -25,8 +25,10 @@ describe('responsive page layout', () => {
     expect(styles).not.toContain('.subscription-table>div{grid-template-columns')
   })
 
-  test('keeps subscription client selectors equal-width, compact, and left aligned', () => {
-    expect(styles).toMatch(/\.subscription-client-cards\{[^}]*display:flex[^}]*flex-wrap:wrap/)
+  test('keeps subscription client selectors in one full-width navigation strip', () => {
+    expect(styles).toMatch(/\.subscription-client-cards\{[^}]*display:flex[^}]*flex-wrap:nowrap/)
+    expect(styles).toMatch(/\.subscription-client-cards\{[^}]*margin:-24px -32px 16px[^}]*padding:10px 32px/)
+    expect(styles).toMatch(/\.subscription-client-cards\{[^}]*overflow-x:auto/)
     expect(styles).toMatch(/\.subscription-client-card\{[^}]*flex:0 0 150px[^}]*width:150px/)
     expect(styles).toMatch(/\.client-card-select\{[^}]*min-height:40px/)
   })
