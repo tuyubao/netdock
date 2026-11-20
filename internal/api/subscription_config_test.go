@@ -15,6 +15,8 @@ func validSubscriptionConfigBody(revision int64) map[string]any {
 		"expected_revision": revision,
 		"title":             "Team Subscription", "description": "Refresh to receive current rules",
 		"default_policy": "group-auto", "clash_mixed_port": 7890, "surge_log_level": "info",
+		"clash": map[string]any{"mode": "rule", "log_level": "info", "ipv6": false, "allow_lan": false, "bind_address": "*", "dns": map[string]any{"enabled": true, "ipv6": false, "enhanced_mode": "fake-ip", "nameservers": []string{"https://dns.alidns.com/dns-query"}, "fallback_nameservers": []string{}, "default_nameservers": []string{"223.5.5.5"}, "proxy_nameservers": []string{}, "fake_ip_range": "198.18.0.1/16", "fake_ip_filter": []string{"*.lan"}, "respect_rules": false}},
+		"surge": map[string]any{"log_level": "info", "dns_servers": []string{"system"}, "skip_proxy": []string{}, "ipv6": false, "proxy_test_url": "https://proxy.example/", "internet_test_url": "", "test_timeout_seconds": 5},
 		"client_cards": []map[string]any{
 			{"client": "clash", "enabled": true, "position": 0},
 			{"client": "surge", "enabled": true, "position": 1},
@@ -63,7 +65,7 @@ func TestSubscriptionConfigManagementRBACValidationPreviewAndConflict(t *testing
 	}
 
 	updated := e.do(t, http.MethodPut, "/api/v1/subscription-config", body, owner.cookie, owner.csrf)
-	if updated.Code != http.StatusOK || !strings.Contains(updated.Body.String(), `"revision":2`) {
+	if updated.Code != http.StatusOK || !strings.Contains(updated.Body.String(), `"revision":2`) || !strings.Contains(updated.Body.String(), `"proxy_test_url":"https://proxy.example/"`) {
 		t.Fatalf("update status=%d body=%s", updated.Code, updated.Body.String())
 	}
 	stale := e.do(t, http.MethodPut, "/api/v1/subscription-config", body, owner.cookie, owner.csrf)

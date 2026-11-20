@@ -2180,7 +2180,7 @@ components:
         subscription: { $ref: "#/components/schemas/SubscriptionToken" }
     SubscriptionConfig:
       type: object
-      required: [revision, title, default_policy, clash_mixed_port, surge_log_level, client_cards, groups, rules]
+      required: [revision, title, default_policy, clash_mixed_port, surge_log_level, clash, surge, client_cards, groups, rules]
       properties:
         revision: { type: integer, format: int64, minimum: 1 }
         title: { type: string, minLength: 1, maxLength: 120 }
@@ -2188,6 +2188,40 @@ components:
         default_policy: { type: string }
         clash_mixed_port: { type: integer, minimum: 1, maximum: 65535 }
         surge_log_level: { type: string, enum: [notify, info, verbose, warning] }
+        clash:
+          type: object
+          required: [mode, log_level, ipv6, allow_lan, bind_address, dns]
+          properties:
+            mode: { type: string, enum: [rule, global, direct] }
+            log_level: { type: string, enum: [silent, error, warning, info, debug] }
+            ipv6: { type: boolean }
+            allow_lan: { type: boolean }
+            bind_address: { type: string }
+            dns:
+              type: object
+              required: [enabled, ipv6, enhanced_mode, nameservers, fallback_nameservers, default_nameservers, proxy_nameservers, fake_ip_range, fake_ip_filter, respect_rules]
+              properties:
+                enabled: { type: boolean }
+                ipv6: { type: boolean }
+                enhanced_mode: { type: string, enum: [fake-ip, redir-host] }
+                nameservers: { type: array, items: { type: string } }
+                fallback_nameservers: { type: array, items: { type: string } }
+                default_nameservers: { type: array, items: { type: string } }
+                proxy_nameservers: { type: array, items: { type: string } }
+                fake_ip_range: { type: string }
+                fake_ip_filter: { type: array, items: { type: string } }
+                respect_rules: { type: boolean }
+        surge:
+          type: object
+          required: [log_level, dns_servers, skip_proxy, ipv6, proxy_test_url, internet_test_url, test_timeout_seconds]
+          properties:
+            log_level: { type: string, enum: [notify, info, verbose, warning] }
+            dns_servers: { type: array, items: { type: string } }
+            skip_proxy: { type: array, items: { type: string } }
+            ipv6: { type: boolean }
+            proxy_test_url: { type: string }
+            internet_test_url: { type: string }
+            test_timeout_seconds: { type: integer, minimum: 1, maximum: 60 }
         client_cards:
           type: array
           items:
@@ -2205,7 +2239,7 @@ components:
             properties:
               id: { type: string }
               name: { type: string }
-              type: { type: string, enum: [select, url_test, fallback] }
+              type: { type: string, enum: [select, url_test, fallback, load_balance] }
               position: { type: integer, minimum: 0 }
               test_url: { type: string }
               interval_seconds: { type: integer, minimum: 0 }

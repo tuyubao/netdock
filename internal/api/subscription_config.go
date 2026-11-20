@@ -18,6 +18,8 @@ type subscriptionConfigRequest struct {
 	DefaultPolicy    string                     `json:"default_policy"`
 	ClashMixedPort   uint16                     `json:"clash_mixed_port"`
 	SurgeLogLevel    string                     `json:"surge_log_level"`
+	Clash            subscription.ClashOptions  `json:"clash"`
+	Surge            subscription.SurgeOptions  `json:"surge"`
 	ClientCards      []subscription.ClientCard  `json:"client_cards"`
 	Groups           []subscription.PolicyGroup `json:"groups"`
 	Rules            []subscription.RoutingRule `json:"rules"`
@@ -32,6 +34,7 @@ func (r subscriptionConfigRequest) config() subscription.Config {
 	return subscription.Config{
 		Title: r.Title, Description: r.Description, DefaultPolicy: r.DefaultPolicy,
 		ClashMixedPort: r.ClashMixedPort, SurgeLogLevel: r.SurgeLogLevel,
+		Clash: r.Clash, Surge: r.Surge,
 		ClientCards: r.ClientCards, Groups: r.Groups, Rules: r.Rules,
 	}
 }
