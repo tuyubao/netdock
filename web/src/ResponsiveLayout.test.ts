@@ -33,6 +33,13 @@ describe('responsive page layout', () => {
     expect(styles).toMatch(/\.client-card-select\{[^}]*min-height:40px/)
   })
 
+  test('uses a compact Cloudflare-style subscription form', () => {
+    expect(styles).toMatch(/\.subscription-option-grid\{[^}]*max-width:1180px[^}]*gap:16px 20px/)
+    expect(styles).toMatch(/\.subscription-option-grid label\{[^}]*font-size:13px[^}]*font-weight:600/)
+    expect(styles).toMatch(/\.subscription-option-grid input,[^}]*min-height:38px[^}]*border-radius:8px/)
+    expect(styles).toMatch(/\.subscription-group-row\{[^}]*border:1px solid #d9d9d9[^}]*border-radius:8px/)
+  })
+
   test('opens the last modal table action menu upward and removes the portal title divider', () => {
     expect(styles).toContain('.modal .data-table tbody tr:last-child .row-action-menu{top:auto;bottom:42px}')
     expect(styles).toContain('.portal-section>.section-title{padding:0 0 14px;border-bottom:0}')

@@ -59,8 +59,8 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
     const rulesEditor = screen.getByLabelText('规则文本')
-    fireEvent.change(rulesEditor, { target: { value: 'DOMAIN-SUFFIX,Example.COM,AUTO\nIP-CIDR,10.0.0.0/8,DIRECT,no-resolve' } })
-    expect((rulesEditor as HTMLTextAreaElement).value).toContain('DOMAIN-SUFFIX,Example.COM,AUTO')
+    fireEvent.change(rulesEditor, { target: { value: '# YouTube\nDOMAIN-SUFFIX,Example.COM,Proxy\nIP-CIDR,10.0.0.0/8,DIRECT,no-resolve' } })
+    expect((rulesEditor as HTMLTextAreaElement).value).toContain('# YouTube')
 
     fireEvent.click(screen.getByRole('button', { name: '选择 Clash / Mihomo' }))
     expect(screen.getByRole('button', { name: '选择 Clash / Mihomo' })).toBeTruthy()
@@ -74,8 +74,10 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.getByLabelText('Surge 测试超时')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
     expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
     fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
     await waitFor(() => expect(apiMock.updateSubscriptionConfig).toHaveBeenCalledTimes(1))
+    expect((screen.getByLabelText('规则文本') as HTMLTextAreaElement).value).toContain('# YouTube')
     const sent = apiMock.updateSubscriptionConfig.mock.calls[0][0]
     expect(sent.expected_revision).toBe(1)
     expect(sent).toMatchObject({

@@ -18,9 +18,10 @@ function formatRuleText(rules: SubscriptionRoutingRule[], groups: SubscriptionCo
   const names = new Map(groups.map((group) => [group.id, group.name]))
   return rules.filter((rule) => rule.enabled).map((rule) => [ruleTypeToText[rule.type], rule.value, names.get(rule.policy) ?? rule.policy, rule.no_resolve ? 'no-resolve' : ''].filter(Boolean).join(',')).join('\n')
 }
-function parseRuleText(text: string, groups: SubscriptionConfig['groups'], existing: SubscriptionRoutingRule[]) {
+function parseRuleText(text: string, groups: SubscriptionConfig['groups'], existing: SubscriptionRoutingRule[], defaultPolicy: string) {
   const policies = new Map<string,string>([['DIRECT','DIRECT'], ['REJECT','REJECT']])
   groups.forEach((group) => { policies.set(group.name, group.id); policies.set(group.id, group.id) })
+  policies.set('PROXY', defaultPolicy)
   const rules: SubscriptionRoutingRule[] = []
   for (const [lineIndex, raw] of text.split('\n').entries()) {
     const line = raw.trim()
@@ -29,7 +30,7 @@ function parseRuleText(text: string, groups: SubscriptionConfig['groups'], exist
     if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) return { rules, error: `第 ${lineIndex + 1} 行：规则必须包含类型、规则值和策略` }
     const type = textToRuleType[parts[0].toUpperCase()]
     if (!type) return { rules, error: `第 ${lineIndex + 1} 行：不支持的规则类型 ${parts[0]}` }
-    const policy = policies.get(parts[2])
+    const policy = policies.get(parts[2]) ?? policies.get(parts[2].toUpperCase())
     if (!policy) return { rules, error: `第 ${lineIndex + 1} 行：未知策略 ${parts[2]}` }
     if (parts.length > 4 || (parts[3] && parts[3].toLowerCase() !== 'no-resolve')) return { rules, error: `第 ${lineIndex + 1} 行：仅支持可选参数 no-resolve` }
     rules.push({ id: existing[rules.length]?.id ?? `rule-${Date.now()}-${rules.length}`, enabled: true, type, value: parts[1], policy, no_resolve: parts[3]?.toLowerCase() === 'no-resolve', position: rules.length })
@@ -132,7 +133,6 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       setSourceDrafts((current) => { const next = { ...current }; delete next[selectedClient]; return next })
       setSourceDirty((current) => ({ ...current, [selectedClient]: false }))
     }
-    if (client === 'rules' && config) { setRulesText(formatRuleText(config.rules, config.groups)); setRulesTextError('') }
     setSelectedClient(client); setEditorMode('form'); setSourceErrors([])
   }
   function discardCurrentSource() {
@@ -187,7 +187,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     try {
       const saved = await api.updateSubscriptionConfig(payload)
       if (configVersion.current !== version) return
-      setConfig(saved); setRulesText(formatRuleText(saved.rules ?? [], saved.groups ?? [])); setRulesTextError(''); configVersion.current++
+      setConfig(saved); setRulesTextError(''); configVersion.current++
       sourceVersions.current.clash++; sourceVersions.current.surge++
       setSourceDrafts({}); setEditorMode('form'); setProblems([])
     }
@@ -198,7 +198,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   }
   function updateRuleText(value: string) {
     setRulesText(value)
-    const parsed = parseRuleText(value, config?.groups ?? [], config?.rules ?? [])
+    const parsed = parseRuleText(value, config?.groups ?? [], config?.rules ?? [], config?.default_policy ?? 'DIRECT')
     setRulesTextError(parsed.error)
     if (!parsed.error) patch({ rules: parsed.rules })
   }
