@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Check, Code2, FileSliders, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, Code2, FileSliders, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
 import { api, APIError } from './api'
 import { errorText, say } from './i18n'
 import type { Admin, Locale, SubscriptionConfig, SubscriptionFieldError, SubscriptionRoutingRule, SubscriptionSourceError } from './types'
 
 type Props = { locale: Locale; role: Admin['role']; fail: (message: string) => void; onDirtyChange?: (dirty: boolean) => void }
-type RuleDraft = Omit<SubscriptionRoutingRule, 'id'|'position'>
 type ClientKey = SubscriptionConfig['client_cards'][number]['client']
 type EditorKey = ClientKey|'rules'
 type SourceFormat = 'clash'|'surge'
@@ -13,6 +12,30 @@ type SourceFormat = 'clash'|'surge'
 const clientNames: Record<string,string> = { clash: 'Clash / Mihomo', surge: 'Surge', links: 'Links', singbox: 'sing-box', netdock: 'NetDock JSON' }
 const splitList = (value: string) => value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
 const joinList = (value?: string[]) => (value ?? []).join(', ')
+const ruleTypeToText: Record<SubscriptionRoutingRule['type'],string> = { domain: 'DOMAIN', domain_suffix: 'DOMAIN-SUFFIX', domain_keyword: 'DOMAIN-KEYWORD', ip_cidr: 'IP-CIDR', ip_cidr6: 'IP-CIDR6', geoip: 'GEOIP' }
+const textToRuleType = Object.fromEntries(Object.entries(ruleTypeToText).map(([key, value]) => [value, key])) as Record<string,SubscriptionRoutingRule['type']>
+function formatRuleText(rules: SubscriptionRoutingRule[], groups: SubscriptionConfig['groups']) {
+  const names = new Map(groups.map((group) => [group.id, group.name]))
+  return rules.filter((rule) => rule.enabled).map((rule) => [ruleTypeToText[rule.type], rule.value, names.get(rule.policy) ?? rule.policy, rule.no_resolve ? 'no-resolve' : ''].filter(Boolean).join(',')).join('\n')
+}
+function parseRuleText(text: string, groups: SubscriptionConfig['groups'], existing: SubscriptionRoutingRule[]) {
+  const policies = new Map<string,string>([['DIRECT','DIRECT'], ['REJECT','REJECT']])
+  groups.forEach((group) => { policies.set(group.name, group.id); policies.set(group.id, group.id) })
+  const rules: SubscriptionRoutingRule[] = []
+  for (const [lineIndex, raw] of text.split('\n').entries()) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const parts = line.split(',').map((part) => part.trim())
+    if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) return { rules, error: `第 ${lineIndex + 1} 行：规则必须包含类型、规则值和策略` }
+    const type = textToRuleType[parts[0].toUpperCase()]
+    if (!type) return { rules, error: `第 ${lineIndex + 1} 行：不支持的规则类型 ${parts[0]}` }
+    const policy = policies.get(parts[2])
+    if (!policy) return { rules, error: `第 ${lineIndex + 1} 行：未知策略 ${parts[2]}` }
+    if (parts.length > 4 || (parts[3] && parts[3].toLowerCase() !== 'no-resolve')) return { rules, error: `第 ${lineIndex + 1} 行：仅支持可选参数 no-resolve` }
+    rules.push({ id: existing[rules.length]?.id ?? `rule-${Date.now()}-${rules.length}`, enabled: true, type, value: parts[1], policy, no_resolve: parts[3]?.toLowerCase() === 'no-resolve', position: rules.length })
+  }
+  return { rules, error: '' }
+}
 
 export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Props) {
   const [config, setConfig] = useState<SubscriptionConfig | null>(null)
@@ -30,8 +53,8 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   const sourceVersions = useRef<Record<SourceFormat,number>>({ clash: 0, surge: 0 })
   const configVersion = useRef(0)
   const [conflict, setConflict] = useState(false)
-  const [ruleDraft, setRuleDraft] = useState<RuleDraft | null>(null)
-  const [ruleSearch, setRuleSearch] = useState('')
+  const [rulesText, setRulesText] = useState('')
+  const [rulesTextError, setRulesTextError] = useState('')
   const editable = role !== 'USER'
   const hasDirtySource = !!sourceDirty.clash || !!sourceDirty.surge
 
@@ -47,12 +70,14 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     sourceVersions.current.clash++; sourceVersions.current.surge++
     try {
       const next = await api.subscriptionConfig()
-      setConfig({
+      const normalized = {
         ...next,
         client_cards: next.client_cards ?? [],
         groups: (next.groups ?? []).map((group) => ({ ...group, members: group.members ?? [] })),
         rules: next.rules ?? [],
-      })
+      }
+      setConfig(normalized)
+      setRulesText(formatRuleText(normalized.rules, normalized.groups)); setRulesTextError('')
       setSourceDrafts({}); setSourceDirty({}); setSourceErrors([]); setEditorMode('form')
       setProblems([])
     }
@@ -69,8 +94,6 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     groups: config.groups.map((group, position) => ({ ...group, position, members: group.members.map((member, memberPosition) => ({ ...member, position: memberPosition })) })),
     rules: config.rules.map((rule, position) => ({ ...rule, position })),
   } : null, [config])
-  const visibleRuleCount = useMemo(() => config?.rules.filter((rule) =>
-    `${rule.type} ${rule.value} ${rule.policy}`.toLowerCase().includes(ruleSearch.trim().toLowerCase())).length ?? 0, [config, ruleSearch])
   const selectedCard = config?.client_cards.find((card) => card.client === selectedClient)
 
   useEffect(() => {
@@ -109,6 +132,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       setSourceDrafts((current) => { const next = { ...current }; delete next[selectedClient]; return next })
       setSourceDirty((current) => ({ ...current, [selectedClient]: false }))
     }
+    if (client === 'rules' && config) { setRulesText(formatRuleText(config.rules, config.groups)); setRulesTextError('') }
     setSelectedClient(client); setEditorMode('form'); setSourceErrors([])
   }
   function discardCurrentSource() {
@@ -148,21 +172,22 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       const result = await api.parseSubscriptionSource(payload, source, format)
       if (sourceVersions.current[format] !== version || configVersion.current !== canonicalVersion || selectedClient !== format) return
       if (!result.valid) { setSourceErrors(result.errors); return }
-      setConfig({ ...result.config, client_cards: result.config.client_cards ?? [], groups: result.config.groups ?? [], rules: result.config.rules ?? [] })
+      const parsed = { ...result.config, client_cards: result.config.client_cards ?? [], groups: result.config.groups ?? [], rules: result.config.rules ?? [] }
+      setConfig(parsed); setRulesText(formatRuleText(parsed.rules, parsed.groups)); setRulesTextError('')
       configVersion.current++
       setSourceErrors([]); setSourceDrafts({}); setSourceDirty({}); setEditorMode('form')
       sourceVersions.current.clash++; sourceVersions.current.surge++
     } catch (error) { fail(errorText(locale, error)) }
   }
   async function save() {
-    if (!payload || saving || hasDirtySource) return
+    if (!payload || saving || hasDirtySource || rulesTextError) return
     setSaving(true); setConflict(false)
     sourceVersions.current.clash++; sourceVersions.current.surge++
     const version = configVersion.current
     try {
       const saved = await api.updateSubscriptionConfig(payload)
       if (configVersion.current !== version) return
-      setConfig(saved); configVersion.current++
+      setConfig(saved); setRulesText(formatRuleText(saved.rules ?? [], saved.groups ?? [])); setRulesTextError(''); configVersion.current++
       sourceVersions.current.clash++; sourceVersions.current.surge++
       setSourceDrafts({}); setEditorMode('form'); setProblems([])
     }
@@ -171,10 +196,11 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       else fail(errorText(locale, error))
     } finally { setSaving(false) }
   }
-  function addRule() {
-    if (!ruleDraft || !config) return
-    patch({ rules: [...config.rules, { ...ruleDraft, value: ruleDraft.value.trim(), id: `rule-${Date.now()}`, position: config.rules.length }] })
-    setRuleDraft(null)
+  function updateRuleText(value: string) {
+    setRulesText(value)
+    const parsed = parseRuleText(value, config?.groups ?? [], config?.rules ?? [])
+    setRulesTextError(parsed.error)
+    if (!parsed.error) patch({ rules: parsed.rules })
   }
   function addGroup() {
     if (!config) return
@@ -196,7 +222,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
 
   return <>
     <div className="page-head"><div><h1>{say(locale, '订阅配置', 'Subscription configuration')}</h1></div>
-      {editable && <div className="header-actions"><button className="table-button" onClick={validate} disabled={hasDirtySource}><Check size={15}/>{say(locale, '校验', 'Validate')}</button><button className="primary" onClick={save} disabled={saving || hasDirtySource}><Save size={15}/>{say(locale, '保存配置', 'Save configuration')}</button></div>}
+      {editable && <div className="header-actions"><button className="table-button" onClick={validate} disabled={hasDirtySource || !!rulesTextError}><Check size={15}/>{say(locale, '校验', 'Validate')}</button><button className="primary" onClick={save} disabled={saving || hasDirtySource || !!rulesTextError}><Save size={15}/>{say(locale, '保存配置', 'Save configuration')}</button></div>}
     </div>
     {!editable && <div className="read-only-note">{say(locale, '只读角色可以查看配置和顺序，但不能修改或预览凭据结构。', 'Viewers can inspect configuration and ordering, but cannot modify it or preview credential structure.')}</div>}
     {conflict && <div className="inline-warning subscription-conflict"><span>{say(locale, '配置已被其他管理员更新，请重新加载。', 'Another administrator updated this configuration. Reload it.')}</span><button className="table-button" onClick={() => { if (leaveSourceAllowed()) void load() }}>{say(locale, '重新加载', 'Reload')}</button></div>}
@@ -204,7 +230,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     {hasDirtySource && <div className="inline-warning">{say(locale, '源码有尚未同步到表单的修改；同步后才能校验或保存。', 'Apply source changes to the form before validating or saving.')}</div>}
 
     <section className="subscription-client-cards" aria-label={say(locale, '客户端入口', 'Client entries')}>
-      {config.client_cards.map((card) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
+      {config.client_cards.filter((card) => card.client === 'clash' || card.client === 'surge').map((card) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
         <button className="client-card-select" aria-label={`${say(locale, '选择', 'Select')} ${clientNames[card.client]}`} aria-pressed={selectedClient === card.client} onClick={() => selectClient(card.client)}><strong>{clientNames[card.client]}</strong></button>
       </div>)}
       <div className={`subscription-client-card${selectedClient === 'rules' ? ' selected' : ''}`}>
@@ -270,12 +296,9 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       <div className="group-actions"><button disabled={!editable || index === 0} aria-label={`${say(locale, '上移策略组', 'Move group up')} ${group.name}`} onClick={() => patch({ groups: move(config.groups, index, index - 1) })}><ArrowUp size={14}/></button><button disabled={!editable || index === config.groups.length - 1} aria-label={`${say(locale, '下移策略组', 'Move group down')} ${group.name}`} onClick={() => patch({ groups: move(config.groups, index, index + 1) })}><ArrowDown size={14}/></button>{editable && <button aria-label={`${say(locale, '删除策略组', 'Delete group')} ${group.name}`} title={groupIsReferenced(group.id) ? say(locale, '该策略组仍被引用', 'This group is still referenced') : undefined} disabled={groupIsReferenced(group.id)} onClick={() => patch({ groups: config.groups.filter((_, i) => i !== index) })}><Trash2 size={14}/></button>}</div>
         </div>)}</div></div>}
 
-        {selectedClient === 'rules' && <div className="subscription-config-subsection"><div className="shared-rules-note">{say(locale, '规则将同步生成到 Clash / Mihomo、Surge、sing-box 和 NetDock JSON；Links 是纯节点链接格式，无法承载路由规则。', 'Rules are generated for Clash / Mihomo, Surge, sing-box and NetDock JSON. Links is a node-link format and cannot carry routing rules.')}</div><div className="subsection-heading"><h3>{say(locale, '分流规则', 'Routing rules')} · {visibleRuleCount}/{config.rules.length}</h3><div className="header-actions"><input aria-label={say(locale, '搜索规则', 'Search rules')} placeholder={say(locale, '搜索规则', 'Search rules')} value={ruleSearch} onChange={(e) => setRuleSearch(e.target.value)}/>{editable && <button className="table-button" onClick={() => setRuleDraft({ enabled: true, type: 'domain_suffix', value: '', policy: config.default_policy, no_resolve: false })}><Plus size={15}/>{say(locale, '新增规则', 'Add rule')}</button>}</div></div>
-      <div className="table-scroll"><table className="config-rules-table"><thead><tr><th>{say(locale, '启用', 'On')}</th><th>{say(locale, '类型', 'Type')}</th><th>{say(locale, '规则值', 'Value')}</th><th>{say(locale, '策略', 'Policy')}</th><th>no-resolve</th><th>{say(locale, '排序', 'Order')}</th><th></th></tr></thead><tbody>{config.rules.map((rule, index) => <tr key={rule.id}><td><input type="checkbox" disabled={!editable} checked={rule.enabled} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item) })}/></td><td><select disabled={!editable} value={rule.type} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, type: e.target.value as typeof item.type } : item) })}>{['domain','domain_suffix','domain_keyword','ip_cidr','ip_cidr6','geoip'].map((value) => <option key={value}>{value}</option>)}</select></td><td><input aria-label={`${say(locale, '规则值', 'Rule value')} ${index + 1}`} disabled={!editable} value={rule.value} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, value: e.target.value } : item) })}/></td><td><select disabled={!editable} value={rule.policy} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, policy: e.target.value } : item) })}><option value="DIRECT">DIRECT</option><option value="REJECT">REJECT</option>{config.groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select></td><td><input type="checkbox" disabled={!editable} checked={rule.no_resolve} onChange={(e) => patch({ rules: config.rules.map((item, i) => i === index ? { ...item, no_resolve: e.target.checked } : item) })}/></td><td><button disabled={!editable || index === 0} aria-label={`${say(locale, '上移规则', 'Move rule up')} ${index + 1}`} onClick={() => patch({ rules: move(config.rules, index, index - 1) })}><ArrowUp size={14}/></button><button disabled={!editable || index === config.rules.length - 1} aria-label={`${say(locale, '下移规则', 'Move rule down')} ${index + 1}`} onClick={() => patch({ rules: move(config.rules, index, index + 1) })}><ArrowDown size={14}/></button></td><td>{editable && <button aria-label={`${say(locale, '删除规则', 'Delete rule')} ${index + 1}`} onClick={() => patch({ rules: config.rules.filter((_, i) => i !== index) })}><Trash2 size={14}/></button>}</td></tr>)}</tbody></table>{config.rules.length === 0 && <div className="empty-row">{say(locale, '暂无自定义规则', 'No custom rules')}</div>}</div>
-        </div>}
+        {selectedClient === 'rules' && <div className="subscription-config-subsection shared-rules-editor"><div className="shared-rules-note">{say(locale, '每行一条规则，格式：DOMAIN-SUFFIX,t.me,Proxy；可在末尾添加 no-resolve。规则会同步生成到支持分流规则的客户端配置。', 'One rule per line: DOMAIN-SUFFIX,t.me,Proxy. Add no-resolve as an optional final value.')}</div><textarea aria-label={say(locale, '规则文本', 'Rule text')} disabled={!editable} spellCheck={false} placeholder={'DOMAIN-SUFFIX,t.me,Proxy\nDOMAIN-SUFFIX,tdesktop.com,Proxy'} value={rulesText} onChange={(e) => updateRuleText(e.target.value)}/>{rulesTextError && <div className="source-errors">{rulesTextError}</div>}</div>}
       </div> : (selectedClient === 'clash' || selectedClient === 'surge') ? <div className="subscription-source-editor"><div className="protected-source-note">{say(locale, '节点、用户凭据和受管代理由 NetDock 生成，源码中不可修改。', 'Nodes, credentials, and managed proxies are generated by NetDock and cannot be edited here.')}</div><textarea disabled={saving} aria-label={`${clientNames[selectedClient].split(' / ')[0]} ${say(locale, '配置源码', 'configuration source')}`} value={sourceDrafts[selectedClient] ?? ''} onChange={(e) => { sourceVersions.current[selectedClient]++; setSourceDrafts((current) => ({ ...current, [selectedClient]: e.target.value })); setSourceDirty((current) => ({ ...current, [selectedClient]: true })) }}/>{sourceErrors.length > 0 && <div className="source-errors">{sourceErrors.map((item, index) => <div key={`${item.path}-${item.code}-${index}`}>{item.line ? `${say(locale, '第', 'Line ')} ${item.line} ${say(locale, '行', '')} · ` : ''}{item.path}: {item.message}</div>)}</div>}<div className="source-actions"><button className="primary" disabled={saving} onClick={() => void applySource()}>{say(locale, '同步到表单', 'Apply to form')}</button></div></div> : <div className="generated-client-note"><Code2 size={28}/><strong>{say(locale, '系统生成格式（只读）', 'System-generated format (read-only)')}</strong><span>{say(locale, '以下内容根据当前公共策略、规则和节点自动生成。', 'This content is generated from the current shared policies, rules, and nodes.')}</span><pre>{generatedPreviewError || generatedPreview || say(locale, '正在生成预览…', 'Generating preview…')}</pre></div>}
     </section>
 
-    {ruleDraft && <div className="modal-backdrop" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) setRuleDraft(null) }}><div className="modal" role="dialog" aria-modal="true" aria-label={say(locale, '新增规则', 'Add rule')} onKeyDown={(e) => { if (e.key === 'Escape') setRuleDraft(null) }}><div className="modal-head"><h2>{say(locale, '新增规则', 'Add rule')}</h2><button aria-label={say(locale, '关闭', 'Close')} onClick={() => setRuleDraft(null)}><X/></button></div><div className="modal-body form-stack"><label>{say(locale, '规则类型', 'Rule type')}<select value={ruleDraft.type} onChange={(e) => setRuleDraft({ ...ruleDraft, type: e.target.value as RuleDraft['type'] })}>{['domain','domain_suffix','domain_keyword','ip_cidr','ip_cidr6','geoip'].map((value) => <option key={value}>{value}</option>)}</select></label><label>{say(locale, '规则值', 'Rule value')}<input autoFocus aria-label={say(locale, '规则值', 'Rule value')} value={ruleDraft.value} onChange={(e) => setRuleDraft({ ...ruleDraft, value: e.target.value })}/></label><label>{say(locale, '目标策略', 'Target policy')}<select value={ruleDraft.policy} onChange={(e) => setRuleDraft({ ...ruleDraft, policy: e.target.value })}><option value="DIRECT">DIRECT</option><option value="REJECT">REJECT</option>{config.groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select></label><label className="checkbox-line"><input type="checkbox" checked={ruleDraft.no_resolve} onChange={(e) => setRuleDraft({ ...ruleDraft, no_resolve: e.target.checked })}/>no-resolve</label></div><div className="modal-actions"><button className="table-button" onClick={() => setRuleDraft(null)}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={!ruleDraft.value.trim()} onClick={addRule}>{say(locale, '添加规则', 'Add rule')}</button></div></div></div>}
   </>
 }

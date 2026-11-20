@@ -49,18 +49,18 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.queryByDisplayValue('NetDock Subscription')).toBeNull()
     expect(screen.getByLabelText('Clash Mixed Port')).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择 规则列表' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '选择 Links' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '选择 sing-box' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '选择 NetDock JSON' })).toBeNull()
     expect(screen.getByLabelText('Clash 运行模式')).toBeTruthy()
     expect(screen.getByLabelText('Clash DNS 服务器')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
-    fireEvent.click(screen.getByRole('button', { name: '新增规则' }))
-    const dialog = screen.getByRole('dialog', { name: '新增规则' })
-    expect(dialog.contains(document.activeElement)).toBe(true)
-    expect((document.activeElement as HTMLInputElement).getAttribute('aria-label')).toBe('规则值')
-    fireEvent.change(screen.getByLabelText('规则值'), { target: { value: ' Example.COM ' } })
-    fireEvent.click(screen.getByRole('button', { name: '添加规则' }))
-    expect(await screen.findByDisplayValue('Example.COM')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
+    const rulesEditor = screen.getByLabelText('规则文本')
+    fireEvent.change(rulesEditor, { target: { value: 'DOMAIN-SUFFIX,Example.COM,AUTO\nIP-CIDR,10.0.0.0/8,DIRECT,no-resolve' } })
+    expect((rulesEditor as HTMLTextAreaElement).value).toContain('DOMAIN-SUFFIX,Example.COM,AUTO')
 
     fireEvent.click(screen.getByRole('button', { name: '选择 Clash / Mihomo' }))
     expect(screen.getByRole('button', { name: '选择 Clash / Mihomo' })).toBeTruthy()
@@ -74,10 +74,6 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.getByLabelText('Surge 测试超时')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
     expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '选择 Links' }))
-    await waitFor(() => expect(apiMock.previewSubscriptionConfig).toHaveBeenCalledWith(expect.anything(), 'links'))
-    expect(screen.getByText(/mixed-port: 7890/)).toBeTruthy()
-
     fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
     await waitFor(() => expect(apiMock.updateSubscriptionConfig).toHaveBeenCalledTimes(1))
     const sent = apiMock.updateSubscriptionConfig.mock.calls[0][0]
@@ -87,7 +83,10 @@ describe('SubscriptionConfigPage', () => {
       default_policy: 'group-auto', clash_mixed_port: 7890, surge_log_level: 'info',
     })
     expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['clash', 'surge', 'links'])
-    expect(sent.rules[0]).toMatchObject({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto' })
+    expect(sent.rules).toEqual([
+      expect.objectContaining({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto', no_resolve: false }),
+      expect.objectContaining({ type: 'ip_cidr', value: '10.0.0.0/8', policy: 'DIRECT', no_resolve: true }),
+    ])
     expect(sent.clash).toMatchObject({ mode: 'rule' })
     expect(sent.surge).toMatchObject({ test_timeout_seconds: 5 })
   })
@@ -178,7 +177,16 @@ describe('SubscriptionConfigPage', () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="ADMIN" fail={vi.fn()} />)
     expect(await screen.findByRole('heading', { name: '订阅配置' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
-    expect(screen.getByText('暂无自定义规则')).toBeTruthy()
+    expect((screen.getByLabelText('规则文本') as HTMLTextAreaElement).value).toBe('')
+  })
+
+  test('rejects malformed shared rule text before saving', async () => {
+    render(<SubscriptionConfigPage locale="zh-CN" role="ADMIN" fail={vi.fn()} />)
+    await screen.findByRole('heading', { name: '订阅配置' })
+    fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
+    fireEvent.change(screen.getByLabelText('规则文本'), { target: { value: 'DOMAIN-SUFFIX,t.me' } })
+    expect(screen.getByText('第 1 行：规则必须包含类型、规则值和策略')).toBeTruthy()
+    expect((screen.getByRole('button', { name: '保存配置' }) as HTMLButtonElement).disabled).toBe(true)
   })
 
   test('shows a reload action after a stale revision conflict', async () => {
