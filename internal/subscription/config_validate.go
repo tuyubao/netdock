@@ -9,6 +9,7 @@ import (
 )
 
 const maxConfigProblems = 100
+const maxRoutingRules = 10000
 
 var (
 	identifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -278,7 +279,7 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 	if len(cfg.Groups) > 100 {
 		add("groups", "limit", "too many policy groups")
 	}
-	if len(cfg.Rules) > 250 {
+	if len(cfg.Rules) > maxRoutingRules {
 		add("rules", "limit", "too many routing rules")
 	}
 	sort.SliceStable(problems, func(i, j int) bool {

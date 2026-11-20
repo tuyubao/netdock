@@ -118,6 +118,17 @@ describe('SubscriptionConfigPage', () => {
     expect((screen.getByLabelText('Clash 配置源码') as HTMLTextAreaElement).value).toContain('password: leaked')
   })
 
+  test('shows source render failures next to the editor controls', async () => {
+    apiMock.renderSubscriptionSource.mockRejectedValueOnce(new Error('规则数量超过配置上限'))
+    render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
+    await screen.findByRole('heading', { name: '订阅配置' })
+
+    fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
+
+    expect(await screen.findByText('规则数量超过配置上限')).toBeTruthy()
+    expect(screen.queryByLabelText('Clash 配置源码')).toBeNull()
+  })
+
   test('warns before leaving a client with unapplied source changes', async () => {
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)

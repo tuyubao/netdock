@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -149,6 +150,31 @@ func TestSubscriptionConfigSourceRenderParseAndProtection(t *testing.T) {
 	unknown := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/render?format=links", body, owner.cookie, owner.csrf)
 	if unknown.Code != http.StatusBadRequest || !strings.Contains(unknown.Body.String(), "INVALID_FORMAT") {
 		t.Fatalf("unknown status=%d body=%s", unknown.Code, unknown.Body.String())
+	}
+}
+
+func TestSubscriptionConfigSourceRenderAcceptsLargeSharedRuleList(t *testing.T) {
+	e := newAPIEnv(t)
+	owner := e.login(t)
+	config := validSubscriptionConfigBody(1)
+	rules := make([]map[string]any, 375)
+	for index := range rules {
+		rules[index] = map[string]any{
+			"id":         fmt.Sprintf("rule-%d", index),
+			"enabled":    true,
+			"type":       "domain_suffix",
+			"value":      fmt.Sprintf("host-%d.example.com", index),
+			"policy":     "group-auto",
+			"no_resolve": false,
+			"position":   index,
+		}
+	}
+	config["rules"] = rules
+	body, _ := json.Marshal(config)
+
+	response := e.do(t, http.MethodPost, "/api/v1/subscription-config/source/render?format=surge", body, owner.cookie, owner.csrf)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "DOMAIN-SUFFIX,host-374.example.com") {
+		t.Fatalf("render status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 

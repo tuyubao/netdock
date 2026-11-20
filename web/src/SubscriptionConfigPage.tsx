@@ -57,6 +57,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
   const [sourceDrafts, setSourceDrafts] = useState<Partial<Record<SourceFormat,string>>>({})
   const [sourceDirty, setSourceDirty] = useState<Partial<Record<SourceFormat,boolean>>>({})
   const [sourceErrors, setSourceErrors] = useState<SubscriptionSourceError[]>([])
+  const [sourceOpenError, setSourceOpenError] = useState('')
   const [sourceLoading, setSourceLoading] = useState(false)
   const [generatedPreview, setGeneratedPreview] = useState('')
   const [generatedPreviewError, setGeneratedPreviewError] = useState('')
@@ -88,7 +89,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       }
       setConfig(normalized)
       setRulesText(formatRuleText(normalized.rules, normalized.groups, normalized.default_policy)); setRulesTextError('')
-      setSourceDrafts({}); setSourceDirty({}); setSourceErrors([]); setEditorMode('form')
+      setSourceDrafts({}); setSourceDirty({}); setSourceErrors([]); setSourceOpenError(''); setEditorMode('form')
       setProblems([])
     }
     catch (error) { fail(errorText(locale, error)) }
@@ -118,7 +119,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     if (hasDirtySource || saving) return
     setConfig((current) => current ? { ...current, ...value } : current)
     configVersion.current++
-    setSourceDrafts({}); setSourceDirty({}); setSourceErrors([])
+    setSourceDrafts({}); setSourceDirty({}); setSourceErrors([]); setSourceOpenError('')
     setEditorMode('form')
     sourceVersions.current.clash++; sourceVersions.current.surge++
   }
@@ -142,14 +143,14 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       setSourceDrafts((current) => { const next = { ...current }; delete next[selectedClient]; return next })
       setSourceDirty((current) => ({ ...current, [selectedClient]: false }))
     }
-    setSelectedClient(client); setEditorMode('form'); setSourceErrors([])
+    setSelectedClient(client); setEditorMode('form'); setSourceErrors([]); setSourceOpenError('')
   }
   function discardCurrentSource() {
     if (selectedClient !== 'clash' && selectedClient !== 'surge') return
     sourceVersions.current[selectedClient]++
     setSourceDrafts((current) => { const next = { ...current }; delete next[selectedClient]; return next })
     setSourceDirty((current) => ({ ...current, [selectedClient]: false }))
-    setSourceErrors([]); setEditorMode('form')
+    setSourceErrors([]); setSourceOpenError(''); setEditorMode('form')
   }
   function toggleSelectedClient() {
     if (!config || !selectedCard) return
@@ -159,7 +160,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     if (!payload || (selectedClient !== 'clash' && selectedClient !== 'surge')) return
     const format = selectedClient as SourceFormat
     if (sourceDrafts[format] !== undefined) { setEditorMode('source'); return }
-    setSourceLoading(true); setSourceErrors([])
+    setSourceLoading(true); setSourceErrors([]); setSourceOpenError('')
     const version = sourceVersions.current[format]
     const canonicalVersion = configVersion.current
     try {
@@ -168,7 +169,11 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       setSourceDrafts((current) => ({ ...current, [format]: result.source }))
       setSourceDirty((current) => ({ ...current, [format]: false }))
       setEditorMode('source')
-    } catch (error) { fail(errorText(locale, error)) }
+    } catch (error) {
+      const message = errorText(locale, error)
+      setSourceOpenError(message)
+      fail(message)
+    }
     finally { setSourceLoading(false) }
   }
   async function applySource() {
@@ -248,6 +253,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     </section>
 
     <section className="panel subscription-config-section subscription-client-editor"><div className="section-heading"><div><h2>{selectedClient === 'rules' ? say(locale, '规则列表', 'Rules') : clientNames[selectedClient]}</h2><p>{selectedClient === 'rules' ? say(locale, '统一维护一次，并同步生成到所有支持规则的客户端配置', 'Maintain rules once and generate them for every compatible client') : selectedClient === 'clash' || selectedClient === 'surge' ? say(locale, '表单和安全源码共用同一份配置', 'Form and protected source share one configuration') : say(locale, '此格式由系统根据公共配置自动生成', 'This format is generated from shared settings')}</p></div><div className="header-actions">{editable && selectedCard && <button className={selectedCard.enabled ? 'table-button' : 'primary'} aria-label={`${selectedCard.enabled ? say(locale, '停用', 'Disable') : say(locale, '启用', 'Enable')} ${clientNames[selectedClient]}`} disabled={saving || hasDirtySource || (selectedCard.enabled && config.client_cards.filter((card) => card.enabled).length === 1)} onClick={toggleSelectedClient}>{selectedCard.enabled ? say(locale, '停用', 'Disable') : say(locale, '启用', 'Enable')}</button>}{editable && (selectedClient === 'clash' || selectedClient === 'surge') && <div className="editor-mode-tabs"><button className={editorMode === 'form' ? 'table-button active' : 'table-button'} disabled={saving} onClick={() => { if (leaveSourceAllowed()) discardCurrentSource() }}><FileSliders size={15}/>{say(locale, '表单编辑', 'Form')}</button><button className={editorMode === 'source' ? 'table-button active' : 'table-button'} disabled={sourceLoading || saving} onClick={() => void openSource()}><Code2 size={15}/>{say(locale, '源码编辑', 'Source')}</button></div>}</div></div>
+      {sourceOpenError && <div className="source-errors source-open-error">{sourceOpenError}</div>}
       {((selectedClient === 'clash' || selectedClient === 'surge') && editorMode === 'form') || selectedClient === 'rules' ? <div className="subscription-policy-form" role="region" aria-label={say(locale, '策略与规则', 'Policies and rules')}>
         {selectedClient === 'clash' && <><div className="subscription-config-subsection"><div className="subsection-heading"><h3>{say(locale, '基础设置', 'General')}</h3></div><div className="subscription-option-grid">
           <label>Clash Mixed Port<input aria-label="Clash Mixed Port" type="number" disabled={!editable} value={config.clash_mixed_port} onChange={(e) => patch({ clash_mixed_port: Number(e.target.value) })}/></label>
