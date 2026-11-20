@@ -91,6 +91,7 @@ func TestSubscriptionConfigReplaceIsAtomicAndRejectsStaleRevision(t *testing.T) 
 		Rules: []RoutingRule{
 			{ID: "rule-2", Enabled: true, Type: RuleIPCIDR, Value: "10.0.0.0/8", Policy: "DIRECT", NoResolve: true, Position: 0},
 			{ID: "rule-1", Enabled: true, Type: RuleDomainSuffix, Value: "example.com", Policy: "group-main", Position: 1},
+			{ID: "rule-agent", Enabled: true, Type: RuleUserAgent, Value: "*Telegram*", Policy: "group-main", Position: 2},
 		},
 	}
 
@@ -107,6 +108,9 @@ func TestSubscriptionConfigReplaceIsAtomicAndRejectsStaleRevision(t *testing.T) 
 	if !saved.Groups[0].Clash.Hidden || saved.Groups[0].Surge.Category != "Main" {
 		t.Fatalf("saved group options = %+v", saved.Groups[0])
 	}
+	if saved.Rules[2].Type != RuleUserAgent || saved.Rules[2].Value != "*Telegram*" {
+		t.Fatalf("saved user-agent rule = %+v", saved.Rules[2])
+	}
 
 	stale := next
 	stale.Title = "stale overwrite"
@@ -117,7 +121,7 @@ func TestSubscriptionConfigReplaceIsAtomicAndRejectsStaleRevision(t *testing.T) 
 	if err != nil {
 		t.Fatalf("get after stale replace: %v", err)
 	}
-	if got.Title != "Team subscription" || got.Revision != 2 || len(got.Groups) != 2 || len(got.Rules) != 2 {
+	if got.Title != "Team subscription" || got.Revision != 2 || len(got.Groups) != 2 || len(got.Rules) != 3 {
 		t.Fatalf("config changed after stale replace: %+v", got)
 	}
 }

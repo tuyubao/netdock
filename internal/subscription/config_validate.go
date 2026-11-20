@@ -264,6 +264,10 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 			if !geoIPPattern.MatchString(rule.Value) {
 				add(path+".value", "geoip", "GeoIP code must be a two-letter country code")
 			}
+		case RuleUserAgent:
+			if rule.Value == "" || len(rule.Value) > 250 || unsafeRuleValue(rule.Value) {
+				add(path+".value", "pattern", "user-agent pattern is invalid")
+			}
 		default:
 			add(path+".type", "enum", "unsupported rule type")
 		}

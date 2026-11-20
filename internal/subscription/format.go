@@ -286,6 +286,7 @@ func renderManagedSingBox(profile *Profile, cfg *Config) ([]byte, error) {
 			continue
 		}
 		item := map[string]any{"outbound": resolvePolicy(rule.Policy, groupNames)}
+		supported := true
 		switch rule.Type {
 		case RuleDomain:
 			item["domain"] = []string{rule.Value}
@@ -297,8 +298,12 @@ func renderManagedSingBox(profile *Profile, cfg *Config) ([]byte, error) {
 			item["ip_cidr"] = []string{rule.Value}
 		case RuleGeoIP:
 			item["geoip"] = []string{rule.Value}
+		default:
+			supported = false
 		}
-		route.Rules = append(route.Rules, item)
+		if supported {
+			route.Rules = append(route.Rules, item)
+		}
 	}
 	document.Route = route
 	return marshalJSON(document)

@@ -366,7 +366,7 @@ func nextSourceID(prefix string, start int, used map[string]bool) string {
 }
 
 func renderEditableSurgeRule(rule RoutingRule) string {
-	types := map[RuleType]string{RuleDomain: "DOMAIN", RuleDomainSuffix: "DOMAIN-SUFFIX", RuleDomainKeyword: "DOMAIN-KEYWORD", RuleIPCIDR: "IP-CIDR", RuleIPCIDR6: "IP-CIDR6", RuleGeoIP: "GEOIP"}
+	types := map[RuleType]string{RuleDomain: "DOMAIN", RuleDomainSuffix: "DOMAIN-SUFFIX", RuleDomainKeyword: "DOMAIN-KEYWORD", RuleIPCIDR: "IP-CIDR", RuleIPCIDR6: "IP-CIDR6", RuleGeoIP: "GEOIP", RuleUserAgent: "USER-AGENT"}
 	out := types[rule.Type] + "," + rule.Value + "," + rule.Policy
 	if rule.NoResolve {
 		out += ",no-resolve"
@@ -592,7 +592,7 @@ func parseSurgeGroupType(value string) GroupType {
 	return GroupType(value)
 }
 func parseSurgeRuleType(value string) (RuleType, bool) {
-	types := map[string]RuleType{"DOMAIN": RuleDomain, "DOMAIN-SUFFIX": RuleDomainSuffix, "DOMAIN-KEYWORD": RuleDomainKeyword, "IP-CIDR": RuleIPCIDR, "IP-CIDR6": RuleIPCIDR6, "GEOIP": RuleGeoIP}
+	types := map[string]RuleType{"DOMAIN": RuleDomain, "DOMAIN-SUFFIX": RuleDomainSuffix, "DOMAIN-KEYWORD": RuleDomainKeyword, "IP-CIDR": RuleIPCIDR, "IP-CIDR6": RuleIPCIDR6, "GEOIP": RuleGeoIP, "USER-AGENT": RuleUserAgent}
 	result, ok := types[value]
 	return result, ok
 }

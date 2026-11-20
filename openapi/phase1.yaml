@@ -2259,7 +2259,7 @@ components:
             properties:
               id: { type: string }
               enabled: { type: boolean }
-              type: { type: string, enum: [domain, domain_suffix, domain_keyword, ip_cidr, ip_cidr6, geoip] }
+              type: { type: string, enum: [domain, domain_suffix, domain_keyword, ip_cidr, ip_cidr6, geoip, user_agent] }
               value: { type: string }
               policy: { type: string }
               no_resolve: { type: boolean }

@@ -12,30 +12,39 @@ type SourceFormat = 'clash'|'surge'
 const clientNames: Record<string,string> = { clash: 'Clash / Mihomo', surge: 'Surge', links: 'Links', singbox: 'sing-box', netdock: 'NetDock JSON' }
 const splitList = (value: string) => value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
 const joinList = (value?: string[]) => (value ?? []).join(', ')
-const ruleTypeToText: Record<SubscriptionRoutingRule['type'],string> = { domain: 'DOMAIN', domain_suffix: 'DOMAIN-SUFFIX', domain_keyword: 'DOMAIN-KEYWORD', ip_cidr: 'IP-CIDR', ip_cidr6: 'IP-CIDR6', geoip: 'GEOIP' }
+const ruleTypeToText: Record<SubscriptionRoutingRule['type'],string> = { domain: 'DOMAIN', domain_suffix: 'DOMAIN-SUFFIX', domain_keyword: 'DOMAIN-KEYWORD', ip_cidr: 'IP-CIDR', ip_cidr6: 'IP-CIDR6', geoip: 'GEOIP', user_agent: 'USER-AGENT' }
 const textToRuleType = Object.fromEntries(Object.entries(ruleTypeToText).map(([key, value]) => [value, key])) as Record<string,SubscriptionRoutingRule['type']>
-function formatRuleText(rules: SubscriptionRoutingRule[], groups: SubscriptionConfig['groups']) {
+function formatRuleText(rules: SubscriptionRoutingRule[], groups: SubscriptionConfig['groups'], defaultPolicy: string) {
   const names = new Map(groups.map((group) => [group.id, group.name]))
-  return rules.filter((rule) => rule.enabled).map((rule) => [ruleTypeToText[rule.type], rule.value, names.get(rule.policy) ?? rule.policy, rule.no_resolve ? 'no-resolve' : ''].filter(Boolean).join(',')).join('\n')
+  const lines = rules.filter((rule) => rule.enabled).map((rule) => [ruleTypeToText[rule.type], rule.value, names.get(rule.policy) ?? rule.policy, rule.no_resolve ? 'no-resolve' : ''].filter(Boolean).join(','))
+  lines.push(`FINAL,${names.get(defaultPolicy) ?? defaultPolicy}`)
+  return lines.join('\n')
 }
 function parseRuleText(text: string, groups: SubscriptionConfig['groups'], existing: SubscriptionRoutingRule[], defaultPolicy: string) {
   const policies = new Map<string,string>([['DIRECT','DIRECT'], ['REJECT','REJECT']])
   groups.forEach((group) => { policies.set(group.name, group.id); policies.set(group.id, group.id) })
   policies.set('PROXY', defaultPolicy)
   const rules: SubscriptionRoutingRule[] = []
+  let finalPolicy = defaultPolicy
   for (const [lineIndex, raw] of text.split('\n').entries()) {
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue
     const parts = line.split(',').map((part) => part.trim())
-    if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) return { rules, error: `第 ${lineIndex + 1} 行：规则必须包含类型、规则值和策略` }
+    if (parts[0]?.toUpperCase() === 'FINAL') {
+      const policy = parts.length === 2 ? (policies.get(parts[1]) ?? policies.get(parts[1].toUpperCase())) : undefined
+      if (!policy) return { rules, finalPolicy, error: `第 ${lineIndex + 1} 行：FINAL 必须包含有效策略` }
+      finalPolicy = policy
+      continue
+    }
+    if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) return { rules, finalPolicy, error: `第 ${lineIndex + 1} 行：规则必须包含类型、规则值和策略` }
     const type = textToRuleType[parts[0].toUpperCase()]
-    if (!type) return { rules, error: `第 ${lineIndex + 1} 行：不支持的规则类型 ${parts[0]}` }
+    if (!type) return { rules, finalPolicy, error: `第 ${lineIndex + 1} 行：不支持的规则类型 ${parts[0]}` }
     const policy = policies.get(parts[2]) ?? policies.get(parts[2].toUpperCase())
-    if (!policy) return { rules, error: `第 ${lineIndex + 1} 行：未知策略 ${parts[2]}` }
-    if (parts.length > 4 || (parts[3] && parts[3].toLowerCase() !== 'no-resolve')) return { rules, error: `第 ${lineIndex + 1} 行：仅支持可选参数 no-resolve` }
+    if (!policy) return { rules, finalPolicy, error: `第 ${lineIndex + 1} 行：未知策略 ${parts[2]}` }
+    if (parts.length > 4 || (parts[3] && parts[3].toLowerCase() !== 'no-resolve')) return { rules, finalPolicy, error: `第 ${lineIndex + 1} 行：仅支持可选参数 no-resolve` }
     rules.push({ id: existing[rules.length]?.id ?? `rule-${Date.now()}-${rules.length}`, enabled: true, type, value: parts[1], policy, no_resolve: parts[3]?.toLowerCase() === 'no-resolve', position: rules.length })
   }
-  return { rules, error: '' }
+  return { rules, finalPolicy, error: '' }
 }
 
 export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Props) {
@@ -78,7 +87,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
         rules: next.rules ?? [],
       }
       setConfig(normalized)
-      setRulesText(formatRuleText(normalized.rules, normalized.groups)); setRulesTextError('')
+      setRulesText(formatRuleText(normalized.rules, normalized.groups, normalized.default_policy)); setRulesTextError('')
       setSourceDrafts({}); setSourceDirty({}); setSourceErrors([]); setEditorMode('form')
       setProblems([])
     }
@@ -173,7 +182,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
       if (sourceVersions.current[format] !== version || configVersion.current !== canonicalVersion || selectedClient !== format) return
       if (!result.valid) { setSourceErrors(result.errors); return }
       const parsed = { ...result.config, client_cards: result.config.client_cards ?? [], groups: result.config.groups ?? [], rules: result.config.rules ?? [] }
-      setConfig(parsed); setRulesText(formatRuleText(parsed.rules, parsed.groups)); setRulesTextError('')
+      setConfig(parsed); setRulesText(formatRuleText(parsed.rules, parsed.groups, parsed.default_policy)); setRulesTextError('')
       configVersion.current++
       setSourceErrors([]); setSourceDrafts({}); setSourceDirty({}); setEditorMode('form')
       sourceVersions.current.clash++; sourceVersions.current.surge++
@@ -200,7 +209,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     setRulesText(value)
     const parsed = parseRuleText(value, config?.groups ?? [], config?.rules ?? [], config?.default_policy ?? 'DIRECT')
     setRulesTextError(parsed.error)
-    if (!parsed.error) patch({ rules: parsed.rules })
+    if (!parsed.error) patch({ rules: parsed.rules, default_policy: parsed.finalPolicy })
   }
   function addGroup() {
     if (!config) return

@@ -161,7 +161,7 @@ func resolvePolicy(policy string, groupNames map[string]string) string {
 func renderRule(rule RoutingRule, groupNames map[string]string) string {
 	types := map[RuleType]string{
 		RuleDomain: "DOMAIN", RuleDomainSuffix: "DOMAIN-SUFFIX", RuleDomainKeyword: "DOMAIN-KEYWORD",
-		RuleIPCIDR: "IP-CIDR", RuleIPCIDR6: "IP-CIDR6", RuleGeoIP: "GEOIP",
+		RuleIPCIDR: "IP-CIDR", RuleIPCIDR6: "IP-CIDR6", RuleGeoIP: "GEOIP", RuleUserAgent: "USER-AGENT",
 	}
 	out := types[rule.Type] + "," + rule.Value + "," + resolvePolicy(rule.Policy, groupNames)
 	if rule.NoResolve {

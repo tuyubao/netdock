@@ -23,6 +23,7 @@ const (
 	RuleIPCIDR        RuleType = "ip_cidr"
 	RuleIPCIDR6       RuleType = "ip_cidr6"
 	RuleGeoIP         RuleType = "geoip"
+	RuleUserAgent     RuleType = "user_agent"
 )
 
 // Config is the instance-wide, credential-free subscription configuration.

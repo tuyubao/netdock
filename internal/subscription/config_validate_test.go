@@ -17,6 +17,7 @@ func validSubscriptionConfig() Config {
 		Rules: []RoutingRule{
 			{ID: "rule-domain", Enabled: true, Type: RuleDomainSuffix, Value: " Example.COM. ", Policy: "group-main", Position: 5},
 			{ID: "rule-cidr", Enabled: true, Type: RuleIPCIDR, Value: "10.1.2.3/8", Policy: "DIRECT", NoResolve: true, Position: 12},
+			{ID: "rule-agent", Enabled: true, Type: RuleUserAgent, Value: "*Telegram*", Policy: "group-main", Position: 13},
 		},
 	}
 }

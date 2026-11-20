@@ -59,7 +59,7 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
     const rulesEditor = screen.getByLabelText('规则文本')
-    fireEvent.change(rulesEditor, { target: { value: '# YouTube\nDOMAIN-SUFFIX,Example.COM,Proxy\nIP-CIDR,10.0.0.0/8,DIRECT,no-resolve' } })
+    fireEvent.change(rulesEditor, { target: { value: '# YouTube\nDOMAIN-SUFFIX,Example.COM,Proxy\nUSER-AGENT,*Telegram*,Proxy\nIP-CIDR,10.0.0.0/8,DIRECT,no-resolve\nFINAL,Proxy' } })
     expect((rulesEditor as HTMLTextAreaElement).value).toContain('# YouTube')
 
     fireEvent.click(screen.getByRole('button', { name: '选择 Clash / Mihomo' }))
@@ -87,6 +87,7 @@ describe('SubscriptionConfigPage', () => {
     expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['clash', 'surge', 'links'])
     expect(sent.rules).toEqual([
       expect.objectContaining({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto', no_resolve: false }),
+      expect.objectContaining({ type: 'user_agent', value: '*Telegram*', policy: 'group-auto', no_resolve: false }),
       expect.objectContaining({ type: 'ip_cidr', value: '10.0.0.0/8', policy: 'DIRECT', no_resolve: true }),
     ])
     expect(sent.clash).toMatchObject({ mode: 'rule' })
@@ -179,7 +180,7 @@ describe('SubscriptionConfigPage', () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="ADMIN" fail={vi.fn()} />)
     expect(await screen.findByRole('heading', { name: '订阅配置' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
-    expect((screen.getByLabelText('规则文本') as HTMLTextAreaElement).value).toBe('')
+    expect((screen.getByLabelText('规则文本') as HTMLTextAreaElement).value).toBe('FINAL,AUTO')
   })
 
   test('rejects malformed shared rule text before saving', async () => {
