@@ -35,6 +35,12 @@ func TestSubscriptionConfigDefaultAndOrderedRead(t *testing.T) {
 	if cfg.Revision != 1 || cfg.Title != "NetDock Subscription" || cfg.DefaultPolicy != "group-auto" || cfg.ClashMixedPort != 7890 {
 		t.Fatalf("default config = %+v", cfg)
 	}
+	if cfg.Clash.Mode != "rule" || cfg.Clash.LogLevel != "info" || cfg.Clash.BindAddress != "*" || cfg.Clash.DNS.EnhancedMode != "fake-ip" {
+		t.Fatalf("default Clash options = %+v", cfg.Clash)
+	}
+	if cfg.Surge.LogLevel != "info" || cfg.Surge.TestTimeoutSeconds != 5 {
+		t.Fatalf("default Surge options = %+v", cfg.Surge)
+	}
 	if len(cfg.ClientCards) != 5 {
 		t.Fatalf("client cards = %d, want 5", len(cfg.ClientCards))
 	}
@@ -72,12 +78,14 @@ func TestSubscriptionConfigReplaceIsAtomicAndRejectsStaleRevision(t *testing.T) 
 	next := Config{
 		Title: "Team subscription", Description: "Managed centrally", DefaultPolicy: "group-main",
 		ClashMixedPort: 7891, SurgeLogLevel: "warning",
+		Clash: ClashOptions{Mode: "global", LogLevel: "debug", IPv6: true, AllowLAN: true, BindAddress: "0.0.0.0", DNS: ClashDNSOptions{Enabled: true, IPv6: true, EnhancedMode: "redir-host", Nameservers: []string{"https://dns.example/dns-query"}}},
+		Surge: SurgeOptions{LogLevel: "warning", DNSServers: []string{"system", "1.1.1.1"}, IPv6: true, ProxyTestURL: "https://proxy.example/", InternetTestURL: "https://internet.example/", TestTimeoutSeconds: 8},
 		ClientCards: []ClientCard{
 			{Client: "surge", Enabled: true, Position: 0},
 			{Client: "clash", Enabled: true, Position: 1},
 		},
 		Groups: []PolicyGroup{
-			{ID: "group-main", Name: "Main", Type: GroupSelect, Position: 0, Members: []GroupMember{{Target: "group-auto", Position: 0}, {Target: "DIRECT", Position: 1}}},
+			{ID: "group-main", Name: "Main", Type: GroupSelect, Position: 0, Members: []GroupMember{{Target: "group-auto", Position: 0}, {Target: "DIRECT", Position: 1}}, Clash: ClashGroupOptions{DefaultSelected: "DIRECT", Hidden: true}, Surge: SurgeGroupOptions{Category: "Main", NoAlert: true}},
 			{ID: "group-auto", Name: "Auto", Type: GroupURLTest, Position: 1, TestURL: "https://www.gstatic.com/generate_204", IntervalSeconds: 300, Members: []GroupMember{{Target: "ALL_PROXIES", Position: 0}}},
 		},
 		Rules: []RoutingRule{
@@ -92,6 +100,12 @@ func TestSubscriptionConfigReplaceIsAtomicAndRejectsStaleRevision(t *testing.T) 
 	}
 	if saved.Revision != 2 || saved.UpdatedByAdminID != "admin-1" || saved.Groups[0].ID != "group-main" || saved.Rules[0].ID != "rule-2" {
 		t.Fatalf("saved config = %+v", saved)
+	}
+	if saved.Clash.Mode != "global" || saved.Clash.DNS.Nameservers[0] != "https://dns.example/dns-query" || saved.Surge.TestTimeoutSeconds != 8 {
+		t.Fatalf("saved client options = clash:%+v surge:%+v", saved.Clash, saved.Surge)
+	}
+	if !saved.Groups[0].Clash.Hidden || saved.Groups[0].Surge.Category != "Main" {
+		t.Fatalf("saved group options = %+v", saved.Groups[0])
 	}
 
 	stale := next

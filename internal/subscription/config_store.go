@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -33,12 +34,21 @@ func readConfig(ctx context.Context, q configQuerier) (*Config, error) {
 		ClientCards: []ClientCard{},
 		Groups:      []PolicyGroup{},
 		Rules:       []RoutingRule{},
+		Clash:       defaultClashOptions(),
+		Surge:       defaultSurgeOptions(),
 	}
+	var clashOptionsJSON, surgeOptionsJSON string
 	if err := q.QueryRowContext(ctx, `SELECT revision,title,description,default_policy,clash_mixed_port,
-		surge_log_level,updated_at_ms,COALESCE(updated_by_admin_id,'') FROM subscription_configs WHERE id=1`).Scan(
+		surge_log_level,clash_options_json,surge_options_json,updated_at_ms,COALESCE(updated_by_admin_id,'') FROM subscription_configs WHERE id=1`).Scan(
 		&cfg.Revision, &cfg.Title, &cfg.Description, &cfg.DefaultPolicy, &cfg.ClashMixedPort,
-		&cfg.SurgeLogLevel, &cfg.UpdatedAtMs, &cfg.UpdatedByAdminID); err != nil {
+		&cfg.SurgeLogLevel, &clashOptionsJSON, &surgeOptionsJSON, &cfg.UpdatedAtMs, &cfg.UpdatedByAdminID); err != nil {
 		return nil, fmt.Errorf("subscription: read config: %w", err)
+	}
+	if err := decodeOptions(clashOptionsJSON, &cfg.Clash); err != nil {
+		return nil, fmt.Errorf("subscription: decode Clash options: %w", err)
+	}
+	if err := decodeOptions(surgeOptionsJSON, &cfg.Surge); err != nil {
+		return nil, fmt.Errorf("subscription: decode Surge options: %w", err)
 	}
 	rows, err := q.QueryContext(ctx, `SELECT client,enabled,position FROM subscription_client_cards WHERE config_id=1 ORDER BY position`)
 	if err != nil {
@@ -60,16 +70,25 @@ func readConfig(ctx context.Context, q configQuerier) (*Config, error) {
 		return nil, fmt.Errorf("subscription: close client cards: %w", err)
 	}
 
-	rows, err = q.QueryContext(ctx, `SELECT id,name,type,position,test_url,interval_seconds FROM subscription_policy_groups WHERE config_id=1 ORDER BY position`)
+	rows, err = q.QueryContext(ctx, `SELECT id,name,type,position,test_url,interval_seconds,clash_options_json,surge_options_json FROM subscription_policy_groups WHERE config_id=1 ORDER BY position`)
 	if err != nil {
 		return nil, fmt.Errorf("subscription: read groups: %w", err)
 	}
 	for rows.Next() {
 		var group PolicyGroup
+		var clashJSON, surgeJSON string
 		group.Members = []GroupMember{}
-		if err := rows.Scan(&group.ID, &group.Name, &group.Type, &group.Position, &group.TestURL, &group.IntervalSeconds); err != nil {
+		if err := rows.Scan(&group.ID, &group.Name, &group.Type, &group.Position, &group.TestURL, &group.IntervalSeconds, &clashJSON, &surgeJSON); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("subscription: scan group: %w", err)
+		}
+		if err := decodeOptions(clashJSON, &group.Clash); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("subscription: decode group Clash options: %w", err)
+		}
+		if err := decodeOptions(surgeJSON, &group.Surge); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("subscription: decode group Surge options: %w", err)
 		}
 		cfg.Groups = append(cfg.Groups, group)
 	}
@@ -121,11 +140,19 @@ func readConfig(ctx context.Context, q configQuerier) (*Config, error) {
 }
 
 func (s *ConfigStore) Replace(ctx context.Context, expectedRevision int64, next Config, adminID string) (*Config, error) {
+	clashOptionsJSON, err := encodeOptions(next.Clash)
+	if err != nil {
+		return nil, fmt.Errorf("subscription: encode Clash options: %w", err)
+	}
+	surgeOptionsJSON, err := encodeOptions(next.Surge)
+	if err != nil {
+		return nil, fmt.Errorf("subscription: encode Surge options: %w", err)
+	}
 	var saved *Config
-	err := database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
+	err = database.WithImmediateTx(ctx, s.db, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE subscription_configs SET revision=revision+1,title=?,description=?,default_policy=?,
-			clash_mixed_port=?,surge_log_level=?,updated_at_ms=?,updated_by_admin_id=? WHERE id=1 AND revision=?`,
-			next.Title, next.Description, next.DefaultPolicy, next.ClashMixedPort, next.SurgeLogLevel,
+			clash_mixed_port=?,surge_log_level=?,clash_options_json=?,surge_options_json=?,updated_at_ms=?,updated_by_admin_id=? WHERE id=1 AND revision=?`,
+			next.Title, next.Description, next.DefaultPolicy, next.ClashMixedPort, next.SurgeLogLevel, clashOptionsJSON, surgeOptionsJSON,
 			time.Now().UnixMilli(), nullableString(adminID), expectedRevision)
 		if err != nil {
 			return fmt.Errorf("update config: %w", err)
@@ -148,8 +175,16 @@ func (s *ConfigStore) Replace(ctx context.Context, expectedRevision int64, next 
 			}
 		}
 		for _, group := range next.Groups {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO subscription_policy_groups (id,config_id,name,type,position,test_url,interval_seconds) VALUES (?,1,?,?,?,?,?)`,
-				group.ID, group.Name, group.Type, group.Position, group.TestURL, group.IntervalSeconds); err != nil {
+			groupClashJSON, err := encodeOptions(group.Clash)
+			if err != nil {
+				return fmt.Errorf("encode group Clash options: %w", err)
+			}
+			groupSurgeJSON, err := encodeOptions(group.Surge)
+			if err != nil {
+				return fmt.Errorf("encode group Surge options: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO subscription_policy_groups (id,config_id,name,type,position,test_url,interval_seconds,clash_options_json,surge_options_json) VALUES (?,1,?,?,?,?,?,?,?)`,
+				group.ID, group.Name, group.Type, group.Position, group.TestURL, group.IntervalSeconds, groupClashJSON, groupSurgeJSON); err != nil {
 				return fmt.Errorf("insert group: %w", err)
 			}
 			for _, member := range group.Members {
@@ -175,6 +210,18 @@ func (s *ConfigStore) Replace(ctx context.Context, expectedRevision int64, next 
 		return nil, err
 	}
 	return saved, nil
+}
+
+func decodeOptions(value string, target any) error {
+	if value == "" {
+		return nil
+	}
+	return json.Unmarshal([]byte(value), target)
+}
+
+func encodeOptions(value any) (string, error) {
+	encoded, err := json.Marshal(value)
+	return string(encoded), err
 }
 
 func nullableString(value string) any {
