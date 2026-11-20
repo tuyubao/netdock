@@ -6,12 +6,14 @@ import { SubscriptionConfigPage } from './SubscriptionConfigPage'
 const baseConfig = {
   revision: 1, title: 'NetDock Subscription', description: 'Refresh for current rules',
   default_policy: 'group-auto', clash_mixed_port: 7890, surge_log_level: 'info',
+  clash: { mode: 'rule', log_level: 'info', ipv6: false, allow_lan: false, bind_address: '*', dns: { enabled: true, ipv6: false, enhanced_mode: 'fake-ip', nameservers: ['https://dns.alidns.com/dns-query'], fallback_nameservers: [], default_nameservers: ['223.5.5.5'], proxy_nameservers: [], fake_ip_range: '198.18.0.1/16', fake_ip_filter: ['*.lan'], respect_rules: false } },
+  surge: { log_level: 'info', dns_servers: ['system'], skip_proxy: [], ipv6: false, proxy_test_url: 'https://proxy.example/', internet_test_url: '', test_timeout_seconds: 5 },
   client_cards: [
     { client: 'clash', enabled: true, position: 0 },
     { client: 'surge', enabled: true, position: 1 },
     { client: 'links', enabled: true, position: 2 },
   ],
-  groups: [{ id: 'group-auto', name: 'AUTO', type: 'select', position: 0, test_url: '', interval_seconds: 0, members: [{ target: 'ALL_PROXIES', position: 0 }, { target: 'DIRECT', position: 1 }] }],
+  groups: [{ id: 'group-auto', name: 'AUTO', type: 'select', position: 0, test_url: '', interval_seconds: 0, members: [{ target: 'ALL_PROXIES', position: 0 }, { target: 'DIRECT', position: 1 }], clash: { lazy: false, timeout_ms: 0, max_failed_times: 0, default_selected: '', include_all_proxies: false, filter: '', exclude_filter: '', expected_status: '', disable_udp: false, hidden: false, strategy: '' }, surge: { timeout_seconds: 0, evaluate_before_use: false, no_alert: false, hidden: false, icon_url: '', category: '', underlying_proxy: '', persistent: false } }],
   rules: [], updated_at_ms: 0,
 }
 
@@ -45,10 +47,13 @@ describe('SubscriptionConfigPage', () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
     await screen.findByRole('heading', { name: '订阅配置' })
     expect(screen.queryByDisplayValue('NetDock Subscription')).toBeNull()
-    expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
-    const policyForm = screen.getByRole('region', { name: '策略与规则' })
-    expect(policyForm.querySelectorAll('.subscription-config-subsection')).toHaveLength(2)
+    expect(screen.getByLabelText('Clash Mixed Port')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '选择 规则列表' })).toBeTruthy()
+    expect(screen.getByLabelText('Clash 运行模式')).toBeTruthy()
+    expect(screen.getByLabelText('Clash DNS 服务器')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
 
+    fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
     fireEvent.click(screen.getByRole('button', { name: '新增规则' }))
     const dialog = screen.getByRole('dialog', { name: '新增规则' })
     expect(dialog.contains(document.activeElement)).toBe(true)
@@ -57,13 +62,17 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '添加规则' }))
     expect(await screen.findByDisplayValue('Example.COM')).toBeTruthy()
 
+    fireEvent.click(screen.getByRole('button', { name: '选择 Clash / Mihomo' }))
     expect(screen.getByRole('button', { name: '选择 Clash / Mihomo' })).toBeTruthy()
     expect(screen.queryByText('已启用')).toBeNull()
     expect(screen.queryByRole('checkbox', { name: '启用 Clash / Mihomo' })).toBeNull()
     expect(screen.queryByRole('button', { name: '下移 Clash / Mihomo' })).toBeNull()
     expect(screen.getByRole('button', { name: '停用 Clash / Mihomo' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '选择 Surge' }))
-    expect(screen.queryByLabelText('Surge 日志级别')).toBeNull()
+    expect(screen.getByLabelText('Surge 日志级别')).toBeTruthy()
+    expect(screen.getByLabelText('Surge DNS 服务器')).toBeTruthy()
+    expect(screen.getByLabelText('Surge 测试超时')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
     expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '选择 Links' }))
     await waitFor(() => expect(apiMock.previewSubscriptionConfig).toHaveBeenCalledWith(expect.anything(), 'links'))
@@ -79,12 +88,14 @@ describe('SubscriptionConfigPage', () => {
     })
     expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['clash', 'surge', 'links'])
     expect(sent.rules[0]).toMatchObject({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto' })
+    expect(sent.clash).toMatchObject({ mode: 'rule' })
+    expect(sent.surge).toMatchObject({ test_timeout_seconds: 5 })
   })
 
   test('synchronizes Clash form and protected source without discarding invalid drafts', async () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
     await screen.findByRole('heading', { name: '订阅配置' })
-    expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
+    expect(screen.getByLabelText('Clash Mixed Port')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     await waitFor(() => expect(apiMock.renderSubscriptionSource).toHaveBeenCalledWith(expect.objectContaining({ expected_revision: 1 }), 'clash'))
     const editor = await screen.findByLabelText('Clash 配置源码') as HTMLTextAreaElement
@@ -94,7 +105,7 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '同步到表单' }))
     await waitFor(() => expect(apiMock.parseSubscriptionSource).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('7891'), 'clash'))
     fireEvent.click(screen.getByRole('button', { name: '表单编辑' }))
-    expect(screen.queryByLabelText('Clash Mixed Port')).toBeNull()
+    expect((screen.getByLabelText('Clash Mixed Port') as HTMLInputElement).value).toBe('7891')
 
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     const invalid = await screen.findByLabelText('Clash 配置源码') as HTMLTextAreaElement
@@ -166,6 +177,7 @@ describe('SubscriptionConfigPage', () => {
     apiMock.subscriptionConfig.mockResolvedValueOnce({ ...structuredClone(baseConfig), rules: null })
     render(<SubscriptionConfigPage locale="zh-CN" role="ADMIN" fail={vi.fn()} />)
     expect(await screen.findByRole('heading', { name: '订阅配置' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '选择 规则列表' }))
     expect(screen.getByText('暂无自定义规则')).toBeTruthy()
   })
 
