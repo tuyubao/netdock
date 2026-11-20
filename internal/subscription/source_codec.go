@@ -24,12 +24,23 @@ type SourceError struct {
 }
 
 type editableGroup struct {
-	ID              string    `yaml:"x-netdock-id"`
-	Name            string    `yaml:"name"`
-	Type            GroupType `yaml:"type"`
-	Members         []string  `yaml:"proxies"`
-	TestURL         string    `yaml:"url,omitempty"`
-	IntervalSeconds int       `yaml:"interval,omitempty"`
+	ID                string    `yaml:"x-netdock-id"`
+	Name              string    `yaml:"name"`
+	Type              GroupType `yaml:"type"`
+	Members           []string  `yaml:"proxies"`
+	TestURL           string    `yaml:"url,omitempty"`
+	IntervalSeconds   int       `yaml:"interval,omitempty"`
+	Lazy              bool      `yaml:"lazy,omitempty"`
+	Timeout           int       `yaml:"timeout,omitempty"`
+	MaxFailedTimes    int       `yaml:"max-failed-times,omitempty"`
+	DefaultSelected   string    `yaml:"default-selected,omitempty"`
+	IncludeAllProxies bool      `yaml:"include-all-proxies,omitempty"`
+	Filter            string    `yaml:"filter,omitempty"`
+	ExcludeFilter     string    `yaml:"exclude-filter,omitempty"`
+	ExpectedStatus    string    `yaml:"expected-status,omitempty"`
+	DisableUDP        bool      `yaml:"disable-udp,omitempty"`
+	Hidden            bool      `yaml:"hidden,omitempty"`
+	Strategy          string    `yaml:"strategy,omitempty"`
 }
 
 type editableRule struct {
@@ -43,6 +54,12 @@ type editableRule struct {
 
 type editableClash struct {
 	MixedPort   uint16          `yaml:"mixed-port"`
+	Mode        string          `yaml:"mode"`
+	LogLevel    string          `yaml:"log-level"`
+	IPv6        bool            `yaml:"ipv6"`
+	AllowLAN    bool            `yaml:"allow-lan"`
+	BindAddress string          `yaml:"bind-address"`
+	DNS         managedClashDNS `yaml:"dns"`
 	Proxies     any             `yaml:"proxies"`
 	ProxyGroups []editableGroup `yaml:"proxy-groups"`
 	Rules       []editableRule  `yaml:"rules"`
@@ -53,9 +70,19 @@ type editableClash struct {
 func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 	switch format {
 	case FormatClash:
-		doc := editableClash{MixedPort: cfg.ClashMixedPort, Proxies: managedProxyMarker, FinalPolicy: cfg.DefaultPolicy}
+		doc := editableClash{MixedPort: cfg.ClashMixedPort, Mode: cfg.Clash.Mode, LogLevel: cfg.Clash.LogLevel,
+			IPv6: cfg.Clash.IPv6, AllowLAN: cfg.Clash.AllowLAN, BindAddress: cfg.Clash.BindAddress,
+			DNS: managedClashDNS{Enable: cfg.Clash.DNS.Enabled, IPv6: cfg.Clash.DNS.IPv6, EnhancedMode: cfg.Clash.DNS.EnhancedMode,
+				Nameservers: cfg.Clash.DNS.Nameservers, Fallback: cfg.Clash.DNS.FallbackNameservers,
+				DefaultNameservers: cfg.Clash.DNS.DefaultNameservers, ProxyNameservers: cfg.Clash.DNS.ProxyNameservers,
+				FakeIPRange: cfg.Clash.DNS.FakeIPRange, FakeIPFilter: cfg.Clash.DNS.FakeIPFilter, RespectRules: cfg.Clash.DNS.RespectRules},
+			Proxies: managedProxyMarker, FinalPolicy: cfg.DefaultPolicy}
 		for _, group := range cfg.Groups {
-			item := editableGroup{ID: group.ID, Name: group.Name, Type: group.Type, TestURL: group.TestURL, IntervalSeconds: group.IntervalSeconds}
+			item := editableGroup{ID: group.ID, Name: group.Name, Type: group.Type, TestURL: group.TestURL, IntervalSeconds: group.IntervalSeconds,
+				Lazy: group.Clash.Lazy, Timeout: group.Clash.TimeoutMs, MaxFailedTimes: group.Clash.MaxFailedTimes,
+				DefaultSelected: group.Clash.DefaultSelected, IncludeAllProxies: group.Clash.IncludeAllProxies,
+				Filter: group.Clash.Filter, ExcludeFilter: group.Clash.ExcludeFilter, ExpectedStatus: group.Clash.ExpectedStatus,
+				DisableUDP: group.Clash.DisableUDP, Hidden: group.Clash.Hidden, Strategy: group.Clash.Strategy}
 			for _, member := range group.Members {
 				item.Members = append(item.Members, member.Target)
 			}
@@ -77,7 +104,23 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 		return out.Bytes(), nil
 	case FormatSurge:
 		var out strings.Builder
-		fmt.Fprintf(&out, "[General]\nloglevel = %s\nfinal-policy = %s\n\n[Proxy]\n# %s\n\n[Proxy Group]\n", cfg.SurgeLogLevel, cfg.DefaultPolicy, managedProxyMarker)
+		fmt.Fprintf(&out, "[General]\nloglevel = %s\nfinal-policy = %s\n", cfg.Surge.LogLevel, cfg.DefaultPolicy)
+		if len(cfg.Surge.DNSServers) > 0 {
+			fmt.Fprintf(&out, "dns-server = %s\n", strings.Join(cfg.Surge.DNSServers, ", "))
+		}
+		if len(cfg.Surge.SkipProxy) > 0 {
+			fmt.Fprintf(&out, "skip-proxy = %s\n", strings.Join(cfg.Surge.SkipProxy, ", "))
+		}
+		if cfg.Surge.IPv6 {
+			out.WriteString("ipv6 = true\n")
+		}
+		if cfg.Surge.ProxyTestURL != "" {
+			fmt.Fprintf(&out, "proxy-test-url = %s\n", cfg.Surge.ProxyTestURL)
+		}
+		if cfg.Surge.InternetTestURL != "" {
+			fmt.Fprintf(&out, "internet-test-url = %s\n", cfg.Surge.InternetTestURL)
+		}
+		fmt.Fprintf(&out, "test-timeout = %d\n\n[Proxy]\n# %s\n\n[Proxy Group]\n", cfg.Surge.TestTimeoutSeconds, managedProxyMarker)
 		for _, group := range cfg.Groups {
 			fmt.Fprintf(&out, "# netdock-id=%s\n%s = %s", group.ID, group.Name, surgeGroupType(group.Type))
 			for _, member := range group.Members {
@@ -85,6 +128,27 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 			}
 			if group.Type != GroupSelect {
 				fmt.Fprintf(&out, ", url=%s, interval=%d", url.QueryEscape(group.TestURL), group.IntervalSeconds)
+			}
+			if group.Surge.TimeoutSeconds > 0 {
+				fmt.Fprintf(&out, ", timeout=%d", group.Surge.TimeoutSeconds)
+			}
+			if group.Surge.EvaluateBeforeUse {
+				out.WriteString(", evaluate-before-use=true")
+			}
+			if group.Surge.NoAlert {
+				out.WriteString(", no-alert=true")
+			}
+			if group.Surge.Hidden {
+				out.WriteString(", hidden=true")
+			}
+			if group.Surge.Category != "" {
+				fmt.Fprintf(&out, ", category=%s", group.Surge.Category)
+			}
+			if group.Surge.UnderlyingProxy != "" {
+				fmt.Fprintf(&out, ", underlying-proxy=%s", group.Surge.UnderlyingProxy)
+			}
+			if group.Surge.Persistent {
+				out.WriteString(", persistent=true")
 			}
 			out.WriteByte('\n')
 		}
@@ -144,10 +208,29 @@ func parseEditableClash(current Config, source []byte) (Config, []SourceError) {
 	}
 	next := current
 	next.ClashMixedPort = doc.MixedPort
+	next.Clash = ClashOptions{Mode: doc.Mode, LogLevel: doc.LogLevel, IPv6: doc.IPv6, AllowLAN: doc.AllowLAN, BindAddress: doc.BindAddress,
+		DNS: ClashDNSOptions{Enabled: doc.DNS.Enable, IPv6: doc.DNS.IPv6, EnhancedMode: doc.DNS.EnhancedMode,
+			Nameservers: doc.DNS.Nameservers, FallbackNameservers: doc.DNS.Fallback, DefaultNameservers: doc.DNS.DefaultNameservers,
+			ProxyNameservers: doc.DNS.ProxyNameservers, FakeIPRange: doc.DNS.FakeIPRange, FakeIPFilter: doc.DNS.FakeIPFilter, RespectRules: doc.DNS.RespectRules}}
 	next.DefaultPolicy = doc.FinalPolicy
 	next.Groups = groupsFromEditable(current.Groups, doc.ProxyGroups)
 	next.Rules = rulesFromEditable(current.Rules, doc.Rules)
+	if !sameRules(current.Rules, next.Rules) {
+		return current, []SourceError{{Line: clashProblemLine(source, "rules"), Path: "rules", Code: "shared_rules", Message: "routing rules are managed in the shared Rules editor"}}
+	}
 	return validateEditableResult(current, next, func(path string) int { return clashProblemLine(source, path) })
+}
+
+func sameRules(left, right []RoutingRule) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func groupsFromEditable(current []PolicyGroup, source []editableGroup) []PolicyGroup {
@@ -159,7 +242,11 @@ func groupsFromEditable(current []PolicyGroup, source []editableGroup) []PolicyG
 			id = nextSourceID("source-group", index+1, used)
 		}
 		used[id] = true
-		group := PolicyGroup{ID: id, Name: item.Name, Type: item.Type, Position: index, TestURL: item.TestURL, IntervalSeconds: item.IntervalSeconds}
+		group := PolicyGroup{ID: id, Name: item.Name, Type: item.Type, Position: index, TestURL: item.TestURL, IntervalSeconds: item.IntervalSeconds,
+			Clash: ClashGroupOptions{Lazy: item.Lazy, TimeoutMs: item.Timeout, MaxFailedTimes: item.MaxFailedTimes,
+				DefaultSelected: item.DefaultSelected, IncludeAllProxies: item.IncludeAllProxies, Filter: item.Filter,
+				ExcludeFilter: item.ExcludeFilter, ExpectedStatus: item.ExpectedStatus, DisableUDP: item.DisableUDP,
+				Hidden: item.Hidden, Strategy: item.Strategy}}
 		for memberIndex, target := range item.Members {
 			group.Members = append(group.Members, GroupMember{Target: strings.TrimSpace(target), Position: memberIndex})
 		}
@@ -344,10 +431,27 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 			switch key {
 			case "loglevel":
 				next.SurgeLogLevel = value
+				next.Surge.LogLevel = value
 				pathLines["surge_log_level"] = lineNumber
 			case "final-policy":
 				next.DefaultPolicy = value
 				pathLines["default_policy"] = lineNumber
+			case "dns-server":
+				next.Surge.DNSServers = splitCSV(value)
+			case "skip-proxy":
+				next.Surge.SkipProxy = splitCSV(value)
+			case "ipv6":
+				next.Surge.IPv6 = value == "true"
+			case "proxy-test-url":
+				next.Surge.ProxyTestURL = value
+			case "internet-test-url":
+				next.Surge.InternetTestURL = value
+			case "test-timeout":
+				parsed, err := strconv.Atoi(value)
+				if err != nil {
+					return current, syntaxSourceError(lineNumber, "invalid test-timeout")
+				}
+				next.Surge.TestTimeoutSeconds = parsed
 			default:
 				return current, syntaxSourceError(lineNumber, "unsupported General setting")
 			}
@@ -380,6 +484,24 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 					if err != nil {
 						return current, syntaxSourceError(lineNumber, "invalid interval")
 					}
+				} else if strings.HasPrefix(part, "timeout=") {
+					parsed, err := strconv.Atoi(strings.TrimPrefix(part, "timeout="))
+					if err != nil {
+						return current, syntaxSourceError(lineNumber, "invalid timeout")
+					}
+					group.Surge.TimeoutSeconds = parsed
+				} else if part == "evaluate-before-use=true" {
+					group.Surge.EvaluateBeforeUse = true
+				} else if part == "no-alert=true" {
+					group.Surge.NoAlert = true
+				} else if part == "hidden=true" {
+					group.Surge.Hidden = true
+				} else if strings.HasPrefix(part, "category=") {
+					group.Surge.Category = strings.TrimPrefix(part, "category=")
+				} else if strings.HasPrefix(part, "underlying-proxy=") {
+					group.Surge.UnderlyingProxy = strings.TrimPrefix(part, "underlying-proxy=")
+				} else if part == "persistent=true" {
+					group.Surge.Persistent = true
 				} else if strings.Contains(part, "=") {
 					return current, syntaxSourceError(lineNumber, "unsupported proxy group option")
 				} else {
@@ -428,6 +550,9 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 	if !managedMarker {
 		return current, []SourceError{{Line: 1, Path: "proxy", Code: "managed", Message: "managed proxy marker is required"}}
 	}
+	if !sameRules(current.Rules, next.Rules) {
+		return current, []SourceError{{Line: pathLines["rules[0]"], Path: "rules", Code: "shared_rules", Message: "routing rules are managed in the shared Rules editor"}}
+	}
 	return validateEditableResult(current, next, func(path string) int {
 		if line := pathLines[path]; line != 0 {
 			return line
@@ -460,6 +585,9 @@ func splitCSV(value string) []string {
 func parseSurgeGroupType(value string) GroupType {
 	if value == "url-test" {
 		return GroupURLTest
+	}
+	if value == "load-balance" {
+		return GroupLoadBalance
 	}
 	return GroupType(value)
 }

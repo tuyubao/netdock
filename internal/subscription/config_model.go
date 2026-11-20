@@ -8,9 +8,10 @@ var ErrConfigRevisionConflict = errors.New("subscription: configuration revision
 type GroupType string
 
 const (
-	GroupSelect   GroupType = "select"
-	GroupURLTest  GroupType = "url_test"
-	GroupFallback GroupType = "fallback"
+	GroupSelect      GroupType = "select"
+	GroupURLTest     GroupType = "url_test"
+	GroupFallback    GroupType = "fallback"
+	GroupLoadBalance GroupType = "load_balance"
 )
 
 type RuleType string

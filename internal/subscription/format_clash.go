@@ -12,21 +12,58 @@ type managedClashDocument struct {
 	MixedPort   uint16              `yaml:"mixed-port"`
 	Mode        string              `yaml:"mode"`
 	LogLevel    string              `yaml:"log-level"`
+	IPv6        bool                `yaml:"ipv6"`
+	AllowLAN    bool                `yaml:"allow-lan"`
+	BindAddress string              `yaml:"bind-address"`
+	DNS         managedClashDNS     `yaml:"dns"`
 	Proxies     []clashProxy        `yaml:"proxies"`
 	ProxyGroups []managedClashGroup `yaml:"proxy-groups"`
 	Rules       []string            `yaml:"rules"`
 }
 
+type managedClashDNS struct {
+	Enable             bool     `yaml:"enable"`
+	IPv6               bool     `yaml:"ipv6"`
+	EnhancedMode       string   `yaml:"enhanced-mode"`
+	Nameservers        []string `yaml:"nameserver,omitempty"`
+	Fallback           []string `yaml:"fallback,omitempty"`
+	DefaultNameservers []string `yaml:"default-nameserver,omitempty"`
+	ProxyNameservers   []string `yaml:"proxy-server-nameserver,omitempty"`
+	FakeIPRange        string   `yaml:"fake-ip-range,omitempty"`
+	FakeIPFilter       []string `yaml:"fake-ip-filter,omitempty"`
+	RespectRules       bool     `yaml:"respect-rules"`
+}
+
 type managedClashGroup struct {
-	Name     string   `yaml:"name"`
-	Type     string   `yaml:"type"`
-	Proxies  []string `yaml:"proxies"`
-	URL      string   `yaml:"url,omitempty"`
-	Interval int      `yaml:"interval,omitempty"`
+	Name              string   `yaml:"name"`
+	Type              string   `yaml:"type"`
+	Proxies           []string `yaml:"proxies"`
+	URL               string   `yaml:"url,omitempty"`
+	Interval          int      `yaml:"interval,omitempty"`
+	Lazy              bool     `yaml:"lazy,omitempty"`
+	Timeout           int      `yaml:"timeout,omitempty"`
+	MaxFailedTimes    int      `yaml:"max-failed-times,omitempty"`
+	DefaultSelected   string   `yaml:"default-selected,omitempty"`
+	IncludeAllProxies bool     `yaml:"include-all-proxies,omitempty"`
+	Filter            string   `yaml:"filter,omitempty"`
+	ExcludeFilter     string   `yaml:"exclude-filter,omitempty"`
+	ExpectedStatus    string   `yaml:"expected-status,omitempty"`
+	DisableUDP        bool     `yaml:"disable-udp,omitempty"`
+	Hidden            bool     `yaml:"hidden,omitempty"`
+	Strategy          string   `yaml:"strategy,omitempty"`
 }
 
 func renderManagedClash(profile *Profile, cfg *Config) ([]byte, error) {
-	doc := managedClashDocument{MixedPort: cfg.ClashMixedPort, Mode: "rule", LogLevel: clashLogLevel(cfg.SurgeLogLevel)}
+	doc := managedClashDocument{
+		MixedPort: cfg.ClashMixedPort, Mode: cfg.Clash.Mode, LogLevel: cfg.Clash.LogLevel,
+		IPv6: cfg.Clash.IPv6, AllowLAN: cfg.Clash.AllowLAN, BindAddress: cfg.Clash.BindAddress,
+		DNS: managedClashDNS{
+			Enable: cfg.Clash.DNS.Enabled, IPv6: cfg.Clash.DNS.IPv6, EnhancedMode: cfg.Clash.DNS.EnhancedMode,
+			Nameservers: cfg.Clash.DNS.Nameservers, Fallback: cfg.Clash.DNS.FallbackNameservers,
+			DefaultNameservers: cfg.Clash.DNS.DefaultNameservers, ProxyNameservers: cfg.Clash.DNS.ProxyNameservers,
+			FakeIPRange: cfg.Clash.DNS.FakeIPRange, FakeIPFilter: cfg.Clash.DNS.FakeIPFilter, RespectRules: cfg.Clash.DNS.RespectRules,
+		},
+	}
 	proxyNames := make([]string, 0, len(profile.Proxies))
 	for _, proxy := range profile.Proxies {
 		proxyNames = append(proxyNames, proxy.Name)
@@ -42,7 +79,11 @@ func renderManagedClash(profile *Profile, cfg *Config) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		item := managedClashGroup{Name: group.Name, Type: clashGroupType(group.Type), Proxies: members}
+		item := managedClashGroup{Name: group.Name, Type: clashGroupType(group.Type), Proxies: members,
+			Lazy: group.Clash.Lazy, Timeout: group.Clash.TimeoutMs, MaxFailedTimes: group.Clash.MaxFailedTimes,
+			DefaultSelected: group.Clash.DefaultSelected, IncludeAllProxies: group.Clash.IncludeAllProxies,
+			Filter: group.Clash.Filter, ExcludeFilter: group.Clash.ExcludeFilter, ExpectedStatus: group.Clash.ExpectedStatus,
+			DisableUDP: group.Clash.DisableUDP, Hidden: group.Clash.Hidden, Strategy: group.Clash.Strategy}
 		if group.Type == GroupURLTest || group.Type == GroupFallback {
 			item.URL, item.Interval = group.TestURL, group.IntervalSeconds
 		}
@@ -77,8 +118,8 @@ func clashLogLevel(level string) string {
 }
 
 func clashGroupType(value GroupType) string {
-	if value == GroupURLTest {
-		return "url-test"
+	if value == GroupURLTest || value == GroupLoadBalance {
+		return strings.ReplaceAll(string(value), "_", "-")
 	}
 	return string(value)
 }

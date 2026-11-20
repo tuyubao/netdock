@@ -1,6 +1,22 @@
 mixed-port: 7890
 mode: rule
 log-level: info
+ipv6: false
+allow-lan: false
+bind-address: '*'
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://dns.alidns.com/dns-query
+  default-nameserver:
+    - 223.5.5.5
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '*.lan'
+    - +.local
+  respect-rules: false
 proxies:
   - name: edge
     type: trojan

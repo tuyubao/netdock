@@ -59,6 +59,12 @@ func RenderClient(profile *Profile, cfg *Config, format Format) ([]byte, []strin
 		return content, append([]string(nil), profile.Warnings...), err
 	case FormatSurge:
 		return renderManagedSurge(prepared, &normalized)
+	case FormatSingBox:
+		content, err := renderManagedSingBox(prepared, &normalized)
+		return content, append([]string(nil), profile.Warnings...), err
+	case FormatNetDock:
+		content, err := renderManagedNetDock(prepared, &normalized)
+		return content, append([]string(nil), profile.Warnings...), err
 	default:
 		content, err := Render(prepared, format)
 		return content, append([]string(nil), profile.Warnings...), err
@@ -153,11 +159,29 @@ func shareLink(proxy Proxy) (string, error) {
 }
 
 type netDockDocument struct {
-	Version     int            `json:"version"`
-	GeneratedAt string         `json:"generated_at"`
-	User        string         `json:"user"`
-	Proxies     []netDockProxy `json:"proxies"`
-	Warnings    []string       `json:"warnings,omitempty"`
+	Version      int            `json:"version"`
+	GeneratedAt  string         `json:"generated_at"`
+	User         string         `json:"user"`
+	Proxies      []netDockProxy `json:"proxies"`
+	Warnings     []string       `json:"warnings,omitempty"`
+	PolicyGroups []PolicyGroup  `json:"policy_groups,omitempty"`
+	RoutingRules []RoutingRule  `json:"routing_rules,omitempty"`
+	FinalPolicy  string         `json:"final_policy,omitempty"`
+}
+
+func renderManagedNetDock(profile *Profile, cfg *Config) ([]byte, error) {
+	content, err := renderNetDockJSON(profile)
+	if err != nil {
+		return nil, err
+	}
+	var document netDockDocument
+	if err := json.Unmarshal(content, &document); err != nil {
+		return nil, err
+	}
+	document.PolicyGroups = cfg.Groups
+	document.RoutingRules = cfg.Rules
+	document.FinalPolicy = cfg.DefaultPolicy
+	return json.MarshalIndent(document, "", "  ")
 }
 
 type netDockProxy struct {
@@ -196,16 +220,23 @@ func renderNetDockJSON(profile *Profile) ([]byte, error) {
 
 type singBoxDocument struct {
 	Outbounds []singBoxOutbound `json:"outbounds"`
+	Route     *singBoxRoute     `json:"route,omitempty"`
 }
 
 type singBoxOutbound struct {
-	Type       string     `json:"type"`
-	Tag        string     `json:"tag"`
-	Server     string     `json:"server"`
-	ServerPort uint32     `json:"server_port"`
-	Password   string     `json:"password,omitempty"`
-	UUID       string     `json:"uuid,omitempty"`
-	TLS        singBoxTLS `json:"tls"`
+	Type       string      `json:"type"`
+	Tag        string      `json:"tag"`
+	Server     string      `json:"server"`
+	ServerPort uint32      `json:"server_port"`
+	Password   string      `json:"password,omitempty"`
+	UUID       string      `json:"uuid,omitempty"`
+	TLS        *singBoxTLS `json:"tls,omitempty"`
+	Outbounds  []string    `json:"outbounds,omitempty"`
+}
+
+type singBoxRoute struct {
+	Rules []map[string]any `json:"rules"`
+	Final string           `json:"final"`
 }
 
 type singBoxTLS struct {
@@ -222,9 +253,54 @@ func renderSingBoxJSON(profile *Profile) ([]byte, error) {
 			Server: proxy.Host, ServerPort: proxy.Port,
 			Password: secretFor(proxy.Protocol, proxy.Secret, true),
 			UUID:     secretFor(proxy.Protocol, proxy.Secret, false),
-			TLS:      singBoxTLS{Enabled: true, ServerName: proxy.ServerName, ALPN: proxy.ALPN},
+			TLS:      &singBoxTLS{Enabled: true, ServerName: proxy.ServerName, ALPN: proxy.ALPN},
 		})
 	}
+	return marshalJSON(document)
+}
+
+func renderManagedSingBox(profile *Profile, cfg *Config) ([]byte, error) {
+	content, err := renderSingBoxJSON(profile)
+	if err != nil {
+		return nil, err
+	}
+	var document singBoxDocument
+	if err := json.Unmarshal(content, &document); err != nil {
+		return nil, err
+	}
+	proxyNames := make([]string, 0, len(profile.Proxies))
+	for _, proxy := range profile.Proxies {
+		proxyNames = append(proxyNames, proxy.Name)
+	}
+	groupNames := groupNameMap(cfg)
+	for _, group := range cfg.Groups {
+		members, err := resolveMembers(group.Members, groupNames, proxyNames)
+		if err != nil {
+			return nil, err
+		}
+		document.Outbounds = append(document.Outbounds, singBoxOutbound{Type: "selector", Tag: group.Name, Outbounds: members})
+	}
+	route := &singBoxRoute{Final: resolvePolicy(cfg.DefaultPolicy, groupNames)}
+	for _, rule := range cfg.Rules {
+		if !rule.Enabled {
+			continue
+		}
+		item := map[string]any{"outbound": resolvePolicy(rule.Policy, groupNames)}
+		switch rule.Type {
+		case RuleDomain:
+			item["domain"] = []string{rule.Value}
+		case RuleDomainSuffix:
+			item["domain_suffix"] = []string{rule.Value}
+		case RuleDomainKeyword:
+			item["domain_keyword"] = []string{rule.Value}
+		case RuleIPCIDR, RuleIPCIDR6:
+			item["ip_cidr"] = []string{rule.Value}
+		case RuleGeoIP:
+			item["geoip"] = []string{rule.Value}
+		}
+		route.Rules = append(route.Rules, item)
+	}
+	document.Route = route
 	return marshalJSON(document)
 }
 

@@ -31,7 +31,30 @@ func renderManagedSurge(profile *Profile, cfg *Config) ([]byte, []string, error)
 	groupNames := groupNameMap(cfg)
 	var out strings.Builder
 	out.WriteString("[General]\nloglevel = ")
-	out.WriteString(cfg.SurgeLogLevel)
+	out.WriteString(cfg.Surge.LogLevel)
+	if len(cfg.Surge.DNSServers) > 0 {
+		out.WriteString("\ndns-server = ")
+		out.WriteString(strings.Join(cfg.Surge.DNSServers, ", "))
+	}
+	if len(cfg.Surge.SkipProxy) > 0 {
+		out.WriteString("\nskip-proxy = ")
+		out.WriteString(strings.Join(cfg.Surge.SkipProxy, ", "))
+	}
+	if cfg.Surge.IPv6 {
+		out.WriteString("\nipv6 = true")
+	}
+	if cfg.Surge.ProxyTestURL != "" {
+		out.WriteString("\nproxy-test-url = ")
+		out.WriteString(cfg.Surge.ProxyTestURL)
+	}
+	if cfg.Surge.InternetTestURL != "" {
+		out.WriteString("\ninternet-test-url = ")
+		out.WriteString(cfg.Surge.InternetTestURL)
+	}
+	if cfg.Surge.TestTimeoutSeconds > 0 {
+		out.WriteString("\ntest-timeout = ")
+		out.WriteString(strconv.Itoa(cfg.Surge.TestTimeoutSeconds))
+	}
 	out.WriteString("\n\n[Proxy]\n")
 	for _, proxy := range proxies {
 		out.WriteString(proxy.Name)
@@ -66,6 +89,34 @@ func renderManagedSurge(profile *Profile, cfg *Config) ([]byte, []string, error)
 			out.WriteString(", interval=")
 			out.WriteString(strconv.Itoa(group.IntervalSeconds))
 		}
+		if group.Surge.TimeoutSeconds > 0 {
+			out.WriteString(", timeout=")
+			out.WriteString(strconv.Itoa(group.Surge.TimeoutSeconds))
+		}
+		if group.Surge.EvaluateBeforeUse {
+			out.WriteString(", evaluate-before-use=true")
+		}
+		if group.Surge.NoAlert {
+			out.WriteString(", no-alert=true")
+		}
+		if group.Surge.Hidden {
+			out.WriteString(", hidden=true")
+		}
+		if group.Surge.IconURL != "" {
+			out.WriteString(", icon-url=")
+			out.WriteString(surgeScalar(group.Surge.IconURL))
+		}
+		if group.Surge.Category != "" {
+			out.WriteString(", category=")
+			out.WriteString(surgeScalar(group.Surge.Category))
+		}
+		if group.Surge.UnderlyingProxy != "" {
+			out.WriteString(", underlying-proxy=")
+			out.WriteString(surgeScalar(group.Surge.UnderlyingProxy))
+		}
+		if group.Surge.Persistent {
+			out.WriteString(", persistent=true")
+		}
 		out.WriteByte('\n')
 	}
 	out.WriteString("\n[Rule]\n")
@@ -82,8 +133,8 @@ func renderManagedSurge(profile *Profile, cfg *Config) ([]byte, []string, error)
 }
 
 func surgeGroupType(value GroupType) string {
-	if value == GroupURLTest {
-		return "url-test"
+	if value == GroupURLTest || value == GroupLoadBalance {
+		return strings.ReplaceAll(string(value), "_", "-")
 	}
 	return string(value)
 }

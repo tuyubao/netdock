@@ -75,7 +75,7 @@ func TestValidateConfigRejectsInvalidStructures(t *testing.T) {
 		{"duplicate group name", func(c *Config) { c.Groups[1].Name = c.Groups[0].Name }, "groups[1].name", "duplicate"},
 		{"reserved group name", func(c *Config) { c.Groups[0].Name = "direct" }, "groups[0].name", "reserved"},
 		{"empty group", func(c *Config) { c.Groups[0].Members = nil }, "groups[0].members", "required"},
-		{"unsupported group type", func(c *Config) { c.Groups[0].Type = "load_balance" }, "groups[0].type", "enum"},
+		{"unsupported group type", func(c *Config) { c.Groups[0].Type = "relay" }, "groups[0].type", "enum"},
 		{"select probe", func(c *Config) { c.Groups[0].TestURL = "https://example.com" }, "groups[0].test_url", "not_allowed"},
 		{"bad probe scheme", func(c *Config) { c.Groups[1].TestURL = "http://example.com" }, "groups[1].test_url", "https"},
 		{"bad interval", func(c *Config) { c.Groups[1].IntervalSeconds = 5 }, "groups[1].interval_seconds", "range"},

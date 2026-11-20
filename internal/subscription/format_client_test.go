@@ -19,6 +19,7 @@ func rendererProfile() *Profile {
 func rendererConfig() Config {
 	return Config{
 		Title: "NetDock Subscription", DefaultPolicy: "group-auto", ClashMixedPort: 7890, SurgeLogLevel: "info",
+		Clash: defaultClashOptions(), Surge: defaultSurgeOptions(),
 		ClientCards: []ClientCard{{Client: "clash", Enabled: true, Position: 0}},
 		Groups:      []PolicyGroup{{ID: "group-auto", Name: "AUTO", Type: GroupSelect, Position: 0, Members: []GroupMember{{Target: "ALL_PROXIES", Position: 0}, {Target: "DIRECT", Position: 1}}}},
 		Rules: []RoutingRule{
@@ -29,6 +30,32 @@ func rendererConfig() Config {
 			{ID: "cidr6", Enabled: true, Type: RuleIPCIDR6, Value: "2001:db8::/32", Policy: "DIRECT", NoResolve: true, Position: 4},
 			{ID: "geoip", Enabled: true, Type: RuleGeoIP, Value: "CN", Policy: "DIRECT", NoResolve: true, Position: 5},
 		},
+	}
+}
+
+func TestRenderClientEmitsOfficialSettingsAndSharedRules(t *testing.T) {
+	cfg := rendererConfig()
+	cfg.Clash.AllowLAN = true
+	cfg.Clash.IPv6 = true
+	cfg.Clash.DNS.RespectRules = true
+	cfg.Surge.DNSServers = []string{"system", "1.1.1.1"}
+	cfg.Surge.ProxyTestURL = "https://proxy.example/"
+
+	clash, _, err := RenderClient(rendererProfile(), &cfg, FormatClash)
+	if err != nil || !strings.Contains(string(clash), "allow-lan: true") || !strings.Contains(string(clash), "respect-rules: true") {
+		t.Fatalf("Clash settings missing: %v\n%s", err, clash)
+	}
+	surge, _, err := RenderClient(rendererProfile(), &cfg, FormatSurge)
+	if err != nil || !strings.Contains(string(surge), "dns-server = system, 1.1.1.1") || !strings.Contains(string(surge), "proxy-test-url = https://proxy.example/") {
+		t.Fatalf("Surge settings missing: %v\n%s", err, surge)
+	}
+	singbox, _, err := RenderClient(rendererProfile(), &cfg, FormatSingBox)
+	if err != nil || !strings.Contains(string(singbox), `"route"`) || !strings.Contains(string(singbox), `"domain_suffix"`) {
+		t.Fatalf("sing-box shared rules missing: %v\n%s", err, singbox)
+	}
+	netdock, _, err := RenderClient(rendererProfile(), &cfg, FormatNetDock)
+	if err != nil || !strings.Contains(string(netdock), `"routing_rules"`) || !strings.Contains(string(netdock), `"domain_suffix"`) {
+		t.Fatalf("NetDock shared rules missing: %v\n%s", err, netdock)
 	}
 }
 

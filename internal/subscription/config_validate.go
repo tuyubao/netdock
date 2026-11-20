@@ -25,6 +25,7 @@ type FieldError struct {
 // NormalizeAndValidateConfig copies, normalizes and validates a client config.
 func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 	cfg := cloneConfig(input)
+	normalizeClientOptions(&cfg)
 	cfg.Title = strings.TrimSpace(cfg.Title)
 	cfg.Description = strings.TrimSpace(cfg.Description)
 	cfg.DefaultPolicy = strings.TrimSpace(cfg.DefaultPolicy)
@@ -53,6 +54,32 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 	}
 	if !containsString([]string{"notify", "info", "verbose", "warning"}, cfg.SurgeLogLevel) {
 		add("surge_log_level", "enum", "unsupported Surge log level")
+	}
+	if !containsString([]string{"rule", "global", "direct"}, cfg.Clash.Mode) {
+		add("clash.mode", "enum", "unsupported Clash mode")
+	}
+	if !containsString([]string{"silent", "error", "warning", "info", "debug"}, cfg.Clash.LogLevel) {
+		add("clash.log_level", "enum", "unsupported Clash log level")
+	}
+	if cfg.Clash.BindAddress != "*" && net.ParseIP(cfg.Clash.BindAddress) == nil {
+		add("clash.bind_address", "address", "bind address must be * or an IP address")
+	}
+	if !containsString([]string{"fake-ip", "redir-host"}, cfg.Clash.DNS.EnhancedMode) {
+		add("clash.dns.enhanced_mode", "enum", "unsupported Clash DNS enhanced mode")
+	}
+	if !containsString([]string{"notify", "info", "verbose", "warning"}, cfg.Surge.LogLevel) {
+		add("surge.log_level", "enum", "unsupported Surge log level")
+	}
+	if cfg.Surge.TestTimeoutSeconds < 1 || cfg.Surge.TestTimeoutSeconds > 60 {
+		add("surge.test_timeout_seconds", "range", "Surge test timeout must be between 1 and 60 seconds")
+	}
+	for path, value := range map[string]string{"surge.proxy_test_url": cfg.Surge.ProxyTestURL, "surge.internet_test_url": cfg.Surge.InternetTestURL} {
+		if value != "" {
+			parsed, err := url.Parse(value)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+				add(path, "url", "test URL must be an HTTP or HTTPS URL")
+			}
+		}
 	}
 
 	supportedClients := map[string]bool{"clash": true, "surge": true, "links": true, "singbox": true, "netdock": true}
@@ -116,7 +143,7 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 		}
 		groupPositions[group.Position] = true
 		group.Position = index
-		if group.Type != GroupSelect && group.Type != GroupURLTest && group.Type != GroupFallback {
+		if group.Type != GroupSelect && group.Type != GroupURLTest && group.Type != GroupFallback && group.Type != GroupLoadBalance {
 			add(path+".type", "enum", "unsupported group type")
 		}
 		if group.Type == GroupSelect {
@@ -126,7 +153,7 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 			if group.IntervalSeconds != 0 {
 				add(path+".interval_seconds", "not_allowed", "select groups cannot probe")
 			}
-		} else if group.Type == GroupURLTest || group.Type == GroupFallback {
+		} else if group.Type == GroupURLTest || group.Type == GroupFallback || group.Type == GroupLoadBalance {
 			parsed, err := url.Parse(group.TestURL)
 			if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
 				add(path+".test_url", "https", "probe URL must be an HTTPS URL")
@@ -137,6 +164,28 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 		}
 		if len(group.Members) == 0 {
 			add(path+".members", "required", "group needs at least one member")
+		}
+		if group.Clash.TimeoutMs < 0 || group.Clash.TimeoutMs > 120000 {
+			add(path+".clash.timeout_ms", "range", "Clash timeout must be between 0 and 120000 milliseconds")
+		}
+		if group.Clash.MaxFailedTimes < 0 || group.Clash.MaxFailedTimes > 100 {
+			add(path+".clash.max_failed_times", "range", "Clash max failed times must be between 0 and 100")
+		}
+		for optionPath, pattern := range map[string]string{path + ".clash.filter": group.Clash.Filter, path + ".clash.exclude_filter": group.Clash.ExcludeFilter} {
+			if pattern != "" {
+				if _, err := regexp.Compile(pattern); err != nil {
+					add(optionPath, "regexp", "filter must be a valid regular expression")
+				}
+			}
+		}
+		if group.Surge.TimeoutSeconds < 0 || group.Surge.TimeoutSeconds > 300 {
+			add(path+".surge.timeout_seconds", "range", "Surge timeout must be between 0 and 300 seconds")
+		}
+		if group.Surge.IconURL != "" {
+			parsed, err := url.Parse(group.Surge.IconURL)
+			if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+				add(path+".surge.icon_url", "https", "Surge icon URL must be HTTPS")
+			}
 		}
 		memberPositions := map[int]bool{}
 		for memberIndex := range group.Members {
@@ -235,6 +284,41 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 		return problems[i].Path < problems[j].Path
 	})
 	return cfg, problems
+}
+
+func normalizeClientOptions(cfg *Config) {
+	if cfg.Clash.Mode == "" && cfg.Clash.LogLevel == "" && cfg.Clash.BindAddress == "" && cfg.Clash.DNS.EnhancedMode == "" {
+		cfg.Clash = defaultClashOptions()
+	} else {
+		if cfg.Clash.Mode == "" {
+			cfg.Clash.Mode = "rule"
+		}
+		if cfg.Clash.LogLevel == "" {
+			cfg.Clash.LogLevel = clashLogLevel(cfg.SurgeLogLevel)
+		}
+		if cfg.Clash.BindAddress == "" {
+			cfg.Clash.BindAddress = "*"
+		}
+		if cfg.Clash.DNS.EnhancedMode == "" {
+			cfg.Clash.DNS.EnhancedMode = "fake-ip"
+		}
+	}
+	if cfg.Surge.LogLevel == "" && cfg.Surge.TestTimeoutSeconds == 0 && cfg.Surge.DNSServers == nil {
+		cfg.Surge = defaultSurgeOptions()
+		if cfg.SurgeLogLevel != "" {
+			cfg.Surge.LogLevel = cfg.SurgeLogLevel
+		}
+	} else {
+		if cfg.Surge.LogLevel == "" {
+			cfg.Surge.LogLevel = cfg.SurgeLogLevel
+		}
+		if cfg.Surge.TestTimeoutSeconds == 0 {
+			cfg.Surge.TestTimeoutSeconds = 5
+		}
+	}
+	if cfg.SurgeLogLevel == "" {
+		cfg.SurgeLogLevel = cfg.Surge.LogLevel
+	}
 }
 
 func cloneConfig(input Config) Config {

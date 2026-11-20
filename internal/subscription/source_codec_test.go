@@ -64,6 +64,21 @@ func TestEditableSourceRejectsManagedProxyEdits(t *testing.T) {
 	}
 }
 
+func TestEditableSourceRejectsSharedRuleEdits(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	for _, format := range []Format{FormatClash, FormatSurge} {
+		source, err := RenderEditableSource(current, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := strings.Replace(string(source), "example.com", "changed.example", 1)
+		_, problems := ParseEditableSource(current, format, []byte(edited))
+		if !hasSourceProblem(problems, "shared_rules") {
+			t.Fatalf("%s rule edit problems = %+v", format, problems)
+		}
+	}
+}
+
 func TestEditableSourceRejectsDuplicateGroupNames(t *testing.T) {
 	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
 	source, _ := RenderEditableSource(current, FormatClash)
