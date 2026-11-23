@@ -1,8 +1,11 @@
 package subscription
 
 import (
+	"bytes"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestEditableSourceClashRoundTripPreservesStableIDs(t *testing.T) {
@@ -16,6 +19,9 @@ func TestEditableSourceClashRoundTripPreservesStableIDs(t *testing.T) {
 	}
 	if strings.Contains(string(source), "password") || !strings.Contains(string(source), "proxies: NETDOCK_MANAGED") {
 		t.Fatalf("unsafe Clash source:\n%s", source)
+	}
+	if strings.Contains(string(source), "netdock-id") {
+		t.Fatalf("Clash source exposes internal IDs:\n%s", source)
 	}
 	edited := strings.Replace(string(source), "mixed-port: 7890", "mixed-port: 7891", 1)
 	edited = strings.Replace(edited, "name: Main", "name: Primary", 1)
@@ -36,6 +42,9 @@ func TestEditableSourceSurgeRoundTripPreservesStableIDs(t *testing.T) {
 	}
 	if strings.Contains(string(source), "password=") || !strings.Contains(string(source), "[Proxy]\n# NETDOCK_MANAGED") {
 		t.Fatalf("unsafe Surge source:\n%s", source)
+	}
+	if strings.Contains(string(source), "netdock-id") {
+		t.Fatalf("Surge source exposes internal IDs:\n%s", source)
 	}
 	edited := strings.Replace(string(source), "loglevel = info", "loglevel = warning", 1)
 	next, sourceProblems := ParseEditableSource(current, FormatSurge, []byte(edited))
@@ -133,6 +142,38 @@ func TestEditableSourceNewRowsGetNewStableIDs(t *testing.T) {
 	next, problems := ParseEditableSource(current, FormatClash, []byte(edited))
 	if len(problems) != 0 || next.Groups[0].ID == current.Groups[0].ID || next.Groups[1].ID != current.Groups[0].ID {
 		t.Fatalf("next=%+v problems=%+v", next.Groups, problems)
+	}
+}
+
+func TestEditableSourceClashGroupReorderPreservesIDsByName(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	source, _ := RenderEditableSource(current, FormatClash)
+	var doc editableClash
+	if err := yaml.Unmarshal(source, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc.ProxyGroups[0], doc.ProxyGroups[1] = doc.ProxyGroups[1], doc.ProxyGroups[0]
+	edited, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, problems := ParseEditableSource(current, FormatClash, edited)
+	if len(problems) != 0 || next.Groups[0].ID != "group-auto" || next.Groups[1].ID != "group-main" {
+		t.Fatalf("next=%+v problems=%+v", next.Groups, problems)
+	}
+}
+
+func TestEditableSourceAcceptsLegacyIDMetadata(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	clashSource, _ := RenderEditableSource(current, FormatClash)
+	clashSource = bytes.Replace(clashSource, []byte("  - name: Main"), []byte("  - x-netdock-id: group-main\n    name: Main"), 1)
+	if _, problems := ParseEditableSource(current, FormatClash, clashSource); len(problems) != 0 {
+		t.Fatalf("legacy Clash problems=%+v", problems)
+	}
+	surgeSource, _ := RenderEditableSource(current, FormatSurge)
+	surgeSource = bytes.Replace(surgeSource, []byte("Main ="), []byte("# netdock-id=group-main\nMain ="), 1)
+	if _, problems := ParseEditableSource(current, FormatSurge, surgeSource); len(problems) != 0 {
+		t.Fatalf("legacy Surge problems=%+v", problems)
 	}
 }
 

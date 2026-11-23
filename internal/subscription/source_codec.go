@@ -24,7 +24,7 @@ type SourceError struct {
 }
 
 type editableGroup struct {
-	ID                string    `yaml:"x-netdock-id"`
+	ID                string    `yaml:"x-netdock-id,omitempty"`
 	Name              string    `yaml:"name"`
 	Type              GroupType `yaml:"type"`
 	Members           []string  `yaml:"proxies"`
@@ -44,7 +44,7 @@ type editableGroup struct {
 }
 
 type editableRule struct {
-	ID        string   `yaml:"x-netdock-id"`
+	ID        string   `yaml:"x-netdock-id,omitempty"`
 	Enabled   bool     `yaml:"enabled"`
 	Type      RuleType `yaml:"type"`
 	Value     string   `yaml:"value"`
@@ -78,7 +78,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 				FakeIPRange: cfg.Clash.DNS.FakeIPRange, FakeIPFilter: cfg.Clash.DNS.FakeIPFilter, RespectRules: cfg.Clash.DNS.RespectRules},
 			Proxies: managedProxyMarker, FinalPolicy: cfg.DefaultPolicy}
 		for _, group := range cfg.Groups {
-			item := editableGroup{ID: group.ID, Name: group.Name, Type: group.Type, TestURL: group.TestURL, IntervalSeconds: group.IntervalSeconds,
+			item := editableGroup{Name: group.Name, Type: group.Type, TestURL: group.TestURL, IntervalSeconds: group.IntervalSeconds,
 				Lazy: group.Clash.Lazy, Timeout: group.Clash.TimeoutMs, MaxFailedTimes: group.Clash.MaxFailedTimes,
 				DefaultSelected: group.Clash.DefaultSelected, IncludeAllProxies: group.Clash.IncludeAllProxies,
 				Filter: group.Clash.Filter, ExcludeFilter: group.Clash.ExcludeFilter, ExpectedStatus: group.Clash.ExpectedStatus,
@@ -89,7 +89,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 			doc.ProxyGroups = append(doc.ProxyGroups, item)
 		}
 		for _, rule := range cfg.Rules {
-			doc.Rules = append(doc.Rules, editableRule{ID: rule.ID, Enabled: rule.Enabled, Type: rule.Type, Value: rule.Value, Policy: rule.Policy, NoResolve: rule.NoResolve})
+			doc.Rules = append(doc.Rules, editableRule{Enabled: rule.Enabled, Type: rule.Type, Value: rule.Value, Policy: rule.Policy, NoResolve: rule.NoResolve})
 		}
 		var out bytes.Buffer
 		out.WriteString("# Proxy nodes and credentials are managed by NetDock.\n")
@@ -122,7 +122,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 		}
 		fmt.Fprintf(&out, "test-timeout = %d\n\n[Proxy]\n# %s\n\n[Proxy Group]\n", cfg.Surge.TestTimeoutSeconds, managedProxyMarker)
 		for _, group := range cfg.Groups {
-			fmt.Fprintf(&out, "# netdock-id=%s\n%s = %s", group.ID, group.Name, surgeGroupType(group.Type))
+			fmt.Fprintf(&out, "%s = %s", group.Name, surgeGroupType(group.Type))
 			for _, member := range group.Members {
 				fmt.Fprintf(&out, ", %s", member.Target)
 			}
@@ -154,7 +154,6 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 		}
 		out.WriteString("\n[Rule]\n")
 		for _, rule := range cfg.Rules {
-			fmt.Fprintf(&out, "# netdock-id=%s\n", rule.ID)
 			if !rule.Enabled {
 				out.WriteString("# disabled ")
 			}
@@ -226,7 +225,9 @@ func sameRules(left, right []RoutingRule) bool {
 		return false
 	}
 	for index := range left {
-		if left[index] != right[index] {
+		if left[index].Enabled != right[index].Enabled || left[index].Type != right[index].Type ||
+			left[index].Value != right[index].Value || left[index].Policy != right[index].Policy ||
+			left[index].NoResolve != right[index].NoResolve {
 			return false
 		}
 	}
@@ -235,14 +236,8 @@ func sameRules(left, right []RoutingRule) bool {
 
 func groupsFromEditable(current []PolicyGroup, source []editableGroup) []PolicyGroup {
 	out := make([]PolicyGroup, 0, len(source))
-	used := currentGroupIDs(current)
 	for index, item := range source {
-		id := strings.TrimSpace(item.ID)
-		if id == "" {
-			id = nextSourceID("source-group", index+1, used)
-		}
-		used[id] = true
-		group := PolicyGroup{ID: id, Name: item.Name, Type: item.Type, Position: index, TestURL: item.TestURL, IntervalSeconds: item.IntervalSeconds,
+		group := PolicyGroup{ID: strings.TrimSpace(item.ID), Name: item.Name, Type: item.Type, Position: index, TestURL: item.TestURL, IntervalSeconds: item.IntervalSeconds,
 			Clash: ClashGroupOptions{Lazy: item.Lazy, TimeoutMs: item.Timeout, MaxFailedTimes: item.MaxFailedTimes,
 				DefaultSelected: item.DefaultSelected, IncludeAllProxies: item.IncludeAllProxies, Filter: item.Filter,
 				ExcludeFilter: item.ExcludeFilter, ExpectedStatus: item.ExpectedStatus, DisableUDP: item.DisableUDP,
@@ -252,19 +247,78 @@ func groupsFromEditable(current []PolicyGroup, source []editableGroup) []PolicyG
 		}
 		out = append(out, group)
 	}
-	return out
+	return reconcileGroupIDs(current, out)
 }
 
 func rulesFromEditable(current []RoutingRule, source []editableRule) []RoutingRule {
 	out := make([]RoutingRule, 0, len(source))
-	used := currentRuleIDs(current)
 	for index, item := range source {
-		id := strings.TrimSpace(item.ID)
-		if id == "" {
-			id = nextSourceID("source-rule", index+1, used)
+		out = append(out, RoutingRule{ID: strings.TrimSpace(item.ID), Enabled: item.Enabled, Type: item.Type, Value: item.Value, Policy: item.Policy, NoResolve: item.NoResolve, Position: index})
+	}
+	return reconcileRuleIDs(current, out)
+}
+
+func reconcileGroupIDs(current, source []PolicyGroup) []PolicyGroup {
+	out := append([]PolicyGroup(nil), source...)
+	used := map[string]bool{}
+	currentByName := make(map[string]string, len(current))
+	for _, group := range current {
+		currentByName[strings.TrimSpace(group.Name)] = group.ID
+	}
+	for index := range out {
+		out[index].ID = strings.TrimSpace(out[index].ID)
+		if out[index].ID != "" && !used[out[index].ID] {
+			used[out[index].ID] = true
+		} else {
+			out[index].ID = ""
 		}
+	}
+	for index := range out {
+		if out[index].ID != "" {
+			continue
+		}
+		if id := currentByName[strings.TrimSpace(out[index].Name)]; id != "" && !used[id] {
+			out[index].ID = id
+			used[id] = true
+		}
+	}
+	for index := range out {
+		if out[index].ID != "" {
+			continue
+		}
+		if index < len(current) && !used[current[index].ID] {
+			out[index].ID = current[index].ID
+			used[out[index].ID] = true
+		}
+	}
+	reserved := currentGroupIDs(current)
+	for id := range used {
+		reserved[id] = true
+	}
+	for index := range out {
+		if out[index].ID == "" {
+			out[index].ID = nextSourceID("source-group", index+1, reserved)
+			reserved[out[index].ID] = true
+		}
+	}
+	return out
+}
+
+func reconcileRuleIDs(current, source []RoutingRule) []RoutingRule {
+	out := append([]RoutingRule(nil), source...)
+	used := map[string]bool{}
+	reserved := currentRuleIDs(current)
+	for index := range out {
+		id := strings.TrimSpace(out[index].ID)
+		if id == "" && index < len(current) {
+			id = current[index].ID
+		}
+		if id == "" || used[id] {
+			id = nextSourceID("source-rule", index+1, reserved)
+		}
+		out[index].ID = id
 		used[id] = true
-		out = append(out, RoutingRule{ID: id, Enabled: item.Enabled, Type: item.Type, Value: item.Value, Policy: item.Policy, NoResolve: item.NoResolve, Position: index})
+		reserved[id] = true
 	}
 	return out
 }
@@ -381,7 +435,6 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 	seenSections := map[string]bool{}
 	managedMarker := false
 	pathLines := map[string]int{}
-	usedGroupIDs, usedRuleIDs := currentGroupIDs(current.Groups), currentRuleIDs(current.Rules)
 	scanner := bufio.NewScanner(bytes.NewReader(source))
 	lineNumber := 0
 	for scanner.Scan() {
@@ -465,10 +518,6 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 				return current, syntaxSourceError(lineNumber, "proxy group requires a type and member")
 			}
 			id := pendingID
-			if id == "" {
-				id = nextSourceID("source-group", len(next.Groups)+1, usedGroupIDs)
-			}
-			usedGroupIDs[id] = true
 			pathLines[fmt.Sprintf("groups[%d]", len(next.Groups))] = lineNumber
 			group := PolicyGroup{ID: id, Name: name, Type: parseSurgeGroupType(parts[0]), Position: len(next.Groups)}
 			for _, part := range parts[1:] {
@@ -521,10 +570,6 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 				return current, syntaxSourceError(lineNumber, "rule requires type, value, and policy")
 			}
 			id := pendingID
-			if id == "" {
-				id = nextSourceID("source-rule", len(next.Rules)+1, usedRuleIDs)
-			}
-			usedRuleIDs[id] = true
 			pathLines[fmt.Sprintf("rules[%d]", len(next.Rules))] = lineNumber
 			ruleType, ok := parseSurgeRuleType(parts[0])
 			if !ok {
@@ -550,6 +595,8 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 	if !managedMarker {
 		return current, []SourceError{{Line: 1, Path: "proxy", Code: "managed", Message: "managed proxy marker is required"}}
 	}
+	next.Groups = reconcileGroupIDs(current.Groups, next.Groups)
+	next.Rules = reconcileRuleIDs(current.Rules, next.Rules)
 	if !sameRules(current.Rules, next.Rules) {
 		return current, []SourceError{{Line: pathLines["rules[0]"], Path: "rules", Code: "shared_rules", Message: "routing rules are managed in the shared Rules editor"}}
 	}
