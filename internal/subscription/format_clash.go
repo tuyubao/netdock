@@ -90,7 +90,7 @@ func renderManagedClash(profile *Profile, cfg *Config) ([]byte, error) {
 		doc.ProxyGroups = append(doc.ProxyGroups, item)
 	}
 	for _, rule := range cfg.Rules {
-		if rule.Enabled {
+		if rule.Enabled && rule.Type != RuleUserAgent {
 			doc.Rules = append(doc.Rules, renderRule(rule, groupNames))
 		}
 	}

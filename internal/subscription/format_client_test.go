@@ -42,9 +42,12 @@ func TestRenderClientEmitsOfficialSettingsAndSharedRules(t *testing.T) {
 	cfg.Surge.ProxyTestURL = "https://proxy.example/"
 	cfg.Rules = append(cfg.Rules, RoutingRule{ID: "agent", Enabled: true, Type: RuleUserAgent, Value: "*Telegram*", Policy: "group-auto", Position: len(cfg.Rules)})
 
-	clash, _, err := RenderClient(rendererProfile(), &cfg, FormatClash)
-	if err != nil || !strings.Contains(string(clash), "allow-lan: true") || !strings.Contains(string(clash), "respect-rules: true") || !strings.Contains(string(clash), "USER-AGENT,*Telegram*,AUTO") {
-		t.Fatalf("Clash settings missing: %v\n%s", err, clash)
+	clash, clashWarnings, err := RenderClient(rendererProfile(), &cfg, FormatClash)
+	if err != nil || !strings.Contains(string(clash), "allow-lan: true") || !strings.Contains(string(clash), "respect-rules: true") || strings.Contains(string(clash), "USER-AGENT") {
+		t.Fatalf("Clash settings invalid: warnings=%v err=%v\n%s", clashWarnings, err, clash)
+	}
+	if len(clashWarnings) != 1 || !strings.Contains(clashWarnings[0], "USER-AGENT") {
+		t.Fatalf("Clash compatibility warnings=%v", clashWarnings)
 	}
 	surge, _, err := RenderClient(rendererProfile(), &cfg, FormatSurge)
 	if err != nil || !strings.Contains(string(surge), "dns-server = system, 1.1.1.1") || !strings.Contains(string(surge), "proxy-test-url = https://proxy.example/") || !strings.Contains(string(surge), "USER-AGENT,*Telegram*,AUTO") {

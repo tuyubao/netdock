@@ -56,7 +56,17 @@ func RenderClient(profile *Profile, cfg *Config, format Format) ([]byte, []strin
 	switch format {
 	case FormatClash:
 		content, err := renderManagedClash(prepared, &normalized)
-		return content, append([]string(nil), profile.Warnings...), err
+		warnings := append([]string(nil), profile.Warnings...)
+		skipped := 0
+		for _, rule := range normalized.Rules {
+			if rule.Enabled && rule.Type == RuleUserAgent {
+				skipped++
+			}
+		}
+		if skipped > 0 {
+			warnings = append(warnings, fmt.Sprintf("Clash skipped %d USER-AGENT rule(s): this rule type is not supported", skipped))
+		}
+		return content, warnings, err
 	case FormatSurge:
 		return renderManagedSurge(prepared, &normalized)
 	case FormatSingBox:
