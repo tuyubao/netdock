@@ -76,7 +76,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 				Nameservers: cfg.Clash.DNS.Nameservers, Fallback: cfg.Clash.DNS.FallbackNameservers,
 				DefaultNameservers: cfg.Clash.DNS.DefaultNameservers, ProxyNameservers: cfg.Clash.DNS.ProxyNameservers,
 				FakeIPRange: cfg.Clash.DNS.FakeIPRange, FakeIPFilter: cfg.Clash.DNS.FakeIPFilter, RespectRules: cfg.Clash.DNS.RespectRules},
-			Proxies: managedProxyMarker, FinalPolicy: cfg.DefaultPolicy}
+			Proxies: managedProxyMarker, FinalPolicy: displayGroupReference(cfg.DefaultPolicy, cfg.Groups)}
 		for _, group := range cfg.Groups {
 			item := editableGroup{Name: group.Name, Type: group.Type, TestURL: group.TestURL, IntervalSeconds: group.IntervalSeconds,
 				Lazy: group.Clash.Lazy, Timeout: group.Clash.TimeoutMs, MaxFailedTimes: group.Clash.MaxFailedTimes,
@@ -84,12 +84,12 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 				Filter: group.Clash.Filter, ExcludeFilter: group.Clash.ExcludeFilter, ExpectedStatus: group.Clash.ExpectedStatus,
 				DisableUDP: group.Clash.DisableUDP, Hidden: group.Clash.Hidden, Strategy: group.Clash.Strategy}
 			for _, member := range group.Members {
-				item.Members = append(item.Members, member.Target)
+				item.Members = append(item.Members, displayGroupReference(member.Target, cfg.Groups))
 			}
 			doc.ProxyGroups = append(doc.ProxyGroups, item)
 		}
 		for _, rule := range cfg.Rules {
-			doc.Rules = append(doc.Rules, editableRule{Enabled: rule.Enabled, Type: rule.Type, Value: rule.Value, Policy: rule.Policy, NoResolve: rule.NoResolve})
+			doc.Rules = append(doc.Rules, editableRule{Enabled: rule.Enabled, Type: rule.Type, Value: rule.Value, Policy: displayGroupReference(rule.Policy, cfg.Groups), NoResolve: rule.NoResolve})
 		}
 		var out bytes.Buffer
 		out.WriteString("# Proxy nodes and credentials are managed by NetDock.\n")
@@ -104,7 +104,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 		return out.Bytes(), nil
 	case FormatSurge:
 		var out strings.Builder
-		fmt.Fprintf(&out, "[General]\nloglevel = %s\nfinal-policy = %s\n", cfg.Surge.LogLevel, cfg.DefaultPolicy)
+		fmt.Fprintf(&out, "[General]\nloglevel = %s\nfinal-policy = %s\n", cfg.Surge.LogLevel, displayGroupReference(cfg.DefaultPolicy, cfg.Groups))
 		if len(cfg.Surge.DNSServers) > 0 {
 			fmt.Fprintf(&out, "dns-server = %s\n", strings.Join(cfg.Surge.DNSServers, ", "))
 		}
@@ -124,7 +124,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 		for _, group := range cfg.Groups {
 			fmt.Fprintf(&out, "%s = %s", group.Name, surgeGroupType(group.Type))
 			for _, member := range group.Members {
-				fmt.Fprintf(&out, ", %s", member.Target)
+				fmt.Fprintf(&out, ", %s", displayGroupReference(member.Target, cfg.Groups))
 			}
 			if group.Type != GroupSelect {
 				fmt.Fprintf(&out, ", url=%s, interval=%d", url.QueryEscape(group.TestURL), group.IntervalSeconds)
@@ -157,7 +157,7 @@ func RenderEditableSource(cfg Config, format Format) ([]byte, error) {
 			if !rule.Enabled {
 				out.WriteString("# disabled ")
 			}
-			out.WriteString(renderEditableSurgeRule(rule))
+			out.WriteString(renderEditableSurgeRule(rule, cfg.Groups))
 			out.WriteByte('\n')
 		}
 		return []byte(out.String()), nil
@@ -214,6 +214,7 @@ func parseEditableClash(current Config, source []byte) (Config, []SourceError) {
 	next.DefaultPolicy = doc.FinalPolicy
 	next.Groups = groupsFromEditable(current.Groups, doc.ProxyGroups)
 	next.Rules = rulesFromEditable(current.Rules, doc.Rules)
+	resolveGroupReferences(current.Groups, &next)
 	if !sameRules(current.Rules, next.Rules) {
 		return current, []SourceError{{Line: clashProblemLine(source, "rules"), Path: "rules", Code: "shared_rules", Message: "routing rules are managed in the shared Rules editor"}}
 	}
@@ -309,9 +310,11 @@ func reconcileRuleIDs(current, source []RoutingRule) []RoutingRule {
 	used := map[string]bool{}
 	reserved := currentRuleIDs(current)
 	for index := range out {
-		id := strings.TrimSpace(out[index].ID)
-		if id == "" && index < len(current) {
+		id := ""
+		if index < len(current) {
 			id = current[index].ID
+		} else {
+			id = strings.TrimSpace(out[index].ID)
 		}
 		if id == "" || used[id] {
 			id = nextSourceID("source-rule", index+1, reserved)
@@ -321,6 +324,48 @@ func reconcileRuleIDs(current, source []RoutingRule) []RoutingRule {
 		reserved[id] = true
 	}
 	return out
+}
+
+func displayGroupReference(value string, groups []PolicyGroup) string {
+	for _, group := range groups {
+		if value == group.ID {
+			return group.Name
+		}
+	}
+	return value
+}
+
+func resolveGroupReferences(current []PolicyGroup, next *Config) {
+	references := map[string]string{"DIRECT": "DIRECT", "REJECT": "REJECT", "ALL_PROXIES": "ALL_PROXIES"}
+	for _, group := range current {
+		references[group.ID] = group.ID
+		references[group.Name] = group.ID
+	}
+	nextNameCounts := make(map[string]int, len(next.Groups))
+	for _, group := range next.Groups {
+		nextNameCounts[group.Name]++
+	}
+	for _, group := range next.Groups {
+		references[group.ID] = group.ID
+		if nextNameCounts[group.Name] == 1 {
+			references[group.Name] = group.ID
+		}
+	}
+	resolve := func(value string) string {
+		if id := references[strings.TrimSpace(value)]; id != "" {
+			return id
+		}
+		return value
+	}
+	next.DefaultPolicy = resolve(next.DefaultPolicy)
+	for groupIndex := range next.Groups {
+		for memberIndex := range next.Groups[groupIndex].Members {
+			next.Groups[groupIndex].Members[memberIndex].Target = resolve(next.Groups[groupIndex].Members[memberIndex].Target)
+		}
+	}
+	for ruleIndex := range next.Rules {
+		next.Rules[ruleIndex].Policy = resolve(next.Rules[ruleIndex].Policy)
+	}
 }
 
 func validateEditableResult(current, next Config, lineForPath func(string) int) (Config, []SourceError) {
@@ -419,9 +464,9 @@ func nextSourceID(prefix string, start int, used map[string]bool) string {
 	}
 }
 
-func renderEditableSurgeRule(rule RoutingRule) string {
+func renderEditableSurgeRule(rule RoutingRule, groups []PolicyGroup) string {
 	types := map[RuleType]string{RuleDomain: "DOMAIN", RuleDomainSuffix: "DOMAIN-SUFFIX", RuleDomainKeyword: "DOMAIN-KEYWORD", RuleIPCIDR: "IP-CIDR", RuleIPCIDR6: "IP-CIDR6", RuleGeoIP: "GEOIP", RuleUserAgent: "USER-AGENT"}
-	out := types[rule.Type] + "," + rule.Value + "," + rule.Policy
+	out := types[rule.Type] + "," + rule.Value + "," + displayGroupReference(rule.Policy, groups)
 	if rule.NoResolve {
 		out += ",no-resolve"
 	}
@@ -597,6 +642,7 @@ func parseEditableSurge(current Config, source []byte) (Config, []SourceError) {
 	}
 	next.Groups = reconcileGroupIDs(current.Groups, next.Groups)
 	next.Rules = reconcileRuleIDs(current.Rules, next.Rules)
+	resolveGroupReferences(current.Groups, &next)
 	if !sameRules(current.Rules, next.Rules) {
 		return current, []SourceError{{Line: pathLines["rules[0]"], Path: "rules", Code: "shared_rules", Message: "routing rules are managed in the shared Rules editor"}}
 	}

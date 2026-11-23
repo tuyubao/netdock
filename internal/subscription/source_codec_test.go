@@ -23,6 +23,14 @@ func TestEditableSourceClashRoundTripPreservesStableIDs(t *testing.T) {
 	if strings.Contains(string(source), "netdock-id") {
 		t.Fatalf("Clash source exposes internal IDs:\n%s", source)
 	}
+	if strings.Contains(string(source), "group-main") || strings.Contains(string(source), "group-auto") {
+		t.Fatalf("Clash source exposes internal group references:\n%s", source)
+	}
+	for _, want := range []string{"final-policy: Main", "- Auto", "policy: Main"} {
+		if !strings.Contains(string(source), want) {
+			t.Fatalf("Clash source missing display-name reference %q:\n%s", want, source)
+		}
+	}
 	edited := strings.Replace(string(source), "mixed-port: 7890", "mixed-port: 7891", 1)
 	edited = strings.Replace(edited, "name: Main", "name: Primary", 1)
 	next, sourceProblems := ParseEditableSource(current, FormatClash, []byte(edited))
@@ -45,6 +53,14 @@ func TestEditableSourceSurgeRoundTripPreservesStableIDs(t *testing.T) {
 	}
 	if strings.Contains(string(source), "netdock-id") {
 		t.Fatalf("Surge source exposes internal IDs:\n%s", source)
+	}
+	if strings.Contains(string(source), "group-main") || strings.Contains(string(source), "group-auto") {
+		t.Fatalf("Surge source exposes internal group references:\n%s", source)
+	}
+	for _, want := range []string{"final-policy = Main", "Main = select, Auto, DIRECT", "DOMAIN-SUFFIX,example.com,Main"} {
+		if !strings.Contains(string(source), want) {
+			t.Fatalf("Surge source missing display-name reference %q:\n%s", want, source)
+		}
 	}
 	edited := strings.Replace(string(source), "loglevel = info", "loglevel = warning", 1)
 	next, sourceProblems := ParseEditableSource(current, FormatSurge, []byte(edited))
@@ -171,9 +187,30 @@ func TestEditableSourceAcceptsLegacyIDMetadata(t *testing.T) {
 		t.Fatalf("legacy Clash problems=%+v", problems)
 	}
 	surgeSource, _ := RenderEditableSource(current, FormatSurge)
-	surgeSource = bytes.Replace(surgeSource, []byte("Main ="), []byte("# netdock-id=group-main\nMain ="), 1)
-	if _, problems := ParseEditableSource(current, FormatSurge, surgeSource); len(problems) != 0 {
-		t.Fatalf("legacy Surge problems=%+v", problems)
+	surgeSource = bytes.Replace(surgeSource, []byte("Main ="), []byte("# netdock-id=group-main\nPrimary ="), 1)
+	surgeSource = bytes.Replace(surgeSource, []byte("DOMAIN-SUFFIX,example.com,Main"), []byte("# netdock-id=stale-rule-id\nDOMAIN-SUFFIX,example.com,group-main"), 1)
+	next, problems := ParseEditableSource(current, FormatSurge, surgeSource)
+	if len(problems) != 0 || next.Groups[0].ID != "group-main" || next.Groups[0].Name != "Primary" || next.Rules[0].ID != "rule-domain" {
+		t.Fatalf("legacy Surge next=%+v rules=%+v problems=%+v", next.Groups, next.Rules, problems)
+	}
+}
+
+func TestEditableSourceClashResolvesNewGroupReferencesByName(t *testing.T) {
+	current, _ := NormalizeAndValidateConfig(validSubscriptionConfig())
+	source, _ := RenderEditableSource(current, FormatClash)
+	var doc editableClash
+	if err := yaml.Unmarshal(source, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc.ProxyGroups = append(doc.ProxyGroups, editableGroup{Name: "Streaming", Type: GroupSelect, Members: []string{"DIRECT"}})
+	doc.ProxyGroups[0].Members[0] = "Streaming"
+	edited, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, problems := ParseEditableSource(current, FormatClash, edited)
+	if len(problems) != 0 || next.Groups[0].Members[0].Target != next.Groups[2].ID {
+		t.Fatalf("next=%+v problems=%+v", next.Groups, problems)
 	}
 }
 
