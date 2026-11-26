@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -1079,11 +1080,38 @@ type controlSystemStatus struct {
 	Nodes          *control.NodeService
 	Traffic        *traffic.Repository
 	WorkerSnapshot func() []operations.WorkerState
+	now            func() time.Time
+	observeHost    func(context.Context) operations.HostState
+	hostMu         sync.Mutex
+	host           operations.HostState
+	hostCachedAt   time.Time
+}
+
+const controlHostCacheTTL = 5 * time.Second
+
+func (s *controlSystemStatus) cachedHost(ctx context.Context) operations.HostState {
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	now := time.Now
+	if s.now != nil {
+		now = s.now
+	}
+	current := now()
+	if !s.hostCachedAt.IsZero() && current.Sub(s.hostCachedAt) <= controlHostCacheTTL {
+		return s.host
+	}
+	observe := operations.ObserveHost
+	if s.observeHost != nil {
+		observe = s.observeHost
+	}
+	s.host = observe(ctx)
+	s.hostCachedAt = current
+	return s.host
 }
 
 func (s *controlSystemStatus) Status(ctx context.Context) (*operations.SystemStatus, error) {
 	status := &operations.SystemStatus{
-		Host: operations.ObserveHost(ctx),
+		Host: s.cachedHost(ctx),
 		Readiness: operations.ReadyState{Ready: false,
 			Reason: "control mode: node runtime health is reported by /api/v2/nodes"},
 		Database: operations.DatabaseState{Available: s.DB.PingContext(ctx) == nil},
