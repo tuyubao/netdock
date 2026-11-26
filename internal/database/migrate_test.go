@@ -60,6 +60,7 @@ var expectedTables = []string{
 	"traffic_gaps",
 	"usage_cycles",
 	"usage_ledger",
+	"usage_user_totals",
 	"user_credentials",
 	"user_sessions",
 	"users",
@@ -87,6 +88,47 @@ var expectedIndexes = []string{
 	"one_live_deployment_per_node",
 	"one_open_monitor_event",
 	"usage_ledger_user_time",
+	"usage_ledger_time_user_direction",
+}
+
+func TestUsageOverviewSummaryMigrationBackfillsAndTracksNewLedgerRows(t *testing.T) {
+	db := migratedDB(t)
+	seedUsageLedgerDependencies(t, db)
+	if _, err := db.Exec(`INSERT INTO usage_ledger (id,node_id,user_id,credential_id,core_epoch_id,direction,delta_bytes,counter_before,counter_after,observed_at_ms,idempotency_key) VALUES ('summary-row-1','node-1','user-1','cred-1','epoch-1','UPLINK',125,0,125,1000,'summary-key-1')`); err != nil {
+		t.Fatalf("insert usage row: %v", err)
+	}
+	var total int64
+	if err := db.QueryRow(`SELECT total_bytes FROM usage_user_totals WHERE user_id='user-1'`).Scan(&total); err != nil {
+		t.Fatalf("read usage total: %v", err)
+	}
+	if total != 125 {
+		t.Fatalf("total_bytes=%d, want 125", total)
+	}
+	if _, err := db.Exec(`INSERT INTO usage_ledger (id,node_id,user_id,credential_id,core_epoch_id,direction,delta_bytes,counter_before,counter_after,observed_at_ms,idempotency_key) VALUES ('summary-row-2','node-1','user-1','cred-1','epoch-1','DOWNLINK',75,125,200,2000,'summary-key-2')`); err != nil {
+		t.Fatalf("insert second usage row: %v", err)
+	}
+	if err := db.QueryRow(`SELECT total_bytes FROM usage_user_totals WHERE user_id='user-1'`).Scan(&total); err != nil {
+		t.Fatalf("read updated usage total: %v", err)
+	}
+	if total != 200 {
+		t.Fatalf("updated total_bytes=%d, want 200", total)
+	}
+}
+
+func seedUsageLedgerDependencies(t *testing.T, db *sql.DB) {
+	t.Helper()
+	mustInsertNode(t, db, "node-1")
+	statements := []string{
+		`INSERT INTO users (id,display_name,status,created_at_ms,updated_at_ms) VALUES ('user-1','user','ACTIVE',1,1)`,
+		`INSERT INTO inbounds (id,node_id,tag,protocol,enabled,listen_address,listen_port,transport_json,tls_json,created_at_ms,updated_at_ms) VALUES ('inbound-1','node-1','test','trojan',1,'0.0.0.0',443,'{}','{}',1,1)`,
+		`INSERT INTO user_credentials (id,user_id,inbound_id,protocol,runtime_key,secret_ciphertext,secret_nonce,key_version,desired_present,sync_state,generation,created_at_ms,updated_at_ms) VALUES ('cred-1','user-1','inbound-1','trojan','runtime-1',x'00',x'00',1,1,'PENDING',1,1,1)`,
+		`INSERT INTO core_epochs (id,node_id,reason,integrity_status,opened_at_ms) VALUES ('epoch-1','node-1','START','OPEN',1)`,
+	}
+	for _, statement := range statements {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatalf("seed usage dependency: %v", err)
+		}
+	}
 }
 
 func testConfig(t *testing.T) Config {

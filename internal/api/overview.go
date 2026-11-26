@@ -159,20 +159,39 @@ func (s *server) overview(c *gin.Context) {
 		return
 	}
 	userUsage := map[string][4]int64{}
-	rows, err = s.cfg.DB.QueryContext(ctx, `SELECT user_id, COALESCE(SUM(CASE WHEN observed_at_ms>=? AND observed_at_ms<? AND direction='UPLINK' THEN delta_bytes ELSE 0 END),0), COALESCE(SUM(CASE WHEN observed_at_ms>=? AND observed_at_ms<? AND direction='DOWNLINK' THEN delta_bytes ELSE 0 END),0), COALESCE(SUM(CASE WHEN observed_at_ms>=? AND observed_at_ms<? THEN delta_bytes ELSE 0 END),0), COALESCE(SUM(delta_bytes),0) FROM usage_ledger GROUP BY user_id`, currentSince, until, currentSince, until, since, until)
+	usageSince := min(since, currentSince)
+	rows, err = s.cfg.DB.QueryContext(ctx, `SELECT user_id, COALESCE(SUM(CASE WHEN observed_at_ms>=? AND direction='UPLINK' THEN delta_bytes ELSE 0 END),0), COALESCE(SUM(CASE WHEN observed_at_ms>=? AND direction='DOWNLINK' THEN delta_bytes ELSE 0 END),0), COALESCE(SUM(CASE WHEN observed_at_ms>=? THEN delta_bytes ELSE 0 END),0) FROM usage_ledger WHERE observed_at_ms>=? AND observed_at_ms<? GROUP BY user_id`, currentSince, currentSince, since, usageSince, until)
 	if err != nil {
 		mapError(c, err)
 		return
 	}
 	for rows.Next() {
 		var id string
-		var up, down, ranged, total int64
-		if err := rows.Scan(&id, &up, &down, &ranged, &total); err != nil {
+		var up, down, ranged int64
+		if err := rows.Scan(&id, &up, &down, &ranged); err != nil {
 			rows.Close()
 			mapError(c, err)
 			return
 		}
-		userUsage[id] = [4]int64{up, down, ranged, total}
+		userUsage[id] = [4]int64{up, down, ranged, 0}
+	}
+	rows.Close()
+	rows, err = s.cfg.DB.QueryContext(ctx, `SELECT user_id,total_bytes FROM usage_user_totals`)
+	if err != nil {
+		mapError(c, err)
+		return
+	}
+	for rows.Next() {
+		var id string
+		var total int64
+		if err := rows.Scan(&id, &total); err != nil {
+			rows.Close()
+			mapError(c, err)
+			return
+		}
+		usage := userUsage[id]
+		usage[3] = total
+		userUsage[id] = usage
 	}
 	rows.Close()
 	response.Summary.Inbounds = len(inboundProtocol)
