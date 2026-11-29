@@ -7,6 +7,7 @@ import type { Admin, Locale, Page } from './types'
 import { EventsPage, NodesPage, OverviewPage, UsersPage } from './PhasePages'
 import { SubscriptionConfigPage } from './SubscriptionConfigPage'
 import { AnnouncementAdminPage, ClientDownloadAdminPage, ForcedPassword, PortalPage } from './PortalPages'
+import { COPY_SUCCESS_EVENT } from './clipboard'
 
 type BootState = 'checking' | 'ready' | 'offline'
 type AppNotice = { id: number; message: string }
@@ -37,6 +38,7 @@ export function App() {
   const [controlMode, setControlMode] = useState(false)
   const [managementNode, setManagementNode] = useState('')
   const [notifications, setNotifications] = useState<AppNotice[]>([])
+  const [copyNotice, setCopyNotice] = useState(false)
   const [topMenu, setTopMenu] = useState<'notifications' | 'account' | null>(null)
   const topActionsRef = useRef<HTMLDivElement>(null)
   const notificationTriggerRef = useRef<HTMLButtonElement>(null)
@@ -64,6 +66,17 @@ export function App() {
     setTopMenu(null)
     setPage('overview')
   }), [])
+
+  useEffect(() => {
+    let timer = 0
+    const copied = () => {
+      setCopyNotice(true)
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => setCopyNotice(false), 1800)
+    }
+    window.addEventListener(COPY_SUCCESS_EVENT, copied)
+    return () => { window.clearTimeout(timer); window.removeEventListener(COPY_SUCCESS_EVENT, copied) }
+  }, [])
 
   useEffect(() => {
     if (!topMenu) return
@@ -203,6 +216,7 @@ export function App() {
   }
 
   return <div className="app-shell">
+    {copyNotice && <div className="operation-toast" role="status" aria-live="polite"><CheckCircle2 size={18}/>{say(locale, '已复制到剪贴板', 'Copied to clipboard')}</div>}
     <header className="topbar">
       <div className="brand"><span className="brand-mark"><Server size={18} /></span><strong>NetDock</strong></div>
       <div className="top-actions" ref={topActionsRef}>

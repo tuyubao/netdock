@@ -3,6 +3,7 @@ import { Activity, AlertTriangle, ArrowDown, ArrowUp, Bell, CheckCircle2, Clock3
 import { api, invalidateReadCache } from './api'
 import { DataTable, type TableAction, type TableColumn } from './DataTable'
 import { errorText, say } from './i18n'
+import { copyText } from './clipboard'
 import type { Admin, AgentCertificate, AgentCommand, CreatedSubscription, Deployment, DiagnosticRun, DiagnosticTarget, EnrollmentToken, Inbound, Locale, ManagedAdmin, ManagedUser, MonitorEvent, MonitorSummary, Node, Overview, OverviewNode, OverviewUser, PolicyAction, PolicyStatus, Revision, SubscriptionToken, SystemStatus, WebhookView } from './types'
 
 const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(2)} GiB`
@@ -206,7 +207,7 @@ function PasswordResetForm({ locale, user, close, saved, fail }: { locale: Local
   const [username, setUsername] = useState(user.username || user.display_name); const [password, setPassword] = useState(''); const [busy, setBusy] = useState(false); const [error, setError] = useState('')
   const finish = () => { if (password) saved(); close() }
   async function submit(event: FormEvent) { event.preventDefault(); setBusy(true); setError(''); try { const result = await api.resetUserPassword(user.id, username.trim()); setPassword(result.temporary_password) } catch (cause) { const text = errorText(locale, cause); setError(text); fail(text) } finally { setBusy(false) } }
-  return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}><header><h2>{say(locale, '重置密码', 'Reset password')}</h2><button type="button" onClick={finish}><X /></button></header><div className="form-stack">{password ? <div className="secret-once"><strong>{say(locale, '临时密码仅显示一次', 'Temporary password is shown once')}</strong><div className="secret-row"><code>{password}</code><button type="button" onClick={() => void navigator.clipboard.writeText(password)}><Copy size={15}/>{say(locale, '复制', 'Copy')}</button></div></div> : <label>{say(locale, '登录用户名', 'Login username')}<input required readOnly={!!user.username} autoFocus={!user.username} value={username} onChange={event => setUsername(event.target.value)} /></label>}{error && <div className="form-error" role="alert">{error}</div>}</div><footer>{password ? <button type="button" className="primary" onClick={finish}>{say(locale, '我已保存', 'I saved it')}</button> : <><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{say(locale, '生成临时密码', 'Generate temporary password')}</button></>}</footer></form></div>
+  return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}><header><h2>{say(locale, '重置密码', 'Reset password')}</h2><button type="button" onClick={finish}><X /></button></header><div className="form-stack">{password ? <div className="secret-once"><strong>{say(locale, '临时密码仅显示一次', 'Temporary password is shown once')}</strong><div className="secret-row"><code>{password}</code><button type="button" onClick={() => void copyText(password).catch((cause) => fail(errorText(locale, cause)))}><Copy size={15}/>{say(locale, '复制', 'Copy')}</button></div></div> : <label>{say(locale, '登录用户名', 'Login username')}<input required readOnly={!!user.username} autoFocus={!user.username} value={username} onChange={event => setUsername(event.target.value)} /></label>}{error && <div className="form-error" role="alert">{error}</div>}</div><footer>{password ? <button type="button" className="primary" onClick={finish}>{say(locale, '我已保存', 'I saved it')}</button> : <><button type="button" onClick={close}>{say(locale, '取消', 'Cancel')}</button><button className="primary" disabled={busy}>{say(locale, '生成临时密码', 'Generate temporary password')}</button></>}</footer></form></div>
 }
 
 function UserForm({ locale, node, inbounds, close, saved, fail }: { locale: Locale; node: string; inbounds: Inbound[]; close: () => void; saved: () => void; fail: (message: string) => void }) {
@@ -228,7 +229,7 @@ function UserForm({ locale, node, inbounds, close, saved, fail }: { locale: Loca
   }
   return <div className="modal-backdrop"><form className="modal narrow" onSubmit={submit}>
     <header><h2>{say(locale, '添加用户', 'Add user')}</h2><button type="button" onClick={close}><X /></button></header>
-    <div className="form-stack">{temporaryPassword ? <div className="secret-once"><strong>{say(locale, '临时密码仅显示一次', 'Temporary password is shown once')}</strong><div className="secret-row"><code>{temporaryPassword}</code><button type="button" onClick={() => void navigator.clipboard.writeText(temporaryPassword)}><Copy size={15}/>{say(locale, '复制', 'Copy')}</button></div></div> : <>
+    <div className="form-stack">{temporaryPassword ? <div className="secret-once"><strong>{say(locale, '临时密码仅显示一次', 'Temporary password is shown once')}</strong><div className="secret-row"><code>{temporaryPassword}</code><button type="button" onClick={() => void copyText(temporaryPassword).catch((cause) => fail(errorText(locale, cause)))}><Copy size={15}/>{say(locale, '复制', 'Copy')}</button></div></div> : <>
       <label>{say(locale, '显示名称', 'Display name')}<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
       <label>{say(locale, '登录用户名', 'Login username')}<input required autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} /></label>
       <label>{say(locale, '入站', 'Inbound')}<select required value={inbound} onChange={(event) => setInbound(event.target.value)}>{inbounds.map((item) => <option value={item.id} key={item.id}>{item.tag} · {item.protocol}</option>)}</select></label>
@@ -454,7 +455,7 @@ function EnrollmentModal({ locale, node, tokens, close, changed, fail }: { local
     try { await api.revokeEnrollmentToken(node.id, token.id); load() } catch (cause) { fail(errorText(locale, cause)) } finally { setBusy('') }
   }
   async function copy(value: string) {
-    try { await navigator.clipboard.writeText(value) } catch { fail(say(locale, '无法写入剪贴板，请手动复制。', 'Clipboard access failed; copy manually.')) }
+    try { await copyText(value) } catch { fail(say(locale, '无法写入剪贴板，请手动复制。', 'Clipboard access failed; copy manually.')) }
   }
   return <div className="modal-backdrop"><div className="modal wide">
     <header><h2>{say(locale, 'Agent 注册', 'Agent enrollment')} · {node.name}</h2><button type="button" onClick={close}><X /></button></header>
@@ -860,7 +861,7 @@ function SubscriptionModal({ locale, user, close, fail }: { locale: Locale; user
     finally { setBusy('') }
   }
   async function copy(value: string) {
-    try { await navigator.clipboard.writeText(value) } catch { fail(say(locale, '无法写入剪贴板，请手动复制。', 'Clipboard access failed; copy manually.')) }
+    try { await copyText(value) } catch { fail(say(locale, '无法写入剪贴板，请手动复制。', 'Clipboard access failed; copy manually.')) }
   }
   const status = (token: SubscriptionToken) => token.revoked_at_ms ? 'REVOKED' : token.expires_at_ms && token.expires_at_ms <= Date.now() ? 'EXPIRED' : 'ACTIVE'
   return <div className="modal-backdrop"><div className="modal wide">

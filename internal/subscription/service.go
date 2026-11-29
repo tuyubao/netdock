@@ -156,6 +156,7 @@ func (s *Service) Current(ctx context.Context, userID, actorID string) (*OwnerCu
 	return &OwnerCurrent{Token: *token, URLs: map[Format]string{
 		FormatClash: s.formatURL(plaintext, string(FormatClash), s.baseURL),
 		FormatSurge: s.formatURL(plaintext, string(FormatSurge), s.baseURL),
+		FormatV2Ray: s.formatURL(plaintext, string(FormatV2Ray), s.baseURL),
 	}}, nil
 }
 

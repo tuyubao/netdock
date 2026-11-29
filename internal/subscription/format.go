@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -24,6 +25,14 @@ func Render(profile *Profile, format Format) ([]byte, error) {
 	switch format {
 	case FormatLinks:
 		return renderLinks(profile)
+	case FormatV2Ray:
+		links, err := renderLinks(profile)
+		if err != nil {
+			return nil, err
+		}
+		encoded := make([]byte, base64.StdEncoding.EncodedLen(len(links)))
+		base64.StdEncoding.Encode(encoded, links)
+		return encoded, nil
 	case FormatNetDock:
 		return renderNetDockJSON(profile)
 	case FormatSingBox:

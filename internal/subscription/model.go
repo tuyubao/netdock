@@ -24,6 +24,8 @@ const (
 	FormatClash Format = "clash"
 	// FormatSurge is a Surge 5 configuration document.
 	FormatSurge Format = "surge"
+	// FormatV2Ray is a base64-encoded list of standard share URIs.
+	FormatV2Ray Format = "v2ray"
 )
 
 // ParseFormat validates a format name. An empty value means links.
@@ -31,7 +33,7 @@ func ParseFormat(value string) (Format, error) {
 	switch Format(value) {
 	case "", FormatLinks:
 		return FormatLinks, nil
-	case FormatNetDock, FormatSingBox, FormatClash, FormatSurge:
+	case FormatNetDock, FormatSingBox, FormatClash, FormatSurge, FormatV2Ray:
 		return Format(value), nil
 	default:
 		return "", ErrInvalidFormat

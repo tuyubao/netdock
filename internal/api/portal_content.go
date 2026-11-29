@@ -88,7 +88,7 @@ func (s *server) deleteAnnouncement(c *gin.Context) {
 }
 
 func validClient(req clientInput) bool {
-	return strings.TrimSpace(req.Name) != "" && strings.TrimSpace(req.Platform) != "" && strings.HasPrefix(strings.TrimSpace(req.URL), "https://") && (req.SubscriptionFormat == "clash" || req.SubscriptionFormat == "surge" || req.SubscriptionFormat == "singbox" || req.SubscriptionFormat == "links")
+	return strings.TrimSpace(req.Name) != "" && strings.TrimSpace(req.Platform) != "" && strings.HasPrefix(strings.TrimSpace(req.URL), "https://") && (req.SubscriptionFormat == "clash" || req.SubscriptionFormat == "surge" || req.SubscriptionFormat == "v2ray" || req.SubscriptionFormat == "singbox" || req.SubscriptionFormat == "links")
 }
 func (s *server) listClientDownloads(c *gin.Context) {
 	rows, err := s.cfg.DB.QueryContext(c.Request.Context(), `SELECT id,name,platform,url,subscription_format,enabled,sort_order,created_at_ms,updated_at_ms FROM client_downloads ORDER BY sort_order,name`)

@@ -9,7 +9,7 @@ type ClientKey = SubscriptionConfig['client_cards'][number]['client']
 type EditorKey = ClientKey|'rules'
 type SourceFormat = 'clash'|'surge'
 
-const clientNames: Record<string,string> = { clash: 'Clash / Mihomo', surge: 'Surge', links: 'Links', singbox: 'sing-box', netdock: 'NetDock JSON' }
+const clientNames: Record<string,string> = { clash: 'Clash / Mihomo', surge: 'Surge', v2ray: 'V2Ray', links: 'Links', singbox: 'sing-box', netdock: 'NetDock JSON' }
 const splitList = (value: string) => value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
 const joinList = (value?: string[]) => (value ?? []).join(', ')
 const ruleTypeToText: Record<SubscriptionRoutingRule['type'],string> = { domain: 'DOMAIN', domain_suffix: 'DOMAIN-SUFFIX', domain_keyword: 'DOMAIN-KEYWORD', ip_cidr: 'IP-CIDR', ip_cidr6: 'IP-CIDR6', geoip: 'GEOIP', user_agent: 'USER-AGENT' }
@@ -244,7 +244,7 @@ export function SubscriptionConfigPage({ locale, role, fail, onDirtyChange }: Pr
     {hasDirtySource && <div className="inline-warning">{say(locale, '源码有尚未同步到表单的修改；同步后才能校验或保存。', 'Apply source changes to the form before validating or saving.')}</div>}
 
     <section className="subscription-client-cards" aria-label={say(locale, '客户端入口', 'Client entries')}>
-      {config.client_cards.filter((card) => card.client === 'clash' || card.client === 'surge').map((card) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
+      {config.client_cards.filter((card) => card.client === 'clash' || card.client === 'surge' || card.client === 'v2ray').map((card) => <div className={`subscription-client-card${selectedClient === card.client ? ' selected' : ''}`} key={card.client}>
         <button className="client-card-select" aria-label={`${say(locale, '选择', 'Select')} ${clientNames[card.client]}`} aria-pressed={selectedClient === card.client} onClick={() => selectClient(card.client)}><strong>{clientNames[card.client]}</strong></button>
       </div>)}
       <div className={`subscription-client-card${selectedClient === 'rules' ? ' selected' : ''}`}>

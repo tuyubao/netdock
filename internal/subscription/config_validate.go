@@ -83,7 +83,7 @@ func NormalizeAndValidateConfig(input Config) (Config, []FieldError) {
 		}
 	}
 
-	supportedClients := map[string]bool{"clash": true, "surge": true, "links": true, "singbox": true, "netdock": true}
+	supportedClients := map[string]bool{"clash": true, "surge": true, "v2ray": true, "links": true, "singbox": true, "netdock": true}
 	clientIDs, clientPositions := map[string]bool{}, map[int]bool{}
 	enabledClients := 0
 	for index := range cfg.ClientCards {

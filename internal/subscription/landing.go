@@ -92,6 +92,8 @@ func clientDisplayName(client string) string {
 		return "Clash / Mihomo"
 	case "surge":
 		return "Surge"
+	case "v2ray":
+		return "V2Ray"
 	case "links":
 		return "通用分享链接"
 	case "singbox":

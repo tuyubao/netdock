@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { App } from './App'
+import { COPY_SUCCESS_EVENT } from './clipboard'
 
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
   me: vi.fn(async () => ({ id: 'admin-1', username: 'admin', role: 'OWNER' as const })),
@@ -104,6 +105,13 @@ describe('application chrome', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '站内通知' }))
     await waitFor(() => expect(screen.getByText('服务健康异常')).toBeTruthy())
+  })
+
+  test('shows feedback after any successful copy operation', async () => {
+    render(<App />)
+    await screen.findByRole('heading', { name: '概述' })
+    act(() => window.dispatchEvent(new CustomEvent(COPY_SUCCESS_EVENT)))
+    expect(screen.getByRole('status').textContent).toContain('已复制到剪贴板')
   })
 
   test('keeps node selection keyboard accessible after removing the global picker', async () => {

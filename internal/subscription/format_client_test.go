@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"encoding/base64"
 	"os"
 	"strings"
 	"testing"
@@ -67,6 +68,25 @@ func TestParseFormatAcceptsSurge(t *testing.T) {
 	got, err := ParseFormat("surge")
 	if err != nil || got != FormatSurge || got.ContentType() != "text/plain; charset=utf-8" {
 		t.Fatalf("ParseFormat(surge) = %q, %v, content-type %q", got, err, got.ContentType())
+	}
+}
+
+func TestRenderV2RaySubscriptionEncodesShareLinks(t *testing.T) {
+	content, err := Render(rendererProfile(), FormatV2Ray)
+	if err != nil {
+		t.Fatalf("render V2Ray: %v", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(string(content))
+	if err != nil {
+		t.Fatalf("decode V2Ray subscription: %v", err)
+	}
+	text := string(decoded)
+	if !strings.Contains(text, "trojan://") || !strings.Contains(text, "vless://") {
+		t.Fatalf("V2Ray subscription does not contain share links: %s", text)
+	}
+	parsed, err := ParseFormat("v2ray")
+	if err != nil || parsed != FormatV2Ray || parsed.ContentType() != "text/plain; charset=utf-8" {
+		t.Fatalf("ParseFormat(v2ray)=%q err=%v content-type=%q", parsed, err, parsed.ContentType())
 	}
 }
 

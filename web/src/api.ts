@@ -191,7 +191,7 @@ export const api = {
   subscriptionConfig: () => request<SubscriptionConfig>('/api/v1/subscription-config'),
   updateSubscriptionConfig: (value: unknown) => request<SubscriptionConfig>('/api/v1/subscription-config', { method: 'PUT', body: JSON.stringify(value) }),
   validateSubscriptionConfig: (value: unknown) => request<{ valid:boolean;errors:SubscriptionFieldError[];config:SubscriptionConfig }>('/api/v1/subscription-config/validate', { method: 'POST', body: JSON.stringify(value) }),
-  previewSubscriptionConfig: (value: unknown, format: 'clash'|'surge'|'links'|'singbox'|'netdock') => requestText(`/api/v1/subscription-config/preview?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
+  previewSubscriptionConfig: (value: unknown, format: 'clash'|'surge'|'v2ray'|'links'|'singbox'|'netdock') => requestText(`/api/v1/subscription-config/preview?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
   renderSubscriptionSource: (value: unknown, format: 'clash'|'surge') => request<{source:string}>(`/api/v1/subscription-config/source/render?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
   parseSubscriptionSource: (config: unknown, source: string, format: 'clash'|'surge') => request<{valid:true;errors:[];config:SubscriptionConfig}|{valid:false;errors:SubscriptionSourceError[]}>(`/api/v1/subscription-config/source/parse?format=${format}`, { method: 'POST', body: JSON.stringify({ config, source }) }),
   policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),

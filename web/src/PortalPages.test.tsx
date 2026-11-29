@@ -81,14 +81,14 @@ describe('PortalPage', () => {
     })
     apiMock.portalSubscriptions.mockResolvedValue({ current: {
       id: 'token-1', label: 'default', created_at_ms: Date.UTC(2026, 10, 17),
-      urls: { clash: '/api/token?format=clash', surge: '/api/token?format=surge' },
+      urls: { clash: '/api/token?format=clash', surge: '/api/token?format=surge', v2ray: '/api/token?format=v2ray' },
     } })
 
     render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
 
     expect((await screen.findByRole('table')).classList.contains('data-table')).toBe(true)
     expect(screen.getByRole('table').closest('.data-table-shell')).toBeTruthy()
-    expect(await screen.findAllByText('2026/11/17')).toHaveLength(2)
+    expect(await screen.findAllByText('2026/11/17')).toHaveLength(3)
     expect(screen.queryByText(/panel\.example/)).toBeNull()
     const copies = screen.getAllByRole('button', { name: '复制' })
     fireEvent.click(copies[0])
@@ -104,7 +104,7 @@ describe('PortalPage', () => {
     })
     apiMock.portalSubscriptions.mockResolvedValue({ current: {
       id: 'old-id', label: 'default', created_at_ms: Date.UTC(2026, 10, 16),
-      urls: { clash: '/api/old?format=clash', surge: '/api/old?format=surge' },
+      urls: { clash: '/api/old?format=clash', surge: '/api/old?format=surge', v2ray: '/api/old?format=v2ray' },
     } })
     apiMock.rotatePortalSubscription.mockResolvedValue({
       token: 'new secret', url: '/s/new', url_complete: false,

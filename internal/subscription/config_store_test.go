@@ -41,10 +41,10 @@ func TestSubscriptionConfigDefaultAndOrderedRead(t *testing.T) {
 	if cfg.Surge.LogLevel != "info" || cfg.Surge.TestTimeoutSeconds != 5 {
 		t.Fatalf("default Surge options = %+v", cfg.Surge)
 	}
-	if len(cfg.ClientCards) != 5 {
-		t.Fatalf("client cards = %d, want 5", len(cfg.ClientCards))
+	if len(cfg.ClientCards) != 6 {
+		t.Fatalf("client cards = %d, want 6", len(cfg.ClientCards))
 	}
-	wantClients := []string{"clash", "surge", "links", "singbox", "netdock"}
+	wantClients := []string{"clash", "surge", "links", "singbox", "netdock", "v2ray"}
 	for index, want := range wantClients {
 		if cfg.ClientCards[index].Client != want || cfg.ClientCards[index].Position != index {
 			t.Fatalf("client card %d = %+v, want %q at position %d", index, cfg.ClientCards[index], want, index)
@@ -52,6 +52,9 @@ func TestSubscriptionConfigDefaultAndOrderedRead(t *testing.T) {
 	}
 	if !cfg.ClientCards[0].Enabled || !cfg.ClientCards[1].Enabled || !cfg.ClientCards[2].Enabled || cfg.ClientCards[3].Enabled || cfg.ClientCards[4].Enabled {
 		t.Fatalf("default client enabled states = %+v", cfg.ClientCards)
+	}
+	if !cfg.ClientCards[5].Enabled {
+		t.Fatalf("V2Ray client must be enabled by default: %+v", cfg.ClientCards[5])
 	}
 	if len(cfg.Groups) != 1 || cfg.Groups[0].ID != "group-auto" || cfg.Groups[0].Name != "AUTO" || cfg.Groups[0].Type != GroupSelect {
 		t.Fatalf("default groups = %+v", cfg.Groups)

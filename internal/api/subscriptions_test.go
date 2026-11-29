@@ -261,7 +261,8 @@ func TestPortalSubscriptionsReturnsRecoverableCurrentURLsAndCreationTime(t *test
 	}
 	if body.Current == nil || body.Current.CreatedAtMs == 0 ||
 		!strings.Contains(body.Current.URLs["clash"], "format=clash") ||
-		!strings.Contains(body.Current.URLs["surge"], "format=surge") {
+		!strings.Contains(body.Current.URLs["surge"], "format=surge") ||
+		!strings.Contains(body.Current.URLs["v2ray"], "format=v2ray") {
 		t.Fatalf("current body=%s", current.Body.String())
 	}
 }
