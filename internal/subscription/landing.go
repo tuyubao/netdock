@@ -93,7 +93,7 @@ func clientDisplayName(client string) string {
 	case "surge":
 		return "Surge"
 	case "v2ray":
-		return "V2Ray"
+		return "v2rayN / v2rayNG / V2rayU"
 	case "links":
 		return "通用分享链接"
 	case "singbox":

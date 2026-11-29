@@ -11,7 +11,8 @@ const baseConfig = {
   client_cards: [
     { client: 'clash', enabled: true, position: 0 },
     { client: 'surge', enabled: true, position: 1 },
-    { client: 'links', enabled: true, position: 2 },
+    { client: 'v2ray', enabled: true, position: 2 },
+    { client: 'links', enabled: true, position: 3 },
   ],
   groups: [{ id: 'group-auto', name: 'AUTO', type: 'select', position: 0, test_url: '', interval_seconds: 0, members: [{ target: 'ALL_PROXIES', position: 0 }, { target: 'DIRECT', position: 1 }], clash: { lazy: false, timeout_ms: 0, max_failed_times: 0, default_selected: '', include_all_proxies: false, filter: '', exclude_filter: '', expected_status: '', disable_udp: false, hidden: false, strategy: '' }, surge: { timeout_seconds: 0, evaluate_before_use: false, no_alert: false, hidden: false, icon_url: '', category: '', underlying_proxy: '', persistent: false } }],
   rules: [], updated_at_ms: 0,
@@ -84,7 +85,7 @@ describe('SubscriptionConfigPage', () => {
       title: 'NetDock Subscription', description: 'Refresh for current rules',
       default_policy: 'group-auto', clash_mixed_port: 7890, surge_log_level: 'info',
     })
-    expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['clash', 'surge', 'links'])
+    expect(sent.client_cards.map((item: { client: string }) => item.client)).toEqual(['clash', 'surge', 'v2ray', 'links'])
     expect(sent.rules).toEqual([
       expect.objectContaining({ type: 'domain_suffix', value: 'Example.COM', policy: 'group-auto', no_resolve: false }),
       expect.objectContaining({ type: 'user_agent', value: '*Telegram*', policy: 'group-auto', no_resolve: false }),
@@ -92,6 +93,18 @@ describe('SubscriptionConfigPage', () => {
     ])
     expect(sent.clash).toMatchObject({ mode: 'rule' })
     expect(sent.surge).toMatchObject({ test_timeout_seconds: 5 })
+  })
+
+  test('shows readable V2Ray links instead of overflowing base64', async () => {
+    apiMock.previewSubscriptionConfig.mockImplementation(async (_value, format) => ({
+      text: format === 'v2ray' ? window.btoa('trojan://secret@example.com:443#Preview') : 'preview',
+      warnings: 0,
+      contentType: 'text/plain',
+    }))
+    render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: '选择 v2rayN / v2rayNG / V2rayU' }))
+    expect(await screen.findByText('trojan://secret@example.com:443#Preview')).toBeTruthy()
+    expect(screen.getByText(/可直接导入 v2rayN、v2rayNG 和 V2rayU/)).toBeTruthy()
   })
 
   test('synchronizes Clash form and protected source without discarding invalid drafts', async () => {
