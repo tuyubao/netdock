@@ -8,6 +8,7 @@ import { EventsPage, NodesPage, OverviewPage, UsersPage } from './PhasePages'
 import { SubscriptionConfigPage } from './SubscriptionConfigPage'
 import { AnnouncementAdminPage, ClientDownloadAdminPage, ForcedPassword, PortalPage } from './PortalPages'
 import { COPY_SUCCESS_EVENT } from './clipboard'
+import packageInfo from '../package.json'
 
 type BootState = 'checking' | 'ready' | 'offline'
 type AppNotice = { id: number; message: string }
@@ -252,7 +253,7 @@ export function App() {
       <nav>{nav.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => { changePage(id) }}>
         <Icon size={18} /><span>{label}</span>{id === 'health' && status && !healthy && <span className="alert-count">!</span>}
       </button>)}</nav>
-      <div className="sidebar-foot"><HeartPulse size={17} /><span>API</span><Dot ok={!!status} /></div>
+      <div className="sidebar-foot"><Server size={17} /><span>NetDock v{packageInfo.version}</span></div>
     </aside>
     <main>
       {admin.must_change_password ? <ForcedPassword locale={locale} onChanged={() => setAdmin({ ...admin, must_change_password: false })} /> : admin.role === 'USER' ? <PortalPage locale={locale} fail={notify} /> : !nodesLoaded ? <div className="center-screen"><RefreshCw className="spin" size={20} /> {c.loading}</div> : <>
@@ -622,10 +623,10 @@ function Audit({ locale, fail }: { locale: Locale; fail: (message: string) => vo
     <Header eyebrow={`${c.node} / ${c.audit}`} title={c.audit} subtitle={say(locale, '管理员与系统操作的只读记录；响应经过脱敏。', 'Read-only administrative and system activity with redacted details.')} />
     <section className="panel">
       {error && <ErrorBlock message={error} retry={load} locale={locale} />}
-      <DataTable rows={items} rowKey={(entry) => entry.id} loading={busy} searchValue={(entry) => `${entry.action} ${entry.actor_id ?? ''} ${entry.actor_type} ${entry.resource_type} ${entry.resource_id ?? ''} ${entry.outcome}`} searchPlaceholder={say(locale, '搜索操作、操作者或资源', 'Search action, actor or resource')} empty={say(locale, '没有符合条件的审计记录。', 'No audit record matches these filters.')} labels={{ sort: (label) => say(locale, `按${label}排序`, `Sort by ${label}`), columns: say(locale, '设置显示列', 'Choose columns'), actions: say(locale, '操作', 'Actions'), loading: c.loading }} columns={[
+      <DataTable rows={items} rowKey={(entry) => entry.id} loading={busy} searchValue={(entry) => `${entry.action} ${entry.actor_name ?? ''} ${entry.actor_id ?? ''} ${entry.actor_type} ${entry.resource_type} ${entry.resource_id ?? ''} ${entry.outcome}`} searchPlaceholder={say(locale, '搜索操作、操作者或资源', 'Search action, actor or resource')} empty={say(locale, '没有符合条件的审计记录。', 'No audit record matches these filters.')} labels={{ sort: (label) => say(locale, `按${label}排序`, `Sort by ${label}`), columns: say(locale, '设置显示列', 'Choose columns'), actions: say(locale, '操作', 'Actions'), loading: c.loading }} columns={[
         { id: 'time', label: say(locale, '时间', 'Time'), width: 220, sortValue: (entry) => entry.created_at_ms, render: (entry) => new Date(entry.created_at_ms).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en') },
         { id: 'action', label: 'Action', width: 230, hideable: false, sortValue: (entry) => entry.action, render: (entry) => <span className="mono">{entry.action}</span> },
-        { id: 'actor', label: say(locale, '操作者', 'Actor'), width: 190, sortValue: (entry) => entry.actor_id || entry.actor_type, render: (entry) => entry.actor_id || entry.actor_type },
+        { id: 'actor', label: say(locale, '操作者', 'Actor'), width: 190, sortValue: (entry) => entry.actor_name || entry.actor_id || entry.actor_type, render: (entry) => entry.actor_name || (entry.actor_type === 'SYSTEM' ? say(locale, '系统', 'System') : entry.actor_id || entry.actor_type) },
         { id: 'resource', label: say(locale, '资源', 'Resource'), width: 230, sortValue: (entry) => entry.resource_type, render: (entry) => <span>{entry.resource_type}</span> },
         { id: 'outcome', label: say(locale, '结果', 'Outcome'), width: 150, sortValue: (entry) => entry.outcome, render: (entry) => <span className={`state ${entry.outcome === 'SUCCESS' ? 'ok' : 'off'}`}><i />{entry.outcome}</span> },
       ]} />

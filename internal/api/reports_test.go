@@ -44,6 +44,15 @@ func TestAuditLogEndpointFiltersAndPaginates(t *testing.T) {
 		}
 	}
 	login := e.login(t)
+	actorResponse := e.do(t, http.MethodGet, "/api/v1/audit-logs?action=admin.login&limit=10", nil, login.cookie, "")
+	var actors struct {
+		Logs []struct {
+			ActorName string `json:"actor_name"`
+		} `json:"logs"`
+	}
+	if actorResponse.Code != http.StatusOK || json.Unmarshal(actorResponse.Body.Bytes(), &actors) != nil || len(actors.Logs) == 0 || actors.Logs[0].ActorName != e.adminName {
+		t.Fatalf("audit actor response = %d %s", actorResponse.Code, actorResponse.Body.String())
+	}
 	response := e.do(t, http.MethodGet,
 		"/api/v1/audit-logs?action=user.create&limit=1&offset=0", nil, login.cookie, "")
 	if response.Code != http.StatusOK {

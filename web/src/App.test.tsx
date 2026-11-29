@@ -47,6 +47,7 @@ const { apiMock } = vi.hoisted(() => ({ apiMock: {
   certificates: vi.fn(async () => ({ certificates: [] })),
   commands: vi.fn(async () => ({ commands: [] })),
   enrollmentTokens: vi.fn(async () => ({ enrollments: [] })),
+  audits: vi.fn(async () => ({ logs: [{ id: 'audit-1', actor_type: 'ADMIN', actor_id: 'user-1', actor_name: 'alice', action: 'user.create', resource_type: 'user', outcome: 'SUCCESS', created_at_ms: 1 }], total: 1, limit: 100, offset: 0 })),
   remoteReconcile: vi.fn(async () => ({ command_id: 'cmd-1' })),
   prefetchConsolePages: vi.fn(async () => undefined),
   logout: vi.fn(async () => undefined),
@@ -90,6 +91,8 @@ describe('application chrome', () => {
     expect(container.querySelector('.node-summary')).toBeNull()
     expect(container.querySelector('.eyebrow')).toBeNull()
     expect(screen.queryByText('OWNER')).toBeNull()
+    expect(screen.getByText('NetDock v0.1.0')).toBeTruthy()
+    expect(container.querySelector('.sidebar-foot .status-dot')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '账户菜单' }))
     expect(screen.getByText('OWNER')).toBeTruthy()
@@ -117,6 +120,14 @@ describe('application chrome', () => {
     const secondNotice = screen.getByRole('status')
     expect(secondNotice.textContent).toContain('已复制到剪贴板')
     expect(secondNotice).not.toBe(firstNotice)
+  })
+
+  test('shows audit actor usernames instead of internal ids', async () => {
+    render(<App />)
+    await screen.findByRole('heading', { name: '概述' })
+    fireEvent.click(screen.getByRole('button', { name: '审计日志' }))
+    expect(await screen.findByText('alice')).toBeTruthy()
+    expect(screen.queryByText('user-1')).toBeNull()
   })
 
   test('keeps node selection keyboard accessible after removing the global picker', async () => {

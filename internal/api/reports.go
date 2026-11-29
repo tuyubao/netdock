@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/csv"
 	"net/http"
 	"strconv"
@@ -11,6 +12,11 @@ import (
 	"netdock/internal/audit"
 	"netdock/internal/traffic"
 )
+
+type auditEntryDTO struct {
+	audit.Entry
+	ActorName string `json:"actor_name,omitempty"`
+}
 
 // listAuditLogs returns a bounded, filtered audit page.
 func (s *server) listAuditLogs(c *gin.Context) {
@@ -47,10 +53,52 @@ func (s *server) listAuditLogs(c *gin.Context) {
 		mapError(c, err)
 		return
 	}
+	actorNames, err := s.auditActorNames(c.Request.Context(), result.Entries)
+	if err != nil {
+		mapError(c, err)
+		return
+	}
+	logs := make([]auditEntryDTO, 0, len(result.Entries))
+	for _, entry := range result.Entries {
+		logs = append(logs, auditEntryDTO{Entry: entry, ActorName: actorNames[entry.ActorID]})
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"logs": result.Entries, "total": result.Total,
+		"logs": logs, "total": result.Total,
 		"limit": result.Limit, "offset": result.Offset,
 	})
+}
+
+func (s *server) auditActorNames(ctx context.Context, entries []audit.Entry) (map[string]string, error) {
+	ids := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, entry := range entries {
+		if entry.ActorType == string(audit.ActorAdmin) && entry.ActorID != "" && !seen[entry.ActorID] {
+			seen[entry.ActorID] = true
+			ids = append(ids, entry.ActorID)
+		}
+	}
+	names := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return names, nil
+	}
+	args := make([]any, len(ids))
+	marks := make([]string, len(ids))
+	for i, id := range ids {
+		args[i], marks[i] = id, "?"
+	}
+	rows, err := s.cfg.DB.QueryContext(ctx, `SELECT id, username FROM users WHERE id IN (`+strings.Join(marks, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, username string
+		if err := rows.Scan(&id, &username); err != nil {
+			return nil, err
+		}
+		names[id] = username
+	}
+	return names, rows.Err()
 }
 
 // trafficReportQuery parses the shared time-range parameters.
