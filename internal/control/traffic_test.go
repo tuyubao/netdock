@@ -180,3 +180,38 @@ func TestTrafficIngestRejectsForeignNodeCredentialAndInvalidBatchBeforePersisten
 		t.Fatalf("invalid batch persisted = %d", persisted)
 	}
 }
+
+func TestTrafficIngestCleanupAppliedBeforeIsBounded(t *testing.T) {
+	f := newRemoteFixture(t)
+	repo := traffic.NewRepository(f.control.db)
+	epochs, err := traffic.NewEpochManager(repo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingest, err := NewTrafficIngest(f.control.db, repo, epochs, func() time.Time { return f.control.now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, appliedAt := range []int64{1000, 2000, 3000} {
+		if _, err := f.control.db.Exec(`INSERT INTO agent_traffic_batches
+			(node_id, agent_epoch_id, sequence, sampled_at_ms, payload_sha256, payload_json, state, received_at_ms, applied_at_ms)
+			VALUES (?, 'cleanup-epoch', ?, ?, ?, '{}', 'APPLIED', ?, ?)`,
+			f.nodeID, i+1, appliedAt, appliedAt, appliedAt, appliedAt, appliedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := ingest.CleanupAppliedBefore(context.Background(), 2500, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+	var remainingOld int
+	if err := f.control.db.QueryRow(`SELECT COUNT(*) FROM agent_traffic_batches WHERE applied_at_ms < 2500`).Scan(&remainingOld); err != nil {
+		t.Fatal(err)
+	}
+	if remainingOld != 1 {
+		t.Fatalf("old rows remaining = %d, want 1", remainingOld)
+	}
+}

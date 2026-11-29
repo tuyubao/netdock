@@ -162,11 +162,6 @@ export function App() {
     if (admin?.role === 'USER' && page !== 'portal') setPage('portal')
   }, [admin, page])
 
-  const prefetchNode = nodes[0]?.id ?? ''
-  useEffect(() => {
-    if (admin && admin.role !== 'USER' && prefetchNode) void api.prefetchConsolePages(prefetchNode, admin.role === 'OWNER')
-  }, [admin, prefetchNode])
-
   if (boot === 'checking') {
     return <div className="center-screen"><RefreshCw className="spin" /> {c.loading}</div>
   }

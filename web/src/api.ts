@@ -28,16 +28,13 @@ function loadCSRF(): string {
 let csrf = loadCSRF()
 let unauthorizedHandler: (() => void) | null = null
 const readCache = new Map<string, Promise<unknown>>()
-const prefetchedReads = new Map<string, Promise<unknown>>()
 
 export function invalidateReadCache(prefix?: string) {
   if (!prefix) {
     readCache.clear()
-    prefetchedReads.clear()
     return
   }
   for (const key of readCache.keys()) if (key.startsWith(prefix)) readCache.delete(key)
-  for (const key of prefetchedReads.keys()) if (key.startsWith(prefix)) prefetchedReads.delete(key)
 }
 
 // setUnauthorizedHandler installs the console-wide 401 handler. Returning a
@@ -79,14 +76,6 @@ function cacheableRead(path: string, init: RequestInit): boolean {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  if ((init.method ?? 'GET').toUpperCase() === 'GET') {
-    const prefetched = prefetchedReads.get(path) as Promise<T> | undefined
-    if (prefetched) {
-      return prefetched.finally(() => {
-        if (prefetchedReads.get(path) === prefetched) prefetchedReads.delete(path)
-      })
-    }
-  }
   if (cacheableRead(path, init)) {
     const cached = readCache.get(path) as Promise<T> | undefined
     if (cached) return cached
@@ -100,17 +89,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const result = await requestNetwork<T>(path, init)
   if ((init.method ?? 'GET').toUpperCase() !== 'GET') invalidateReadCache()
   return result
-}
-
-function prefetchRead(path: string): Promise<unknown> {
-  const existing = prefetchedReads.get(path)
-  if (existing) return existing
-  const pending = requestNetwork(path).catch((error) => {
-    if (prefetchedReads.get(path) === pending) prefetchedReads.delete(path)
-    throw error
-  })
-  prefetchedReads.set(path, pending)
-  return pending
 }
 
 async function requestText(path: string, init: RequestInit = {}): Promise<SubscriptionPreview> {
@@ -258,25 +236,5 @@ export const api = {
   deleteAdmin: (id: string) => request<void>(`/api/v1/admins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   prefetchNodeTables: async (node: string) => {
     await Promise.allSettled([api.inbounds(node), api.users(node), api.policies()])
-  },
-  prefetchConsolePages: async (node: string, owner: boolean) => {
-    const id = encodeURIComponent(node)
-    const reads: Promise<unknown>[] = [
-      api.inbounds(node), api.users(node), api.policies(),
-      prefetchRead('/api/v1/subscription-config'),
-      prefetchRead(`/api/v1/monitor/events?limit=100&state=OPEN&node_id=${id}`),
-      prefetchRead('/api/v1/monitor/summary'),
-      prefetchRead('/api/v1/monitor/webhook'),
-      prefetchRead('/api/v1/audit-logs?limit=100'),
-      prefetchRead(`/api/v1/config/draft?node_id=${id}`),
-      prefetchRead(`/api/v1/config/revisions?node_id=${id}`),
-      prefetchRead(`/api/v1/deployments?node_id=${id}`),
-      prefetchRead(`/api/v2/nodes/${id}/certificates`),
-      prefetchRead(`/api/v2/nodes/${id}/commands?limit=50`),
-      prefetchRead('/api/v1/diagnostics/targets'),
-      prefetchRead(`/api/v1/diagnostics?limit=50&node_id=${id}`),
-    ]
-    if (owner) reads.push(prefetchRead('/api/v1/admins'))
-    await Promise.allSettled(reads)
   },
 }

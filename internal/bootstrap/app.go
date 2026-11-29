@@ -47,13 +47,15 @@ import (
 // constants, not operator input: a request can never change how NetDock
 // schedules its own work.
 const (
-	operationLoopInterval  = time.Second
-	reconcileLoopInterval  = 30 * time.Second
-	recoveryLoopInterval   = 30 * time.Second
-	coreMonitorInterval    = 10 * time.Second
-	sessionCleanupInterval = time.Hour
-	policyLoopInterval     = 30 * time.Second
-	monitorLoopInterval    = 15 * time.Second
+	operationLoopInterval       = time.Second
+	reconcileLoopInterval       = 30 * time.Second
+	recoveryLoopInterval        = 30 * time.Second
+	coreMonitorInterval         = 10 * time.Second
+	sessionCleanupInterval      = time.Hour
+	trafficBatchCleanupInterval = time.Hour
+	trafficBatchRetention       = 7 * 24 * time.Hour
+	policyLoopInterval          = 30 * time.Second
+	monitorLoopInterval         = 15 * time.Second
 	// Remote user changes cross two control-plane loops: dispatch and result
 	// convergence. Keep both interactive so a confirmed save does not inherit
 	// several seconds of scheduler latency.
@@ -677,6 +679,26 @@ func (a *App) buildSupervisor() *Supervisor {
 			})
 		},
 	}}
+	if a.trafficIngest != nil {
+		workers = append(workers, Worker{
+			Name: "traffic_batch_cleanup",
+			Run: func(ctx context.Context) error {
+				cleanup := func(ctx context.Context) {
+					before := time.Now().Add(-trafficBatchRetention).UnixMilli()
+					deleted, err := a.trafficIngest.CleanupAppliedBefore(ctx, before, 1000)
+					if err != nil {
+						a.logger.Warn("traffic batch cleanup failed", slog.String("error", err.Error()))
+						return
+					}
+					if deleted > 0 {
+						a.logger.Info("expired traffic batches removed", slog.Int64("count", deleted))
+					}
+				}
+				cleanup(ctx)
+				return every(ctx, trafficBatchCleanupInterval, cleanup)
+			},
+		})
+	}
 	if a.identity != nil && a.epochs != nil && a.nodeID != "" {
 		workers = append(workers, Worker{
 			Name: "core_monitor",

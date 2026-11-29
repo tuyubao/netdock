@@ -29,6 +29,27 @@ type TrafficIngest struct {
 	now    func() time.Time
 }
 
+// CleanupAppliedBefore removes old, already acknowledged batch payloads in a
+// bounded transaction. agent_state retains the last accepted sequence, so a
+// replay remains idempotent after these diagnostic payloads expire.
+func (t *TrafficIngest) CleanupAppliedBefore(ctx context.Context, beforeMs int64, limit int) (int64, error) {
+	if limit <= 0 || limit > 10000 {
+		limit = 10000
+	}
+	result, err := t.db.ExecContext(ctx, `
+		DELETE FROM agent_traffic_batches
+		WHERE rowid IN (
+			SELECT rowid FROM agent_traffic_batches
+			WHERE state = 'APPLIED' AND applied_at_ms IS NOT NULL AND applied_at_ms < ?
+			ORDER BY applied_at_ms
+			LIMIT ?
+		)`, beforeMs, limit)
+	if err != nil {
+		return 0, core.NewErrorf(core.ErrUnavailable, "control.TrafficIngest.CleanupAppliedBefore", "cleanup traffic batches: %v", err)
+	}
+	return result.RowsAffected()
+}
+
 // NewTrafficIngest returns a traffic ingest service.
 func NewTrafficIngest(db *sql.DB, repo *traffic.Repository, epochs *traffic.EpochManager, now func() time.Time) (*TrafficIngest, error) {
 	if db == nil || repo == nil || epochs == nil {

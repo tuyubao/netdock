@@ -49,7 +49,6 @@ const { apiMock } = vi.hoisted(() => ({ apiMock: {
   enrollmentTokens: vi.fn(async () => ({ enrollments: [] })),
   audits: vi.fn(async () => ({ logs: [{ id: 'audit-1', actor_type: 'ADMIN', actor_id: 'user-1', actor_name: 'alice', action: 'user.create', resource_type: 'user', outcome: 'SUCCESS', created_at_ms: 1 }], total: 1, limit: 100, offset: 0 })),
   remoteReconcile: vi.fn(async () => ({ command_id: 'cmd-1' })),
-  prefetchConsolePages: vi.fn(async () => undefined),
   logout: vi.fn(async () => undefined),
 } }))
 
@@ -169,8 +168,6 @@ describe('application chrome', () => {
     expect(screen.getByRole('button', { name: '节点' })).toBeTruthy()
     expect((screen.getByRole('combobox', { name: '时间范围' }) as HTMLSelectElement).value).toBe('24')
     await waitFor(() => expect(apiMock.overview).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect(apiMock.prefetchConsolePages).toHaveBeenCalledWith('node-1', true))
-
     fireEvent.click(screen.getByRole('button', { name: '用户' }))
     await waitFor(() => expect(apiMock.users).toHaveBeenCalledWith('node-1'))
 

@@ -88,22 +88,6 @@ describe('table read cache', () => {
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
-  test('prefetches the remaining console pages as one-shot reads', async () => {
-    vi.mocked(fetch).mockImplementation(() => response({
-      config: {}, admins: [], logs: [], revisions: [], deployments: [], events: [], total: 0,
-      certificates: [], commands: [], targets: [], diagnostics: [], configured: false,
-    }))
-    await api.prefetchConsolePages('node-1', true)
-    const prefetchedCalls = vi.mocked(fetch).mock.calls.length
-    await Promise.all([
-      api.subscriptionConfig(), api.admins(), api.audits({ limit: 100 }),
-      api.revisions('node-1'), api.deployments('node-1'),
-    ])
-    expect(fetch).toHaveBeenCalledTimes(prefetchedCalls)
-    await api.admins()
-    expect(fetch).toHaveBeenCalledTimes(prefetchedCalls + 1)
-  })
-
   test('reuses an already loaded traffic window across overview and traffic pages', async () => {
     vi.mocked(fetch).mockImplementation(() => response({ integrity: 'COMPLETE', gaps: [], points: [] }))
     await api.trafficSeries('node-1', 1000, 2000)
