@@ -102,7 +102,7 @@ describe('SubscriptionConfigPage', () => {
       contentType: 'text/plain',
     }))
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
-    fireEvent.click(await screen.findByRole('button', { name: '选择 v2rayN / v2rayNG / V2rayU' }))
+    fireEvent.click(await screen.findByRole('button', { name: '选择 v2ray' }))
     expect(await screen.findByText('trojan://secret@example.com:443#Preview')).toBeTruthy()
     expect(screen.getByText(/可直接导入 v2rayN、v2rayNG 和 V2rayU/)).toBeTruthy()
   })

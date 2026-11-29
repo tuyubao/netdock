@@ -9,7 +9,7 @@ type ClientKey = SubscriptionConfig['client_cards'][number]['client']
 type EditorKey = ClientKey|'rules'
 type SourceFormat = 'clash'|'surge'
 
-const clientNames: Record<string,string> = { clash: 'Clash / Mihomo', surge: 'Surge', v2ray: 'v2rayN / v2rayNG / V2rayU', links: 'Links', singbox: 'sing-box', netdock: 'NetDock JSON' }
+const clientNames: Record<string,string> = { clash: 'Clash / Mihomo', surge: 'Surge', v2ray: 'v2ray', links: 'Links', singbox: 'sing-box', netdock: 'NetDock JSON' }
 const splitList = (value: string) => value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
 const joinList = (value?: string[]) => (value ?? []).join(', ')
 const readableGeneratedPreview = (client: EditorKey, value: string) => {
