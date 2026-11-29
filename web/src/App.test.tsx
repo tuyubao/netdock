@@ -111,7 +111,12 @@ describe('application chrome', () => {
     render(<App />)
     await screen.findByRole('heading', { name: '概述' })
     act(() => window.dispatchEvent(new CustomEvent(COPY_SUCCESS_EVENT)))
-    expect(screen.getByRole('status').textContent).toContain('已复制到剪贴板')
+    const firstNotice = screen.getByRole('status')
+    expect(firstNotice.textContent).toContain('已复制到剪贴板')
+    act(() => window.dispatchEvent(new CustomEvent(COPY_SUCCESS_EVENT)))
+    const secondNotice = screen.getByRole('status')
+    expect(secondNotice.textContent).toContain('已复制到剪贴板')
+    expect(secondNotice).not.toBe(firstNotice)
   })
 
   test('keeps node selection keyboard accessible after removing the global picker', async () => {
