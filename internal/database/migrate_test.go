@@ -114,6 +114,13 @@ func TestUsageOverviewSummaryMigrationBackfillsAndTracksNewLedgerRows(t *testing
 	if total != 200 {
 		t.Fatalf("updated total_bytes=%d, want 200", total)
 	}
+	var uplink, downlink int64
+	if err := db.QueryRow(`SELECT uplink_bytes,downlink_bytes FROM usage_user_totals WHERE user_id='user-1'`).Scan(&uplink, &downlink); err != nil {
+		t.Fatalf("read directional totals: %v", err)
+	}
+	if uplink != 125 || downlink != 75 {
+		t.Fatalf("directional totals=%d/%d, want 125/75", uplink, downlink)
+	}
 }
 
 func seedUsageLedgerDependencies(t *testing.T, db *sql.DB) {

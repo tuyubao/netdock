@@ -24,12 +24,13 @@ func (s *server) portalOverview(c *gin.Context) {
 	}
 	var status string
 	var expires, limit sql.NullInt64
-	if err := s.cfg.DB.QueryRowContext(c.Request.Context(), `SELECT status,expires_at_ms,traffic_limit_bytes FROM users WHERE id=? AND archived_at_ms IS NULL`, account.ID).Scan(&status, &expires, &limit); err != nil {
-		mapError(c, err)
-		return
-	}
 	var up, down int64
-	if err := s.cfg.DB.QueryRowContext(c.Request.Context(), `SELECT COALESCE(SUM(CASE WHEN direction='UPLINK' THEN delta_bytes ELSE 0 END),0),COALESCE(SUM(CASE WHEN direction='DOWNLINK' THEN delta_bytes ELSE 0 END),0) FROM usage_ledger WHERE user_id=?`, account.ID).Scan(&up, &down); err != nil {
+	if err := s.cfg.DB.QueryRowContext(c.Request.Context(), `
+		SELECT u.status,u.expires_at_ms,u.traffic_limit_bytes,
+		       COALESCE(t.uplink_bytes,0),COALESCE(t.downlink_bytes,0)
+		FROM users u LEFT JOIN usage_user_totals t ON t.user_id=u.id
+		WHERE u.id=? AND u.archived_at_ms IS NULL`, account.ID).Scan(
+		&status, &expires, &limit, &up, &down); err != nil {
 		mapError(c, err)
 		return
 	}
