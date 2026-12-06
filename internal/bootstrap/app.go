@@ -1012,7 +1012,10 @@ func (a *App) cleanup(ctx context.Context) {
 		hooks.StopHTTP = a.httpServer.Shutdown
 	}
 	if a.agentHTTP != nil {
-		hooks.StopAgentHTTP = a.agentHTTP.Shutdown
+		// Agent polling and uploads are retryable and idempotent. A graceful
+		// HTTP shutdown would wait for an active long poll until the entire
+		// process deadline expires, leaving no time for workers or SQLite.
+		hooks.StopAgentHTTP = func(context.Context) error { return a.agentHTTP.Close() }
 	}
 	if a.supervisor != nil {
 		hooks.StopWorkers = a.supervisor.Stop
