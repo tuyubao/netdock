@@ -192,7 +192,10 @@ func (s *TrafficSampler) SampleResult(ctx context.Context) agentproto.CollectTra
 }
 
 func trafficEpochID(nodeID string, identity agentproto.ProcessIdentity) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%d|%d", nodeID,
-		identity.PID, identity.BootID, identity.StartTicks, identity.ProcessStartedMs)))
+	// BootID and StartTicks are the stable Linux process identity. StartedAt is
+	// derived from two separate clock reads and can vary by milliseconds on
+	// every probe, so it must never participate in an epoch key.
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d", nodeID,
+		identity.BootID, identity.StartTicks)))
 	return hex.EncodeToString(sum[:16])
 }

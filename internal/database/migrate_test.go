@@ -73,6 +73,7 @@ var expectedIndexes = []string{
 	"idx_agent_commands_state",
 	"idx_agent_enrollment_node",
 	"idx_agent_traffic_batches_pending",
+	"idx_agent_traffic_batches_applied_cleanup",
 	"idx_api_idempotency_created",
 	"idx_command_contexts_pending",
 	"idx_config_revisions_hash",

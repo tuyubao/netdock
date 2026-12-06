@@ -265,7 +265,7 @@ func (t *TrafficIngest) markApplied(ctx context.Context, nodeID string, batch ag
 	now := t.now().UnixMilli()
 	return database.WithImmediateTx(ctx, t.db, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE agent_traffic_batches SET state = 'APPLIED', applied_at_ms = ?
+			UPDATE agent_traffic_batches SET state = 'APPLIED', applied_at_ms = ?, payload_json = '{}'
 			WHERE node_id = ? AND agent_epoch_id = ? AND sequence = ? AND state = 'PENDING'`,
 			now, nodeID, batch.AgentEpochID, batch.Sequence); err != nil {
 			return err

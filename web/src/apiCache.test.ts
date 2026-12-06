@@ -43,18 +43,6 @@ describe('table read cache', () => {
     expect(fetch).toHaveBeenCalledTimes(3)
   })
 
-  test('prefetches common node tables into the same cache', async () => {
-    vi.mocked(fetch).mockImplementation((input) => {
-      const path = String(input)
-      if (path.includes('/users')) return response({ runtime_available: true, readiness_reason: '', users: [] })
-      if (path.includes('/inbounds')) return response({ inbounds: [] })
-      return response({ policies: [] })
-    })
-    await api.prefetchNodeTables('node-1')
-    await Promise.all([api.users('node-1'), api.inbounds('node-1'), api.policies()])
-    expect(fetch).toHaveBeenCalledTimes(3)
-  })
-
   test('does not cache runtime node status probes', async () => {
     vi.mocked(fetch).mockImplementation(() => response({ node: { id: 'node-1' } }))
     await api.nodeStatus('node-1')

@@ -160,3 +160,20 @@ func TestTrafficSamplerRecordsGapWhenCoreUnavailable(t *testing.T) {
 		t.Fatalf("collector gap = %+v, %v", batch, err)
 	}
 }
+
+func TestTrafficEpochIDIgnoresDerivedWallClockTime(t *testing.T) {
+	first := agentproto.ProcessIdentity{
+		PID: 42, BootID: "boot", StartTicks: 1234,
+		ProcessStartedMs: 1000, UptimeSeconds: 10,
+	}
+	second := first
+	second.ProcessStartedMs = 1007
+	second.UptimeSeconds = 11
+	if trafficEpochID("node-1", first) != trafficEpochID("node-1", second) {
+		t.Fatal("the same kernel process identity produced different traffic epochs")
+	}
+	second.StartTicks++
+	if trafficEpochID("node-1", first) == trafficEpochID("node-1", second) {
+		t.Fatal("different process start ticks produced the same traffic epoch")
+	}
+}

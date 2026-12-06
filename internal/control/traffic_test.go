@@ -85,6 +85,14 @@ func TestTrafficIngestIsIdempotentAndMarksGaps(t *testing.T) {
 	if observedAt != second.SampledAtMs {
 		t.Fatalf("ledger observed_at_ms = %d, want Agent sample time %d", observedAt, second.SampledAtMs)
 	}
+	var retainedPayload string
+	if err := f.control.db.QueryRow(`SELECT payload_json FROM agent_traffic_batches
+		WHERE agent_epoch_id = ? AND sequence = ?`, second.AgentEpochID, second.Sequence).Scan(&retainedPayload); err != nil {
+		t.Fatal(err)
+	}
+	if retainedPayload != "{}" {
+		t.Fatalf("applied batch retained payload %q", retainedPayload)
+	}
 	// Sequence 4 arrives while 3 is missing: a visible gap, then apply.
 	fourth := batch("epoch-a", 4, base+15000, 180)
 	if _, err := ingest.Ingest(context.Background(), f.nodeID, []agentproto.TrafficBatch{fourth}); err != nil {

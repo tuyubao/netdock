@@ -234,7 +234,4 @@ export const api = {
   createAdmin: (value: unknown) => request<ManagedAdmin>('/api/v1/admins', { method: 'POST', body: JSON.stringify(value) }),
   updateAdminRole: (id: string, role: string) => request<ManagedAdmin>(`/api/v1/admins/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ role }) }),
   deleteAdmin: (id: string) => request<void>(`/api/v1/admins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  prefetchNodeTables: async (node: string) => {
-    await Promise.allSettled([api.inbounds(node), api.users(node), api.policies()])
-  },
 }
