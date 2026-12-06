@@ -1,0 +1,12 @@
+{
+  "data_dir": "/var/lib/netdock",
+  "session_secret": "__AUTO__",
+  "http_listen": "127.0.0.1:8080",
+  "keys_dir": "/var/lib/netdock/keys",
+  "tls_dir": "/var/lib/netdock/tls",
+  "public_base_url": "https://localhost",
+  "mode": "control",
+  "agent_listen": "0.0.0.0:9443",
+  "agent_tls_cert_file": "/var/lib/netdock/control-tls/server.crt",
+  "agent_tls_key_file": "/var/lib/netdock/control-tls/server.key"
+}

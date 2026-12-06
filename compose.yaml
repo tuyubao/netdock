@@ -1,0 +1,24 @@
+name: netdock
+
+services:
+  netdock:
+    build:
+      context: .
+      target: backend
+    image: netdock:local
+    restart: unless-stopped
+    volumes:
+      - ./data:/var/lib/netdock
+      - ./config.docker.json:/etc/netdock/config.json:ro
+    ports:
+      - "127.0.0.1:8080:8088"
+      - "9443:9443"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s

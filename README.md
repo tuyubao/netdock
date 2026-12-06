@@ -329,6 +329,53 @@ netdock agent run --config /etc/netdock-agent/config.json
 
 生产环境应为 Control 和 Agent 分别创建受限的 systemd unit。完整流程参见 [多节点运维手册](docs/operations/multinode.md)。
 
+## Docker Compose 部署
+
+Compose 部署运行 **Control 模式**：Web 控制台和 Control 在容器中运行，Xray 节点通过宿主机上的 Agent 接入。项目不会把 Docker Socket 挂进容器，也不需要 `privileged`。Standalone 模式依赖 systemd 对 Xray 进行受控重启，因此不伪装成普通容器部署。
+
+### 1. 修改配置文件
+
+编辑仓库根目录的 [`config.docker.json`](config.docker.json)，至少把 `public_base_url` 改为真实的 HTTPS 地址。首次启动会从该地址自动提取域名并生成 Agent 服务端证书；例如 `https://control.example.com` 会生成包含 `control.example.com` SAN 的证书。
+
+`session_secret` 保持为 `__AUTO__` 时会自动生成并持久化，也可以直接填写至少 32 字节的随机值。`8080` 只绑定宿主机 `127.0.0.1`，应由宿主机 Nginx/Caddy 提供公网 HTTPS；`9443` 是 Agent mTLS 通道，需要在防火墙中仅允许节点来源访问。
+
+### 2. 构建并启动
+
+```bash
+docker compose build
+docker compose up -d
+docker compose ps
+curl http://127.0.0.1:8080/health/live
+```
+
+首次启动会在当前目录的 `data/` 中生成数据库、主密钥、Session Secret 和 Agent 服务端证书。证书根据 `config.docker.json` 的 `public_base_url` 自动生成。生产环境应使用受信任证书；地址变更后，删除 `data/control-tls/` 并重新启动即可按新域名生成。
+
+### 3. 创建管理员
+
+```bash
+docker compose exec netdock netdock admin create \
+  --username admin \
+  --config /var/lib/netdock/config.json
+```
+
+浏览器访问 `http://127.0.0.1:8080`。接入节点时，把 Control 证书或签发 CA 安装到 Agent 主机，并按照 [Control / Agent 多节点部署](#control--agent-多节点部署) 完成 enrollment。
+
+### 4. 日志、升级和备份
+
+```bash
+# 查看日志
+docker compose logs -f --tail=200
+
+# 重建并滚动启动
+docker compose build --pull
+docker compose up -d
+
+# 停止（保留数据）
+docker compose down
+```
+
+正式升级前应备份当前目录的 `data/`。`docker compose down` 不会删除该目录；只有手动删除 `data/` 才会移除数据库、主密钥、证书和业务数据。
+
 ## 数据与备份
 
 Control 主要持久化内容：

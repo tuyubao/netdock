@@ -1,0 +1,12 @@
+.git
+.github
+.idea
+.vscode
+bin
+web/dist
+web/node_modules
+*.db
+*.db-*
+coverage
+data
+tmp
