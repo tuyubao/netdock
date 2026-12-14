@@ -1,5 +1,7 @@
 # NetDock
 
+[中文使用手册](docs/user-guide.md) · [Docker Compose 部署](#docker-compose-部署)
+
 NetDock 是一个面向 Xray 节点的自托管管理平台，提供 Web 控制台、用户与入站管理、订阅生成、流量统计、配置发布、节点健康监控和审计能力。
 
 项目支持两种运行方式：

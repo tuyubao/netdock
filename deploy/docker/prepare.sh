@@ -10,6 +10,10 @@ if ! jq -e '.public_base_url | startswith("https://")' /input.json >/dev/null ||
 fi
 mkdir -p /site/html/assets
 cp -R /usr/share/netdock/html/assets/. /site/html/assets/
+for icon in favicon.svg favicon.ico apple-touch-icon.png; do
+    cp "/usr/share/netdock/html/$icon" "/site/html/$icon.new"
+    mv "/site/html/$icon.new" "/site/html/$icon"
+done
 cp /usr/share/netdock/html/index.html /site/index.new
 mv /site/index.new /site/html/index.html
 sed "s/DOMAIN/$domain/g" /deploy/Caddyfile >/site/Caddyfile.new
