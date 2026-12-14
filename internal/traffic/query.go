@@ -124,3 +124,13 @@ func (r *Repository) ListGaps(ctx context.Context, nodeID string, limit int) ([]
 	}
 	return gaps, nil
 }
+
+// GapCounts separates historical intervals with unknown end times from recent losses.
+func (r *Repository) GapCounts(ctx context.Context, nodeID string, since int64) (open, recent int, err error) {
+	err = r.db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN started_at_ms >= ? THEN 1 END)
+ FROM traffic_gaps WHERE node_id = ? AND ended_at_ms IS NULL`, since, nodeID).Scan(&open, &recent)
+	if err != nil {
+		err = core.NewErrorf(core.ErrUnavailable, "traffic.GapCounts", "read gaps: %v", err)
+	}
+	return
+}

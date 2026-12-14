@@ -113,6 +113,11 @@ func (r *SystemdIdentityReader) Probe(ctx context.Context) (core.CoreProcessIden
 			"the main PID %q is not a process id", text)
 	}
 
+	return r.probePID(pid)
+}
+
+func (r *SystemdIdentityReader) probePID(pid int) (core.CoreProcessIdentity, error) {
+	const op = "process.probePID"
 	stat, err := r.files.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return core.CoreProcessIdentity{}, core.NewErrorf(core.ErrUnavailable, op,

@@ -23,51 +23,58 @@ func (s *server) portalOverview(c *gin.Context) {
 		return
 	}
 	var status string
-	var expires, limit sql.NullInt64
+	var expires, limit, next sql.NullInt64
+	var now int64
 	var up, down int64
 	if err := s.cfg.DB.QueryRowContext(c.Request.Context(), `
 		SELECT u.status,u.expires_at_ms,u.traffic_limit_bytes,
-		       COALESCE(t.uplink_bytes,0),COALESCE(t.downlink_bytes,0)
+		       COALESCE(t.uplink_bytes,0),COALESCE(t.downlink_bytes,0),
+               CAST(unixepoch('subsec')*1000 AS INTEGER),
+               (SELECT MIN(publish_at_ms) FROM announcements WHERE enabled=1 AND deleted_at_ms IS NULL AND publish_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))
 		FROM users u LEFT JOIN usage_user_totals t ON t.user_id=u.id
 		WHERE u.id=? AND u.archived_at_ms IS NULL`, account.ID).Scan(
-		&status, &expires, &limit, &up, &down); err != nil {
+		&status, &expires, &limit, &up, &down, &now, &next); err != nil {
 		mapError(c, err)
 		return
 	}
-	rows, err := s.cfg.DB.QueryContext(c.Request.Context(), `SELECT id,title,body,created_at_ms FROM announcements WHERE enabled=1 AND deleted_at_ms IS NULL ORDER BY created_at_ms DESC LIMIT 50`)
+	rows, err := s.cfg.DB.QueryContext(c.Request.Context(), `SELECT id,title,body,rich,COALESCE(publish_at_ms,created_at_ms) AS published FROM announcements WHERE enabled=1 AND deleted_at_ms IS NULL AND (publish_at_ms IS NULL OR publish_at_ms<=?) ORDER BY published DESC LIMIT 50`, now)
 	if err != nil {
 		mapError(c, err)
 		return
 	}
 	announcements := []gin.H{}
 	for rows.Next() {
+		var rich bool
 		var id, title, body string
 		var created int64
-		if err := rows.Scan(&id, &title, &body, &created); err != nil {
+		if err := rows.Scan(&id, &title, &body, &rich, &created); err != nil {
 			rows.Close()
 			mapError(c, err)
 			return
 		}
-		announcements = append(announcements, gin.H{"id": id, "title": title, "body": body, "created_at_ms": created})
+		announcements = append(announcements, gin.H{"id": id, "title": title, "body": body, "rich": rich, "created_at_ms": created})
 	}
 	rows.Close()
-	rows, err = s.cfg.DB.QueryContext(c.Request.Context(), `SELECT id,name,platform,url,subscription_format FROM client_downloads WHERE enabled=1 ORDER BY sort_order,name`)
+	rows, err = s.cfg.DB.QueryContext(c.Request.Context(), `SELECT id,name,platform,url,subscription_format,CASE WHEN guide_enabled=1 THEN guide ELSE '' END FROM client_downloads WHERE enabled=1 ORDER BY sort_order,name`)
 	if err != nil {
 		mapError(c, err)
 		return
 	}
 	downloads := []gin.H{}
 	for rows.Next() {
-		var id, name, platform, url, format string
-		if err := rows.Scan(&id, &name, &platform, &url, &format); err != nil {
+		var id, name, platform, url, format, guide string
+		if err := rows.Scan(&id, &name, &platform, &url, &format, &guide); err != nil {
 			rows.Close()
 			mapError(c, err)
 			return
 		}
-		downloads = append(downloads, gin.H{"id": id, "name": name, "platform": platform, "url": url, "subscription_format": format})
+		downloads = append(downloads, gin.H{"id": id, "name": name, "platform": platform, "url": url, "guide": guide, "subscription_format": format})
 	}
 	rows.Close()
 	response := gin.H{"user": gin.H{"id": account.ID, "username": account.Username, "display_name": account.DisplayName, "role": account.Role, "status": status, "must_change_password": account.MustChangePassword}, "traffic": gin.H{"uplink_bytes": up, "downlink_bytes": down, "used_bytes": up + down}, "announcements": announcements, "clients": downloads}
+	if next.Valid {
+		response["announcement_refresh_ms"] = next.Int64 - now
+	}
 	if expires.Valid {
 		response["expires_at_ms"] = expires.Int64
 	}

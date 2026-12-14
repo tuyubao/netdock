@@ -89,3 +89,15 @@ describe('DataTable', () => {
     expect(screen.queryByRole('checkbox', { name: '状态' })).toBeNull()
   })
 })
+
+test('bounds rendered rows and searches across pages', () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => String(i))
+  const view = render(<DataTable rows={rows} rowKey={String} searchValue={String} empty="empty"
+    columns={[{ id: 'id', label: 'ID', render: String }]} />)
+  expect(view.container.querySelectorAll('tbody tr')).toHaveLength(50)
+  fireEvent.click(screen.getByText('下一页'))
+  expect(screen.getByText('50')).toBeTruthy()
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '999' } })
+  expect(screen.getByText('999')).toBeTruthy()
+  view.unmount()
+})

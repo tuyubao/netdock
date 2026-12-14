@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { AnnouncementAdminPage, ClientDownloadAdminPage, PortalPage } from './PortalPages'
+import { GuidesPage, AnnouncementAdminPage, ClientDownloadAdminPage, PortalPage } from './PortalPages'
 
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
   portal: vi.fn(), portalSubscriptions: vi.fn(), createPortalSubscription: vi.fn(), rotatePortalSubscription: vi.fn(),
-  announcements: vi.fn(), createAnnouncement: vi.fn(), deleteAnnouncement: vi.fn(),
+  saveGuide:vi.fn(), announcements: vi.fn(), createAnnouncement: vi.fn(), deleteAnnouncement: vi.fn(),
   updateAnnouncement: vi.fn(), clientDownloads: vi.fn(), createClientDownload: vi.fn(), updateClientDownload: vi.fn(), deleteClientDownload: vi.fn(),
 } }))
 
@@ -31,10 +31,10 @@ describe('PortalPage', () => {
     expect(await screen.findByText('Surge')).toBeTruthy()
     const link = screen.getByRole('link', { name: '下载 Surge' })
     expect(link.getAttribute('href')).toBe('https://dl.nssurge.com/mac/v6/Surge-latest.zip')
-    expect(link.getAttribute('target')).toBeNull()
+    expect(link.getAttribute('target')).toBe('_blank')
     expect(link.classList.contains('table-button')).toBe(true)
     expect(link.querySelector('.lucide-download')).toBeTruthy()
-    expect(link.textContent).toBe('')
+    expect(link.textContent).toBe('下载')
   })
 
   test('shows each announcement with its publication date', async () => {
@@ -86,10 +86,15 @@ describe('PortalPage', () => {
 
     render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
 
-    expect((await screen.findByRole('table')).classList.contains('data-table')).toBe(true)
-    expect(screen.getByRole('table').closest('.data-table-shell')).toBeTruthy()
-    expect(await screen.findAllByText('2026/11/17')).toHaveLength(3)
+    expect(await screen.findByRole('heading',{name:'订阅导入'})).toBeTruthy()
+    expect(await screen.findAllByText('2026/11/17')).toHaveLength(1)
     expect(screen.queryByText(/panel\.example/)).toBeNull()
+    expect(document.querySelector('.qr-view')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'clash 二维码' }))
+    expect(document.querySelector('.qr-view svg')).toBeTruthy()
+    expect(document.querySelector('.qr-view')?.textContent).not.toContain('/api/token')
+    fireEvent.click(screen.getByText('关闭'))
+    expect(document.querySelector('.qr-view')).toBeNull()
     const copies = screen.getAllByRole('button', { name: '复制' })
     fireEvent.click(copies[0])
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('http://localhost:3000/api/token?format=clash'))
@@ -112,7 +117,11 @@ describe('PortalPage', () => {
     })
 
     render(<PortalPage locale="zh-CN" fail={vi.fn()} />)
+    const confirm = vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
     fireEvent.click(await screen.findByRole('button', { name: '重新生成' }))
+    expect(apiMock.rotatePortalSubscription).not.toHaveBeenCalled()
+    fireEvent.click(await screen.findByRole('button', { name: '重新生成' }))
+    confirm.mockRestore()
     await waitFor(() => expect(apiMock.rotatePortalSubscription).toHaveBeenCalledWith('old-id'))
     const copies = screen.getAllByRole('button', { name: '复制' })
     fireEvent.click(copies[0])
@@ -174,7 +183,7 @@ describe('portal content administration', () => {
     expect(screen.queryByPlaceholderText('标题')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '发布' }))
     fireEvent.change(screen.getByPlaceholderText('标题'), { target: { value: '维护通知' } })
-    fireEvent.change(screen.getByPlaceholderText('内容'), { target: { value: '今晚升级' } })
+    fireEvent.input(screen.getByRole('textbox',{name:'内容'}), { target: { innerHTML: '今晚升级' } })
     fireEvent.click(screen.getByRole('button', { name: '确认发布' }))
 
     await waitFor(() => expect(apiMock.createAnnouncement).toHaveBeenCalledWith({ title: '维护通知', body: '今晚升级', enabled: true }))
@@ -187,12 +196,12 @@ describe('portal content administration', () => {
     expect(await screen.findByRole('table')).toBeTruthy()
     expect(screen.getByText('标题')).toBeTruthy()
     expect(screen.getByText('内容')).toBeTruthy()
-    expect(screen.getByText('发布时间')).toBeTruthy()
+    expect(screen.getByText('创建时间')).toBeTruthy()
     expect(screen.getByRole('button', { name: '操作 notice-1' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '操作 notice-1' }))
     fireEvent.click(screen.getByRole('button', { name: '编辑' }))
     expect((screen.getByPlaceholderText('标题') as HTMLInputElement).value).toBe('维护通知')
-    expect((screen.getByPlaceholderText('内容') as HTMLTextAreaElement).value).toBe('今晚升级')
+    expect(screen.getByRole('textbox',{name:'内容'}).textContent).toBe('今晚升级')
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
     await waitFor(() => expect(apiMock.updateAnnouncement).toHaveBeenCalledWith('notice-1', { title: '维护通知', body: '今晚升级', enabled: true }))
   })
@@ -213,4 +222,75 @@ describe('portal content administration', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
     await waitFor(() => expect(apiMock.updateClientDownload).toHaveBeenCalledWith('client-1', { name: 'Surge', platform: 'macOS', url: 'https://example.com/surge.zip', subscription_format: 'surge', enabled: true, sort_order: 0 }))
   })
+})
+
+describe('publishing and importing',()=>{
+  afterEach(()=>{cleanup();vi.clearAllMocks()})
+  test('can save an unpublished announcement with a preview',async()=>{
+    apiMock.announcements.mockResolvedValue({announcements:[]})
+    render(<AnnouncementAdminPage locale="zh-CN" fail={vi.fn()}/>)
+    fireEvent.click(screen.getByRole('button',{name:'发布'}))
+    fireEvent.change(screen.getByPlaceholderText('标题'),{target:{value:'Draft'}})
+    fireEvent.input(screen.getByRole('textbox',{name:'内容'}),{target:{innerHTML:'Update'}})
+    expect(screen.getByText('Draft')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button',{name:'草稿'}))
+    fireEvent.click(screen.getByRole('button',{name:'保存草稿'}))
+    await waitFor(()=>expect(apiMock.createAnnouncement).toHaveBeenCalledWith({title:'Draft',body:'Update',enabled:false}))
+  })
+  test('matches the client format to the private subscription without disclosing it',async()=>{
+    const writeText=vi.fn(async()=>undefined)
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}})
+    apiMock.portal.mockResolvedValue({user:{username:'alice',status:'ACTIVE'},traffic:{used_bytes:3},clients:[{name:'Box',id:'b',platform:'Android',url:'https://example.org',subscription_format:'singbox'}],announcements:[]})
+    apiMock.portalSubscriptions.mockResolvedValue({current:{id:'id',created_at_ms:0,urls:{clash:'https://example.org/token-private?format=clash'}}})
+    render(<PortalPage locale="zh-CN" fail={vi.fn()}/>)
+    fireEvent.click(await screen.findByRole('button',{name:'复制订阅'}))
+    await waitFor(()=>expect(writeText).toHaveBeenCalledWith('https://example.org/token-private?format=singbox'))
+    expect(document.body.textContent).not.toContain('alice')
+    fireEvent.click(screen.getByRole('button',{name:'使用教程'}))
+    expect(screen.getByText(/新建配置/)).toBeTruthy()
+    expect(document.body.textContent).not.toContain('token-private')
+  })
+  test('keeps downloads usable if the current token request fails',async()=>{
+    apiMock.portal.mockResolvedValue({user:{username:'alice',status:'ACTIVE'},traffic:{used_bytes:3},clients:[{name:'Box',id:'b',platform:'Android',url:'https://example.org',subscription_format:'singbox'}],announcements:[]})
+    apiMock.portalSubscriptions.mockRejectedValueOnce(new Error('offline'))
+    render(<PortalPage locale="zh-CN" fail={vi.fn()}/>)
+    expect(await screen.findByRole('link',{name:'下载 Box'})).toBeTruthy()
+    expect(await screen.findByText(/订阅读取失败/)).toBeTruthy()
+    expect(screen.queryByRole('button',{name:'生成订阅'})).toBeNull()
+  })
+})
+
+test('schedules formatted content and strips active markup',async()=>{
+  apiMock.announcements.mockResolvedValue({announcements:[]})
+  render(<AnnouncementAdminPage locale="zh-CN" fail={vi.fn()}/>)
+  fireEvent.click(screen.getByRole('button',{name:'发布'}))
+  fireEvent.change(screen.getByPlaceholderText('标题'),{target:{value:'Later'}})
+  fireEvent.input(screen.getByRole('textbox',{name:'内容'}),{target:{innerHTML:'<b>news</b><img src="x"><a href="javascript:alert(1)">text</a>'}})
+  fireEvent.click(screen.getByRole('button',{name:'定时发布'}))
+  fireEvent.click(screen.getByRole('button',{name:'确认定时发布'}))
+  await waitFor(()=>expect(apiMock.createAnnouncement).toHaveBeenCalledWith({title:'Later',body:'<b>news</b><a>text</a>',rich:true,enabled:true,publish_at_ms:expect.any(Number)}))
+  cleanup()
+})
+
+test('publishes a guide for only the selected client',async()=>{
+  apiMock.clientDownloads.mockResolvedValue({clients:[{id:'mac',name:'Surge',platform:'macOS',subscription_format:'surge',enabled:true}]})
+  render(<GuidesPage locale="zh-CN" fail={vi.fn()}/>)
+  fireEvent.click(await screen.findByText('编辑教程'))
+  fireEvent.input(screen.getByRole('textbox',{name:'内容'}),{target:{innerHTML:'<h2>macOS</h2><blockquote>Note</blockquote><pre>example</pre><b>macOS</b>'}})
+  fireEvent.click(screen.getByText('发布教程'))
+  await waitFor(()=>expect(apiMock.saveGuide).toHaveBeenCalledWith('mac','<h2>macOS</h2><blockquote>Note</blockquote><pre>example</pre><b>macOS</b>',true))
+  cleanup()
+})
+
+test('v2rayN tutorial copies the V2Ray subscription',async()=>{
+  const writeText=vi.fn(async()=>undefined)
+  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}})
+  apiMock.portal.mockResolvedValue({user:{status:'ACTIVE'},traffic:{},clients:[{id:'v',name:'v2rayN',platform:'Windows',subscription_format:'v2ray',url:'https://github.com/2dust/v2rayN/releases/latest'}],announcements:[]})
+  apiMock.portalSubscriptions.mockResolvedValue({current:{id:'x',created_at_ms:1,urls:{v2ray:'/sample?format=v2ray'}}})
+  render(<PortalPage locale="zh-CN" fail={vi.fn()}/>)
+  fireEvent.click(await screen.findByText('使用教程'))
+  expect(screen.getByText(/v2rayN.exe/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('dialog',{hidden:true}).querySelector('button.primary')!)
+  await waitFor(()=>expect(writeText).toHaveBeenCalledWith(location.origin+'/sample?format=v2ray'))
+  cleanup()
 })

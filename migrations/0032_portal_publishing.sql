@@ -1,0 +1,4 @@
+ALTER TABLE announcements ADD COLUMN publish_at_ms INTEGER;
+ALTER TABLE announcements ADD COLUMN rich INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE client_downloads ADD COLUMN guide TEXT NOT NULL DEFAULT '';
+ALTER TABLE client_downloads ADD COLUMN guide_enabled INTEGER NOT NULL DEFAULT 0;

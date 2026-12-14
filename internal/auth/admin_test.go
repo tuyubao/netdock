@@ -146,6 +146,25 @@ func TestSessionLifecycle(t *testing.T) {
 	if token == "" || csrf == "" {
 		t.Fatal("the session returned an empty token")
 	}
+	if _, err := db.Exec("UPDATE user_sessions SET last_seen_at_ms=1 WHERE id=?", session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(context.Background(), token); err != nil {
+		t.Fatal(err)
+	}
+	var seen int64
+	if err := db.QueryRow("SELECT last_seen_at_ms FROM user_sessions WHERE id=?", session.ID).Scan(&seen); err != nil || seen <= 1 {
+		t.Fatalf("stale activity timestamp: %v %d", err, seen)
+	}
+	if _, err := db.Exec("CREATE TRIGGER reject_touch BEFORE UPDATE OF last_seen_at_ms ON user_sessions BEGIN SELECT RAISE(ABORT,'unexpected write'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(context.Background(), token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("DROP TRIGGER reject_touch"); err != nil {
+		t.Fatal(err)
+	}
 	sum := sha256.Sum256([]byte(token))
 	var stored string
 	if err := db.QueryRow(`SELECT token_hash FROM user_sessions WHERE id = ?`, session.ID).Scan(&stored); err != nil {

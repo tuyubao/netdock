@@ -101,7 +101,8 @@ type RouterConfig struct {
 	SubscriptionTokenLimiter *subscription.RateLimiter
 	// ControlMode marks the v1 API as a bounded compatibility layer for the
 	// in-place migrated node.
-	ControlMode bool
+	ControlMode      bool
+	ManagementNodeID string
 	// AllowInsecureCookies permits a non-Secure session cookie. It exists
 	// only for local development and automated tests; production
 	// composition must leave it false.
@@ -257,6 +258,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	protected.GET("/client-downloads", s.listClientDownloads)
 	protected.POST("/client-downloads", s.createClientDownload)
 	protected.PATCH("/client-downloads/:id", s.updateClientDownload)
+	protected.PUT("/client-downloads/:id/guide", s.updateClientGuide)
 	protected.DELETE("/client-downloads/:id", s.deleteClientDownload)
 	protected.POST("/users", s.createUser)
 	protected.POST("/users/:id/suspend", s.suspendUser)

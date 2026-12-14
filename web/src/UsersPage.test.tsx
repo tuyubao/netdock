@@ -5,7 +5,7 @@ import { UsersPage } from './PhasePages'
 
 const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done }); return { promise, resolve } }
 const { apiMock } = vi.hoisted(() => ({ apiMock: {
-  users: vi.fn(), inbounds: vi.fn(), policies: vi.fn(),
+  createUser: vi.fn(), users: vi.fn(), inbounds: vi.fn(), policies: vi.fn(),
   updateUserAccount: vi.fn(), updatePolicy: vi.fn(), replaceUserInbounds: vi.fn(),
   subscriptions: vi.fn(), subscriptionURL: vi.fn(), revokeSubscription: vi.fn(),
 } }))
@@ -58,9 +58,31 @@ describe('UsersPage progressive loading', () => {
     expect(screen.queryByLabelText('凭据')).toBeNull()
   })
 
+  test('keeps the one-time password when an additional binding fails after quota setup', async () => {
+    apiMock.users.mockResolvedValue({users:[],runtime_available:true})
+    apiMock.policies.mockResolvedValue({policies:[]})
+    apiMock.inbounds.mockResolvedValue({inbounds:['first','second'].map(id=>({id,tag:id,protocol:'VLESS',enabled:true}))})
+    apiMock.createUser.mockResolvedValue({user_id:'new',temporary_password:'temporary-test-value'})
+    apiMock.updatePolicy.mockResolvedValue({})
+    apiMock.replaceUserInbounds.mockRejectedValueOnce(new Error('failed'))
+    render(<UsersPage locale="zh-CN" node="node-1" role="OWNER" fail={vi.fn()}/>)
+    await vi.waitFor(()=>expect((screen.getByRole('button',{name:/添加用户/}) as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(screen.getByRole('button',{name:/添加用户/}))
+    for(const label of ['显示名称','登录用户名']) fireEvent.change(screen.getByLabelText(label),{target:{value:'alex'}})
+    fireEvent.click(screen.getByRole('checkbox',{name:/second/}))
+    fireEvent.change(screen.getByLabelText(/流量额度/),{target:{value:'2'}})
+    fireEvent.click(screen.getByRole('checkbox',{name:/自动暂停/}))
+    fireEvent.click(screen.getByRole('button',{name:'创建用户'}))
+    expect(await screen.findByText(/核实其他入站/)).toBeTruthy()
+    expect(screen.getByText('temporary-test-value')).toBeTruthy()
+    expect(apiMock.updatePolicy).toHaveBeenCalledWith('new',{traffic_limit_bytes:2147483648,quota_action:'SUSPEND'})
+    expect(apiMock.replaceUserInbounds).toHaveBeenCalledWith('new','node-1',['first','second'])
+    expect(apiMock.createUser).toHaveBeenCalledTimes(1)
+  })
+
   test('edits a user with declarative multiple inbound bindings and waits for sync', async () => {
     const current = {
-      id: 'owner-1', username: 'admin', display_name: 'admin', role: 'OWNER', login_enabled: true,
+      expires_at_ms: 1912345678123, id: 'owner-1', username: 'admin', display_name: 'admin', role: 'OWNER', login_enabled: true,
       status: 'ACTIVE', expiry_action: 'NONE', quota_action: 'NONE', credentials: [{
         id: 'cred-1', inbound_id: 'inbound-1', protocol: 'TROJAN', runtime_key: 'nd:1', desired_present: true, assigned: true,
         sync_state: 'IN_SYNC', credential_verified: 'UNKNOWN', generation: 1,
@@ -97,6 +119,7 @@ describe('UsersPage progressive loading', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
 
     await vi.waitFor(() => expect(apiMock.replaceUserInbounds).toHaveBeenCalledWith('owner-1', 'node-1', ['inbound-2']))
+    expect(apiMock.updatePolicy).toHaveBeenCalledWith("owner-1", expect.objectContaining({expires_at_ms:1912345678123}))
     await vi.waitFor(() => expect(screen.queryByRole('heading', { name: '编辑用户' })).toBeNull())
     expect(apiMock.users).toHaveBeenCalledTimes(4)
   })

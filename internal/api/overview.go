@@ -87,9 +87,10 @@ func (s *server) overview(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	response := overviewResponse{SinceMs: since, UntilMs: until, Nodes: []overviewNode{}, Users: []overviewUser{}}
-	if status, err := s.cfg.System.Status(ctx); err == nil && status != nil {
-		response.Management = status.Host
-	}
+	// Sample only the host metrics shown here. Overlap the sampling interval
+	// with SQL work, and allow the sampler to exit if a query fails early.
+	host := make(chan operations.HostState, 1)
+	go func() { host <- operations.ObserveHost(ctx) }()
 	nodes, err := s.cfg.ControlNodes.List(ctx)
 	if err != nil {
 		mapError(c, err)
@@ -97,27 +98,37 @@ func (s *server) overview(c *gin.Context) {
 	}
 	inboundByNode := map[string]int{}
 	protocolsByNode := map[string]map[string]bool{}
-	inboundProtocol := map[string]string{}
-	rows, err := s.cfg.DB.QueryContext(ctx, `SELECT id,node_id,UPPER(protocol) FROM inbounds WHERE enabled=1 ORDER BY node_id,protocol`)
+	nodeByInbound := map[string]string{}
+	rows, err := s.cfg.DB.QueryContext(ctx, `SELECT id,node_id,UPPER(protocol),enabled FROM inbounds`)
 	if err != nil {
 		mapError(c, err)
 		return
 	}
 	for rows.Next() {
 		var id, nodeID, protocol string
-		if err := rows.Scan(&id, &nodeID, &protocol); err != nil {
+		var enabled int
+		if err := rows.Scan(&id, &nodeID, &protocol, &enabled); err != nil {
 			rows.Close()
 			mapError(c, err)
 			return
 		}
+		// User node counts include disabled inbounds. Infrastructure totals only include enabled ones.
+		nodeByInbound[id] = nodeID
+		if enabled != 1 {
+			continue
+		}
+		response.Summary.Inbounds++
 		inboundByNode[nodeID]++
 		if protocolsByNode[nodeID] == nil {
 			protocolsByNode[nodeID] = map[string]bool{}
 		}
 		protocolsByNode[nodeID][protocol] = true
-		inboundProtocol[id] = protocol
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		mapError(c, err)
+		return
+	}
 	currentSince := until - 60000
 	nodeRates := map[string][2]uint64{}
 	rows, err = s.cfg.DB.QueryContext(ctx, `SELECT node_id, COALESCE(SUM(CASE WHEN direction='UPLINK' THEN delta_bytes ELSE 0 END),0), COALESCE(SUM(CASE WHEN direction='DOWNLINK' THEN delta_bytes ELSE 0 END),0) FROM usage_ledger WHERE observed_at_ms>=? AND observed_at_ms<? GROUP BY node_id`, currentSince, until)
@@ -136,10 +147,12 @@ func (s *server) overview(c *gin.Context) {
 		nodeRates[id] = [2]uint64{up / 60, down / 60}
 	}
 	rows.Close()
+	// Telemetry is optional. Keep the overview available if sampling fails.
+	hosts, _ := s.cfg.ControlNodes.ListTelemetry(ctx)
 	for _, node := range nodes {
 		protocols := keys(protocolsByNode[node.ID])
 		rate := nodeRates[node.ID]
-		telemetry, _ := s.cfg.ControlNodes.Telemetry(ctx, node.ID)
+		telemetry := hosts[node.ID]
 		if telemetry != nil && time.Now().UnixMilli()-telemetry.ObservedAtMs > 90000 {
 			telemetry = nil
 		}
@@ -194,7 +207,6 @@ func (s *server) overview(c *gin.Context) {
 		userUsage[id] = usage
 	}
 	rows.Close()
-	response.Summary.Inbounds = len(inboundProtocol)
 	for _, u := range users {
 		// Account-only OWNER/ADMIN rows are not proxy users and must not inflate
 		// the customer totals. They appear only after receiving a credential.
@@ -205,8 +217,7 @@ func (s *server) overview(c *gin.Context) {
 		protos := map[string]bool{}
 		for _, cred := range u.Credentials {
 			protos[strings.ToUpper(string(cred.Protocol))] = true
-			var nodeID string
-			if err := s.cfg.DB.QueryRowContext(ctx, `SELECT node_id FROM inbounds WHERE id=?`, cred.InboundID).Scan(&nodeID); err == nil {
+			if nodeID, ok := nodeByInbound[cred.InboundID]; ok {
 				nodeset[nodeID] = true
 			}
 		}
@@ -217,6 +228,7 @@ func (s *server) overview(c *gin.Context) {
 		}
 		response.Summary.TrafficBytes += usage[2]
 	}
+	response.Management = <-host
 	c.JSON(http.StatusOK, response)
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -101,18 +102,14 @@ func (s *server) nodeStatus(c *gin.Context) {
 		return
 	}
 	latest, _ := s.cfg.DeploymentQuery.Latest(c.Request.Context(), nodeID)
-	openGaps := 0
-	gaps, err := s.cfg.Traffic.ListGaps(c.Request.Context(), nodeID, 100)
-	if err == nil {
-		for _, gap := range gaps {
-			if gap.EndedAtMs == nil {
-				openGaps++
-			}
-		}
+	openGaps, recent, err := s.cfg.Traffic.GapCounts(c.Request.Context(), nodeID, time.Now().Add(-24*time.Hour).UnixMilli())
+	if err != nil {
+		mapError(c, err)
+		return
 	}
 	response := gin.H{
 		"node":    toControlNodeDTO(*node),
-		"traffic": gin.H{"open_gaps": openGaps},
+		"traffic": gin.H{"open_gaps": openGaps, "recent_gaps": recent},
 		"runtime": gin.H{"known": false},
 	}
 	if command, commandErr := s.cfg.Commands.LatestSuccessful(c.Request.Context(), nodeID, agentproto.CommandObserveStatus); commandErr != nil {

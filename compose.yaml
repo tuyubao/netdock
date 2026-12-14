@@ -1,24 +1,91 @@
 name: netdock
 
+x-common: &common
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options: {max-size: 8m, max-file: "3"}
+
 services:
-  netdock:
-    build:
-      context: .
-      target: backend
-    image: netdock:local
-    restart: unless-stopped
+  # Build once. Prepare only the public site and the leaf certificate pair.
+  prepare:
+    <<: *common
+    image: netdock:release
+    build: {context: ., target: backend}
+    entrypoint: ["/bin/sh", "/deploy/prepare.sh"]
+    network_mode: none
+    mem_limit: 48m
     volumes:
-      - ./data:/var/lib/netdock
-      - ./config.docker.json:/etc/netdock/config.json:ro
-    ports:
-      - "127.0.0.1:8080:8088"
-      - "9443:9443"
+      - ${NETDOCK_CONFIG:-./config.docker.json}:/input.json:ro
+      - ./deploy/docker:/deploy:ro
+      - caddy-data:/data:ro
+      - site:/site
+      - leaf:/leaf
     healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health/live"]
-      interval: 5s
+      test: ["CMD", "test", "-s", "/site/Caddyfile"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  gateway:
+    <<: *common
+    image: caddy:2.11.9-alpine
+    network_mode: host
+    mem_limit: 96m
+    environment: {GOMEMLIMIT: 56MiB, GOMAXPROCS: "2"}
+    depends_on:
+      prepare: {condition: service_healthy}
+    command: ["caddy", "run", "--config", "/site/Caddyfile", "--adapter", "caddyfile"]
+    volumes:
+      - site:/site:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  netdock:
+    <<: *common
+    image: netdock:release
+    pull_policy: never
+    network_mode: host
+    mem_limit: 320m
+    environment: {GOMEMLIMIT: 192MiB, GOMAXPROCS: "2", NETDOCK_PUBLIC_TLS: "1"}
+    depends_on:
+      gateway: {condition: service_started}
+    volumes:
+      - ${NETDOCK_STATE:-/var/lib/netdock-compose}/control:/var/lib/netdock
+      - ${NETDOCK_CONFIG:-./config.docker.json}:/etc/netdock/config.json:ro
+      - leaf:/leaf:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
+      interval: 10s
       timeout: 3s
-      retries: 12
-      start_period: 10s
-    security_opt:
-      - no-new-privileges:true
+      start_period: 90s
+      retries: 6
     stop_grace_period: 20s
+
+  # Existing local node or an explicitly provisioned Agent. No management API port published.
+  agent:
+    <<: *common
+    profiles: [local-node]
+    image: netdock:release
+    pull_policy: never
+    init: true
+    user: "10001:10001"
+    entrypoint: ["/usr/local/bin/netdock", "agent", "run", "--config", "/etc/netdock-agent/config.json"]
+    mem_limit: 224m
+    environment: {NETDOCK_MANAGE_CHILD: "1", GOMEMLIMIT: 80MiB, GOMAXPROCS: "2"}
+    depends_on:
+      netdock: {condition: service_healthy}
+    ports:
+      - "${NETDOCK_INBOUND_PORT:-8443}:${NETDOCK_INBOUND_PORT:-8443}"
+    volumes:
+      - ${NETDOCK_STATE:-/var/lib/netdock-compose}/agent:/var/lib/netdock-agent
+      - ${NETDOCK_STATE:-/var/lib/netdock-compose}/agent.json:/etc/netdock-agent/config.json:ro
+      - ${NETDOCK_STATE:-/var/lib/netdock-compose}/xray:/usr/local/bin/xray:ro
+      - leaf:/var/lib/netdock-agent/tls:ro
+    stop_grace_period: 20s
+volumes:
+  caddy-data:
+  caddy-config:
+  site:
+  leaf:

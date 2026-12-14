@@ -232,6 +232,28 @@ func (s *NodeService) Telemetry(ctx context.Context, nodeID string) (*agentproto
 	return &out, nil
 }
 
+// ListTelemetry skips malformed snapshots so one agent cannot hide other nodes' data.
+func (s *NodeService) ListTelemetry(ctx context.Context) (map[string]*agentproto.HostSnapshot, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id,host_telemetry_json FROM agent_state WHERE host_telemetry_json IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]*agentproto.HostSnapshot)
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var host agentproto.HostSnapshot
+		if json.Unmarshal(raw, &host) == nil {
+			result[id] = &host
+		}
+	}
+	return result, rows.Err()
+}
+
 // MarkOffline transitions online nodes without a recent heartbeat.
 func (s *NodeService) MarkOffline(ctx context.Context, threshold time.Duration) (int64, error) {
 	const op = "control.NodeService.MarkOffline"

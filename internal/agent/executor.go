@@ -19,6 +19,7 @@ import (
 	"netdock/internal/health"
 	"netdock/internal/inbound"
 	"netdock/internal/process"
+	"netdock/internal/traffic"
 )
 
 // PathValidator validates a localized candidate with the pinned binary.
@@ -128,6 +129,10 @@ func NewProductionExecutor(store *Store, dataDir, tlsDir, xrayBinaryPath, nodeID
 	if err != nil {
 		return nil, nil, err
 	}
+	return newExecutor(store, dataDir, tlsDir, xrayBinaryPath, nodeID, controller, identity)
+}
+
+func newExecutor(store *Store, dataDir, tlsDir, xrayBinaryPath, nodeID string, controller core.ProcessController, identity traffic.ProcessIdentityProbe) (*LocalExecutor, *TrafficSampler, error) {
 	version, err := process.NewBinaryVersionProbe(process.VersionProbeConfig{BinaryPath: xrayBinaryPath})
 	if err != nil {
 		return nil, nil, err

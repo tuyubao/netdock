@@ -135,13 +135,14 @@ func (m *SessionManager) Authenticate(ctx context.Context, token string) (*Sessi
 		session Session
 		revoked sql.NullInt64
 		current int64
+		seen    sql.NullInt64
 	)
 	err := m.db.QueryRowContext(ctx, `
-		SELECT id, user_id, token_hash, csrf_hash, expires_at_ms, revoked_at_ms,
+		SELECT id, user_id, token_hash, csrf_hash, expires_at_ms, revoked_at_ms, last_seen_at_ms,
 		       `+dbNow+`
 		FROM user_sessions WHERE token_hash = ?`, hashToken(token)).Scan(
 		&session.ID, &session.AdminID, &session.TokenHash, &session.CSRFHash,
-		&session.ExpiresAtMs, &revoked, &current)
+		&session.ExpiresAtMs, &revoked, &seen, &current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrSessionInvalid
 	}
@@ -151,8 +152,14 @@ func (m *SessionManager) Authenticate(ctx context.Context, token string) (*Sessi
 	if revoked.Valid || session.ExpiresAtMs <= current {
 		return nil, ErrSessionInvalid
 	}
+	// Authentication always checks expiry and revocation. Only the activity
+	// timestamp is sampled, so concurrent page reads need no writer lock.
+	if seen.Valid && current-seen.Int64 < 60000 {
+		return &session, nil
+	}
 	if _, err := m.db.ExecContext(ctx, `
-		UPDATE user_sessions SET last_seen_at_ms = `+dbNow+` WHERE id = ?`, session.ID); err != nil {
+        UPDATE user_sessions SET last_seen_at_ms = `+dbNow+`
+        WHERE id = ? AND (last_seen_at_ms IS NULL OR last_seen_at_ms <= ?)`, session.ID, current-60000); err != nil {
 		return nil, core.NewErrorf(core.ErrUnavailable, op, "refresh session: %v", err)
 	}
 	return &session, nil

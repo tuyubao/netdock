@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OverviewPage } from './PhasePages'
 
 const { overview } = vi.hoisted(() => ({ overview: vi.fn() }))
-vi.mock('./api', () => ({ api: { overview }, invalidateReadCache: vi.fn() }))
+vi.mock('./api', () => ({ api: { overview, trafficSeries: vi.fn(async () => ({points: [], integrity: "COMPLETE"})) }, invalidateReadCache: vi.fn() }))
 
 describe('OverviewPage', () => {
+  afterEach(cleanup)
   beforeEach(() => overview.mockResolvedValue({
     since_ms: 0, until_ms: 1,
     summary: { nodes_online: 1, nodes_total: 2, active_users: 1, inbounds: 2, traffic_bytes: 3000 },
@@ -24,5 +25,18 @@ describe('OverviewPage', () => {
     expect(container.querySelectorAll('.overview-section')).toHaveLength(3)
     expect(container.querySelectorAll('.overview-metrics > .resource-grid')).toHaveLength(2)
     expect(screen.queryByText('管理节点资源')).toBeNull()
+  })
+
+  it('filters the existing snapshot and opens health for the plotted node', async () => {
+    const navigate = vi.fn()
+    render(<OverviewPage locale="zh-CN" fail={vi.fn()} navigate={navigate} />)
+    fireEvent.click(await screen.findByRole('button', { name: /检查服务/ }))
+    expect(navigate).toHaveBeenCalledWith('health', 'n1')
+    fireEvent.click(screen.getByRole('button', { name: '仅离线' }))
+    expect(screen.queryByText('edge-1')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '需关注' }))
+    expect(screen.queryByText('alice')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '需关注' }))
+    expect(screen.getByText('alice')).toBeTruthy()
   })
 })

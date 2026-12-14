@@ -1,0 +1,42 @@
+{
+	admin off
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+http://DOMAIN {
+	redir https://DOMAIN{uri} permanent
+}
+
+https://DOMAIN {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+		}
+	}
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		X-Frame-Options DENY
+		Strict-Transport-Security "max-age=31536000"
+	}
+	@backend path /api/* /health/* /s/*
+	handle @backend {
+		encode /api/v1/subscription-config gzip
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle /assets/* {
+		root * /site/html
+		header Cache-Control "public, max-age=31536000, immutable"
+		encode gzip
+		file_server
+	}
+	handle {
+		root * /site/html
+		header Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+}

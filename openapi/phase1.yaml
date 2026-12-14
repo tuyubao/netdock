@@ -1883,10 +1883,22 @@ paths:
       responses: { "204": { description: Archived } }
   /api/v1/announcements:
     get: { summary: List announcements, responses: { "200": { description: OK } } }
-    post: { summary: Publish an announcement, responses: { "201": { description: Created } } }
+    post:
+      summary: Create a draft, scheduled or immediate announcement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnnouncementInput' }
+      responses: { "201": { description: Created } }
   /api/v1/announcements/{id}:
     patch:
       summary: Update an announcement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnnouncementInput' }
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses: { "204": { description: Updated } }
     delete:
@@ -1896,6 +1908,21 @@ paths:
   /api/v1/client-downloads:
     get: { summary: List client download links, responses: { "200": { description: OK } } }
     post: { summary: Add a client download link, responses: { "201": { description: Created } } }
+  /api/v1/client-downloads/{id}/guide:
+    put:
+      summary: Save a client guide (disabled guides are hidden from users)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [guide, enabled]
+              properties:
+                guide: { type: string, description: Rich text HTML up to 65536 bytes }
+                enabled: { type: boolean }
+      responses: { "204": { description: Updated } }
   /api/v1/client-downloads/{id}:
     patch:
       summary: Update a client download link
@@ -1954,6 +1981,15 @@ components:
       in: header
       name: X-CSRF-Token
   schemas:
+    AnnouncementInput:
+      type: object
+      required: [title, body, enabled]
+      properties:
+        title: { type: string }
+        body: { type: string, description: Text or HTML up to 65536 bytes. Sanitize before rendering. }
+        rich: { type: boolean, default: false }
+        enabled: { type: boolean, description: Disabled announcements remain private. }
+        publish_at_ms: { type: integer, format: int64, nullable: true, description: Unix milliseconds. Omit to publish immediately when enabled. }
     Error:
       type: object
       properties:

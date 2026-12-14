@@ -54,7 +54,7 @@ func (s *server) listControlNodes(c *gin.Context) {
 	for _, node := range nodes {
 		out = append(out, toControlNodeDTO(node))
 	}
-	c.JSON(http.StatusOK, gin.H{"control_mode": s.cfg.ControlMode, "nodes": out})
+	c.JSON(http.StatusOK, gin.H{"control_mode": s.cfg.ControlMode, "management_node_id": s.cfg.ManagementNodeID, "nodes": out})
 }
 
 type controlNodeCreateRequest struct {

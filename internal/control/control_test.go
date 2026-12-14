@@ -282,6 +282,10 @@ func TestHeartbeatPersistsHostTelemetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hosts, err := f.nodes.ListTelemetry(context.Background())
+	if err != nil || hosts[f.nodeID] == nil || hosts[f.nodeID].NetworkDownBps != 60 {
+		t.Fatalf("unexpected telemetry list: %#v err=%v", hosts, err)
+	}
 	if got == nil || got.CPUUsagePercent != 12.5 || got.NetworkDownBps != 60 {
 		t.Fatalf("unexpected telemetry: %#v", got)
 	}

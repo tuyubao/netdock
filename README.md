@@ -36,7 +36,7 @@ NetDock Control ── SQLite
   │
   │ mTLS / 长轮询
   ▼
-NetDock Agent ── Xray API / systemd / 节点配置
+NetDock Agent ── Xray 子进程 / 节点配置
 ```
 
 安全边界：
@@ -79,14 +79,13 @@ netdock/
 
 ## 环境要求
 
+公网部署请参阅 [Docker Compose 部署](#docker-compose-部署)。下面为本地源码开发环境。
+
 - Ubuntu 24.04 LTS（推荐）
 - Go `1.22.10` 或兼容版本
 - Node.js 18+ 和 npm
 - GCC / CGO（`go-sqlite3` 构建需要）
 - Xray-core；当前部署需加载 NetDock 生成的运行配置
-- systemd、nftables、polkit
-- Nginx、Caddy 或其他支持 HTTPS 的反向代理
-- 有效域名和 TLS 证书
 
 ## 本地开发
 
@@ -134,332 +133,65 @@ make check
 bash deploy/scripts/security-test.sh --static
 ```
 
-## 单节点部署
-
-以下步骤展示 Ubuntu 上的基本部署流程。更严格的权限说明请阅读 [Ubuntu 24.04 运维文档](docs/operations/ubuntu-24.04.md)。
-
-### 1. 创建系统用户和目录
-
-```bash
-sudo useradd --system --home /var/lib/netdock --shell /usr/sbin/nologin netdock
-sudo install -d -m 0700 -o netdock -g netdock \
-  /var/lib/netdock \
-  /var/lib/netdock/keys \
-  /var/lib/netdock/tls \
-  /etc/netdock
-```
-
-### 2. 构建并安装
-
-```bash
-make build
-cd web && npm ci && npm run build && cd ..
-
-sudo install -m 0755 bin/netdock /usr/local/bin/netdock
-sudo install -d -m 0755 /var/www/netdock
-sudo rsync -a --delete web/dist/ /var/www/netdock/
-```
-
-### 3. 创建主密钥
-
-主密钥必须是恰好 32 字节的普通文件，并由 `netdock` 用户以 `0600` 权限持有：
-
-```bash
-sudo openssl rand 32 -out /var/lib/netdock/keys/master.1.key
-sudo chown netdock:netdock /var/lib/netdock/keys/master.1.key
-sudo chmod 0600 /var/lib/netdock/keys/master.1.key
-```
-
-主密钥和数据库必须一起备份。丢失主密钥后，加密凭据无法恢复。
-
-### 4. 创建配置
-
-`/etc/netdock/config.json`：
-
-```json
-{
-  "data_dir": "/var/lib/netdock",
-  "session_secret": "替换为至少32字节的随机字符串",
-  "http_listen": "127.0.0.1:8080",
-  "xray_api_endpoint": "127.0.0.1:10085",
-  "xray_binary_path": "/usr/local/bin/xray",
-  "keys_dir": "/var/lib/netdock/keys",
-  "tls_dir": "/var/lib/netdock/tls",
-  "public_base_url": "https://panel.example.com",
-  "mode": "standalone"
-}
-```
-
-```bash
-sudo chown netdock:netdock /etc/netdock/config.json
-sudo chmod 0600 /etc/netdock/config.json
-```
-
-`session_secret` 不得提交到 Git；推荐使用密码管理器或安全随机源生成。
-
-### 5. 创建首个管理员
-
-交互式终端会隐藏密码输入：
-
-```bash
-sudo -u netdock /usr/local/bin/netdock admin create \
-  --username admin \
-  --config /etc/netdock/config.json
-```
-
-也可以从受保护的标准输入读取密码，但不要通过命令行参数或环境变量传递密码。
-
-### 6. 安装系统安全组件
-
-部署目录提供以下文件：
-
-- `deploy/systemd/netdock.service`
-- `deploy/systemd/xray.service.d/10-netdock.conf`
-- `deploy/nftables/netdock-api.nft`
-- `deploy/polkit/50-netdock-xray.rules`
-- `deploy/scripts/xray-preflight.sh`
-
-先按 [Ubuntu 24.04 运维文档](docs/operations/ubuntu-24.04.md) 将上述文件安装到对应的系统路径，确认上游 `xray.service` 使用
-`/var/lib/netdock/config/runtime/current.json`，并将 nftables 片段持久化到主机防火墙配置。完成主机级验证后执行：
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now nftables
-sudo systemctl enable --now netdock
-sudo systemctl enable --now xray
-sudo bash deploy/scripts/install-check.sh
-```
-
-首次启动前必须已有可供 Xray 加载的运行配置；如果尚未生成，请先启动 NetDock 并在控制台发布一版配置，再启动 Xray。不要在生产主机上未经验证地覆盖现有 nftables 规则。
-
-不要直接把 `127.0.0.1:8080` 暴露到公网。
-
-### 7. 配置反向代理
-
-下面是简化的 Nginx 示例：
-
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name panel.example.com;
-
-    root /var/www/netdock;
-    index index.html;
-
-    location /api/ {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-    }
-
-    location ~ ^/(health|s)/ {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-    }
-
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-}
-```
-
-请补充真实证书配置，并根据需要配置 HSTS、访问日志和请求大小限制。
-
-### 8. 验证服务
-
-```bash
-curl http://127.0.0.1:8080/health/live
-curl http://127.0.0.1:8080/health/ready
-sudo systemctl status netdock xray
-```
-
-- `/health/live`：管理进程是否存活。
-- `/health/ready`：Xray、工作线程和依赖是否已就绪。
-
-## Control / Agent 多节点部署
-
-Control 配置示例：
-
-```json
-{
-  "data_dir": "/var/lib/netdock",
-  "session_secret": "替换为至少32字节的随机字符串",
-  "http_listen": "127.0.0.1:8080",
-  "keys_dir": "/var/lib/netdock/keys",
-  "tls_dir": "/var/lib/netdock/tls",
-  "mode": "control",
-  "agent_listen": "0.0.0.0:9443",
-  "agent_tls_cert_file": "/etc/netdock/agent-server.crt",
-  "agent_tls_key_file": "/etc/netdock/agent-server.key",
-  "public_base_url": "https://panel.example.com"
-}
-```
-
-启动 Control：
-
-```bash
-netdock control --config /etc/netdock/control.json
-```
-
-在控制台创建节点并生成一次性 enrollment token，然后在节点上配置 Agent：
-
-```json
-{
-  "data_dir": "/var/lib/netdock-agent",
-  "node_id": "节点ID",
-  "control_url": "https://control.example.com:9443",
-  "control_ca_file": "/etc/netdock-agent/control-ca.pem",
-  "enrollment_token_file": "/etc/netdock-agent/enroll.token",
-  "cert_file": "/var/lib/netdock-agent/identity/agent.crt",
-  "key_file": "/var/lib/netdock-agent/identity/agent.key",
-  "tls_dir": "/etc/netdock-agent/tls",
-  "xray_binary_path": "/usr/local/bin/xray",
-  "agent_version": "0.1.0",
-  "cache_max_batches": 10000,
-  "poll_wait": "25s",
-  "traffic_interval": "5s"
-}
-```
-
-```bash
-netdock agent enroll --config /etc/netdock-agent/config.json
-netdock agent run --config /etc/netdock-agent/config.json
-```
-
-生产环境应为 Control 和 Agent 分别创建受限的 systemd unit。完整流程参见 [多节点运维手册](docs/operations/multinode.md)。
-
 ## Docker Compose 部署
 
-Compose 部署运行 **Control 模式**：Web 控制台和 Control 在容器中运行，Xray 节点通过宿主机上的 Agent 接入。项目不会把 Docker Socket 挂进容器，也不需要 `privileged`。Standalone 模式依赖 systemd 对 Xray 进行受控重启，因此不伪装成普通容器部署。
+### 首次安装
 
-### 1. 修改配置文件
+适用于公网 Linux VPS。将域名 A 记录指向本机。如果配置了 AAAA 记录，确保 IPv6 也能到达本机。开放 TCP 80、443；接入 Agent 时还需 TCP 9443。本机节点默认发布 TCP 8443。不要将内部管理端口 8080、10085 暴露到公网。
 
-编辑仓库根目录的 [`config.docker.json`](config.docker.json)，至少把 `public_base_url` 改为真实的 HTTPS 地址。首次启动会从该地址自动提取域名并生成 Agent 服务端证书；例如 `https://control.example.com` 会生成包含 `control.example.com` SAN 的证书。
+编辑 [config.docker.json](config.docker.json) 的 `public_base_url`，例如 `https://panel.example.com`。只填写一个实际域名，不带端口、路径或通配符。保留 `session_secret` 的 `__AUTO__`。下列命令均在仓库根目录运行。
 
-`session_secret` 保持为 `__AUTO__` 时会自动生成并持久化，也可以直接填写至少 32 字节的随机值。`8080` 只绑定宿主机 `127.0.0.1`，应由宿主机 Nginx/Caddy 提供公网 HTTPS；`9443` 是 Agent mTLS 通道，需要在防火墙中仅允许节点来源访问。
-
-### 2. 构建并启动
+**全新 Debian / Ubuntu 主机**可执行以下命令，脚本检查并按需安装 Docker Engine 和 Compose，随后构建并启动服务。它不会在宿主机安装 Web 服务器、证书续期服务、Go 或 Node.js。
 
 ```bash
-docker compose build
-docker compose up -d
+sudo ./deploy/docker/install.sh
+```
+
+**已有 Docker 和 Compose v2 的主机**也可直接执行以下命令。所有服务使用同一个 [compose.yaml](compose.yaml)。
+
+```bash
+docker compose build prepare
+docker compose up -d --no-build --wait --wait-timeout 240
 docker compose ps
-curl http://127.0.0.1:8080/health/live
 ```
 
-首次启动会在当前目录的 `data/` 中生成数据库、主密钥、Session Secret 和 Agent 服务端证书。证书根据 `config.docker.json` 的 `public_base_url` 自动生成。生产环境应使用受信任证书；地址变更后，删除 `data/control-tls/` 并重新启动即可按新域名生成。
+构建时前后端串行执行。小内存 VPS 可在同架构的构建机生成 `netdock:release`，使用 `docker save` 和 `docker load` 传到 VPS，直接执行上述第二条命令。已有旧版 Compose 数据的用户请先备份并迁移原有的数据库、密钥和会话文件；新目录不会自动导入旧版的 `./data`。
 
-### 3. 创建管理员
+首次创建管理员时交互输入密码。控制台没有默认密码。
 
 ```bash
-docker compose exec netdock netdock admin create \
-  --username admin \
-  --config /var/lib/netdock/config.json
+docker compose exec -u netdock netdock netdock admin create --username admin --config /var/lib/netdock/config.json
 ```
 
-浏览器访问 `http://127.0.0.1:8080`。接入节点时，把 Control 证书或签发 CA 安装到 Agent 主机，并按照 [Control / Agent 多节点部署](#control--agent-多节点部署) 完成 enrollment。
+### 证书和主机资源
 
-### 4. 日志、升级和备份
+- `gateway` 使用 Caddy 提供 HTTPS、自动跳转、静态文件和反向代理，通过 Let's Encrypt 自动申请与续期。首次签发失败时检查 DNS、端口冲突和 `docker compose logs gateway prepare`。
+- `prepare` 根据配置生成站点，并定时校验证书及私钥后同步到受限卷。NetDock 和可选本机节点只能读取站点证书与私钥。ACME 账户留在 Caddy 的数据卷中。
+- `netdock` 等待证书就绪后启动，提供控制 API、SQLite 和 Agent mTLS。域名客户端在新 TLS 握手时读取已更新的证书。控制端和网关使用 Linux 主机网络，管理 API 只监听回环地址。
+- 概述页的 CPU、内存、网络和磁盘信息来自控制端所在主机。容器根文件系统的容量对应 Docker 数据目录所在分区。跨主机部署前端时，这些指标仍然表示控制端主机。
+
+### 可选的本机节点
+
+1. 在「节点」页面创建节点，打开「注册 Agent」，复制节点 ID。将它填入配置的 `management_node_id`。这只标记本机身份，不会随着节点排序改变。多节点未设置时，进入节点相关页面需要手动选择。
+2. 执行 `docker compose up -d --no-build --force-recreate prepare gateway netdock` 使配置生效。登录后为该节点生成一次性注册令牌。
+3. 执行 `sudo ./deploy/docker/local-node.sh`，按提示输入令牌。脚本支持 amd64 和 arm64，按固定版本下载 Xray 并校验 SHA-256。已注册的节点不会被覆盖。脚本为新项目写入 `COMPOSE_PROFILES=local-node`，已有其他 profile 时请将 `local-node` 一并加入。
+4. 在控制台为该节点添加入站并发布配置。首次发布前 Agent 可以等待配置。默认映射 TCP 8443，可在 `.env` 中设置 `NETDOCK_INBOUND_PORT` 并重建 agent。使用本站证书时填写 `panel.example.com.crt` 和 `panel.example.com.key`，将示例域名换成实际域名。其他端口须在 Compose 中显式映射。
+
+Agent 与 Xray 同处独立容器网络，Agent 负责核心进程的启动、监控和重启。容器没有挂载 Docker 管理套接字。远端 Agent 可单独接入，控制台证书不会分发给远端节点。
+
+### 运维与备份
 
 ```bash
-# 查看日志
-docker compose logs -f --tail=200
-
-# 重建并滚动启动
-docker compose build --pull
-docker compose up -d
-
-# 停止（保留数据）
-docker compose down
+docker compose ps
+docker compose logs -f --tail=100
+docker stats --no-stream
+docker compose stop
+docker compose start
 ```
 
-正式升级前应备份当前目录的 `data/`。`docker compose down` 不会删除该目录；只有手动删除 `data/` 才会移除数据库、主密钥、证书和业务数据。
+默认宿主机状态目录为 `/var/lib/netdock-compose`，可通过 `.env` 的 `NETDOCK_STATE` 修改。自定义配置文件使用 `NETDOCK_CONFIG` 指定。备份时先停止服务，复制整个状态目录、实际配置及 `.env`，并备份 `caddy-data`、`caddy-config`、`leaf` 命名卷，按私钥级别保护备份。避免执行 `docker compose down -v`。更新代码后重新构建 prepare，再运行 `docker compose up -d --no-build --wait`。修改域名时需重建 prepare、gateway 和 netdock，并更新 Agent 的控制地址、证书引用。
 
-## 数据与备份
-
-Control 主要持久化内容：
-
-```text
-/var/lib/netdock/
-├── netdock.db             # SQLite 权威数据库
-├── keys/master.*.key      # 版本化主密钥
-├── tls/                   # 受控 TLS 文件
-├── config/                # 运行配置与有效配置
-└── remote/                # 远程节点配置数据
-```
-
-Agent 主要持久化内容：
-
-```text
-/var/lib/netdock-agent/
-├── agent.db               # 命令状态与流量补传缓存
-├── agent.key              # Agent 本地数据密钥
-├── identity/              # mTLS 客户端证书和私钥
-└── config/                # 节点当前配置
-```
-
-备份前建议停止 Control，至少备份：
-
-- `netdock.db`
-- `keys/`
-- Control 的 Agent CA 相关状态
-- Control 和 Agent 配置
-- Agent `identity/`
-- Xray 入站 TLS 文件
-
-示例：
-
-```bash
-sudo systemctl stop netdock
-sudo tar -C / -czf /root/netdock-backup.tar.gz \
-  var/lib/netdock \
-  etc/netdock
-sudo systemctl start netdock
-```
-
-恢复步骤和一致性要求参见 [恢复文档](docs/operations/recovery.md)。
-
-## 升级
-
-常规升级：
-
-1. 备份数据库、主密钥和配置。
-2. 构建新的后端与前端。
-3. 停止 NetDock 服务。
-4. 替换二进制和静态文件。
-5. 启动服务；数据库迁移会自动执行。
-6. 检查 `/health/live`、`/health/ready` 和服务日志。
-
-从 Standalone 原地迁移到 Control / Agent：
-
-```bash
-netdock upgrade prepare \
-  --config /etc/netdock/control.json \
-  --token-out /root/netdock-enroll.token
-```
-
-该命令会保留节点 ID、用户、订阅、审计、配置和流量账本。详细步骤见 [多节点运维手册](docs/operations/multinode.md#5-原地升级)。
-
-## 常用运维命令
-
-```bash
-# 查看服务
-systemctl status netdock xray
-
-# 查看日志
-journalctl -u netdock -f
-
-# 检查健康
-curl http://127.0.0.1:8080/health/live
-curl http://127.0.0.1:8080/health/ready
-
-# 运行只读安装检查
-sudo bash deploy/scripts/install-check.sh
-
-# 运行仓库静态安全检查
-bash deploy/scripts/security-test.sh --static
-```
+参考 [旧版宿主机运维文档](docs/operations/legacy-host.md) 和 [控制台性能审查](docs/console-review.md)。
 
 ## API
 

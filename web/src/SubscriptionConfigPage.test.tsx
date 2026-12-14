@@ -44,6 +44,22 @@ describe('SubscriptionConfigPage', () => {
   })
   afterEach(cleanup)
 
+  test('keeps typed separators until list edits finish', async () => {
+    render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^策略组 / }))
+    const members = await screen.findByLabelText('策略组成员') as HTMLInputElement
+    fireEvent.change(members, { target: { value: 'DIRECT，' } })
+    expect(members.value).toBe('DIRECT，')
+    fireEvent.change(members, { target: { value: 'DIRECT，ALL_PROXIES' } })
+    fireEvent.blur(members)
+    expect(members.value).toBe('DIRECT, ALL_PROXIES')
+    expect(screen.queryByLabelText('Clash DNS 服务器')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'DNS' }))
+    const dns = screen.getByLabelText('Clash DNS 服务器') as HTMLTextAreaElement
+    fireEvent.change(dns, { target: { value: '1.1.1.1\n' } })
+    expect(dns.value).toBe('1.1.1.1\n')
+  })
+
   test('selects client cards, edits ordered clients and rules, and saves the current revision', async () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="OWNER" fail={vi.fn()} />)
     await screen.findByRole('heading', { name: '订阅配置' })
@@ -54,6 +70,8 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.queryByRole('button', { name: '选择 sing-box' })).toBeNull()
     expect(screen.queryByRole('button', { name: '选择 NetDock JSON' })).toBeNull()
     expect(screen.getByLabelText('Clash 运行模式')).toBeTruthy()
+    expect(screen.queryByLabelText('Clash DNS 服务器')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'DNS' }))
     expect(screen.getByLabelText('Clash DNS 服务器')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
 
@@ -161,6 +179,7 @@ describe('SubscriptionConfigPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     await screen.findByLabelText('Clash 配置源码')
     fireEvent.click(screen.getByRole('button', { name: '表单编辑' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^策略组 / }))
     fireEvent.change(screen.getByLabelText('策略组名称'), { target: { value: 'AUTO-UPDATED' } })
     fireEvent.click(screen.getByRole('button', { name: '源码编辑' }))
     await waitFor(() => expect(apiMock.renderSubscriptionSource).toHaveBeenCalledTimes(2))
@@ -180,6 +199,7 @@ describe('SubscriptionConfigPage', () => {
   test('adds, edits, and removes policy groups with stable IDs', async () => {
     render(<SubscriptionConfigPage locale="zh-CN" role="ADMIN" fail={vi.fn()} />)
     await screen.findByRole('heading', { name: '订阅配置' })
+    fireEvent.click(screen.getByRole('button', { name: /^策略组 / }))
     fireEvent.click(screen.getByRole('button', { name: '新增策略组' }))
     const input = screen.getByDisplayValue('New Group')
     fireEvent.change(input, { target: { value: 'Streaming' } })
@@ -195,6 +215,7 @@ describe('SubscriptionConfigPage', () => {
     expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull()
     expect(screen.queryByRole('button', { name: '新增规则' })).toBeNull()
     expect(screen.queryByDisplayValue('NetDock Subscription')).toBeNull()
+    fireEvent.click(await screen.findByRole('button', { name: /^策略组 / }))
     expect((screen.getByLabelText('策略组名称') as HTMLInputElement).disabled).toBe(true)
     expect(screen.queryByRole('button', { name: '源码编辑' })).toBeNull()
   })

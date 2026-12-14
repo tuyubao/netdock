@@ -613,7 +613,8 @@ func (a *App) composeStep(ctx context.Context) error {
 		Operations: operatorActions, System: systemStatus,
 		Admins: admins, Sessions: a.sessions, Limiter: auth.NewLoginLimiter(auth.DefaultLoginLimit, auth.DefaultLoginWindow),
 		Readiness: gate, AgentRuntime: a.agentRuntimeReadiness(), ControlMode: a.controlMode,
-		Audits: audits, Logger: a.logger,
+		ManagementNodeID: a.cfg.ManagementNodeID,
+		Audits:           audits, Logger: a.logger,
 	})
 	if err != nil {
 		return err
@@ -1234,18 +1235,36 @@ func (a *App) collectAgentSignals(ctx context.Context) {
 				Fingerprint: "agent:" + node.ID + ":heartbeat", Kind: "AGENT",
 				Severity: monitoring.SeverityWarning, Title: "Agent certificate is revoked",
 				NodeID: node.ID, ResourceType: "node", ResourceID: node.ID,
-				Details: map[string]any{"agent_status": node.AgentStatus},
+				Details: map[string]any{"node_name": node.Name, "agent_status": node.AgentStatus},
 			})
 		case node.AgentStatus != "ONLINE" || stale:
 			signals = append(signals, monitoring.Signal{
 				Fingerprint: "agent:" + node.ID + ":heartbeat", Kind: "AGENT",
 				Severity: monitoring.SeverityCritical, Title: "Agent heartbeat is stale or offline",
 				NodeID: node.ID, ResourceType: "node", ResourceID: node.ID,
-				Details: map[string]any{"agent_status": node.AgentStatus, "stale": stale},
+				Details: map[string]any{"node_name": node.Name, "agent_status": node.AgentStatus, "stale": stale},
 			})
 		}
 		if err := a.monitor.Reconcile(ctx, "AGENT", node.ID, signals); err != nil {
 			a.logger.Warn("agent monitor reconcile failed", slog.String("node_id", node.ID))
 		}
+		if a.trafficDB == nil {
+			continue
+		}
+		_, recent, err := a.trafficDB.GapCounts(ctx, node.ID, time.Now().Add(-24*time.Hour).UnixMilli())
+		if err != nil {
+			a.logger.Warn("traffic gap query failed", slog.String("node_id", node.ID))
+			continue
+		}
+		var gaps []monitoring.Signal
+		if recent > 0 {
+			gaps = append(gaps, monitoring.Signal{Fingerprint: "agent-traffic:" + node.ID, Kind: "TRAFFIC_GAP", Severity: monitoring.SeverityWarning,
+				Title: "Traffic records incomplete in the last 24 hours", NodeID: node.ID, ResourceType: "node", ResourceID: node.ID,
+				Details: map[string]any{"recent_gaps": recent, "node_name": node.Name}})
+		}
+		if err := a.monitor.Reconcile(ctx, "TRAFFIC_GAP", node.ID, gaps); err != nil {
+			a.logger.Warn("traffic monitor reconcile failed", slog.String("node_id", node.ID))
+		}
+
 	}
 }

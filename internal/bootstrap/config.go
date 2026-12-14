@@ -41,6 +41,7 @@ const (
 // Config is the immutable process configuration. Construct it only via
 // LoadConfig or LoadConfigFrom; both validate and normalize before returning.
 type Config struct {
+	ManagementNodeID string
 	// DataDir is the explicit absolute directory holding NetDock state.
 	DataDir string
 	// SessionSecret protects administrator sessions; at least 32 bytes.
@@ -86,6 +87,7 @@ func (c Config) DBPath() string { return filepath.Join(c.DataDir, "netdock.db") 
 
 // configFile is the on-disk representation of Config.
 type configFile struct {
+	ManagementNodeID string `json:"management_node_id"`
 	DataDir          string `json:"data_dir"`
 	SessionSecret    string `json:"session_secret"`
 	XrayAPIEndpoint  string `json:"xray_api_endpoint"`
@@ -125,6 +127,7 @@ func LoadConfigFrom(path string) (Config, error) {
 	}
 	cfg := Config{
 		DataDir:          cf.DataDir,
+		ManagementNodeID: strings.TrimSpace(cf.ManagementNodeID),
 		SessionSecret:    cf.SessionSecret,
 		HTTPListen:       cf.HTTPListen,
 		XrayBinaryPath:   cf.XrayBinaryPath,

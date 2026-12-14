@@ -53,3 +53,26 @@ func TestOverviewReturnsGlobalNodeAndUserSummaries(t *testing.T) {
 		t.Fatalf("users=%+v", result.Users)
 	}
 }
+
+func TestOverviewDisabledInboundStillCountsForUser(t *testing.T) {
+	e := newAPIEnv(t)
+	login := e.login(t)
+	if _, err := e.db.Exec("UPDATE inbounds SET enabled=0"); err != nil {
+		t.Fatal(err)
+	}
+	response := e.do(t, http.MethodGet, "/api/v2/overview?since_ms=0&until_ms=60000", nil, login.cookie, "")
+	var result struct {
+		Summary struct {
+			Inbounds int `json:"inbounds"`
+		} `json:"summary"`
+		Users []struct {
+			NodeCount int `json:"node_count"`
+		} `json:"users"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Summary.Inbounds != 0 || len(result.Users) != 1 || result.Users[0].NodeCount != 1 {
+		t.Fatalf("unexpected disabled inbound counts: %+v", result)
+	}
+}

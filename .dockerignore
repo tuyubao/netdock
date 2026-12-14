@@ -10,3 +10,10 @@ web/node_modules
 coverage
 data
 tmp
+.env
+.env.*
+web/*.tsbuildinfo
+web/vite.config.js
+web/vite.config.d.ts
+*.key
+*.pem

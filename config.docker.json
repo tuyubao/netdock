@@ -5,6 +5,7 @@
   "keys_dir": "/var/lib/netdock/keys",
   "tls_dir": "/var/lib/netdock/tls",
   "public_base_url": "https://localhost",
+  "management_node_id": "",
   "mode": "control",
   "agent_listen": "0.0.0.0:9443",
   "agent_tls_cert_file": "/var/lib/netdock/control-tls/server.crt",

@@ -125,6 +125,15 @@ func TestSampleFailureRecordsAGapWithoutTouchingTheLedger(t *testing.T) {
 	if err := db.QueryRow(`SELECT reason FROM traffic_gaps ORDER BY created_at_ms DESC LIMIT 1`).Scan(&gapReason); err != nil {
 		t.Fatalf("read gap: %v", err)
 	}
+	for _, tc := range []struct {
+		since int64
+		want  int
+	}{{0, 1}, {1 << 62, 0}} {
+		open, recent, err := collector.repo.GapCounts(context.Background(), "node-1", tc.since)
+		if err != nil || open != 1 || recent != tc.want {
+			t.Fatalf("gap counts=%d,%d err=%v want 1,%d", open, recent, err, tc.want)
+		}
+	}
 	if gapReason != "API_UNAVAILABLE" {
 		t.Fatalf("gap reason = %s, want API_UNAVAILABLE", gapReason)
 	}

@@ -24,3 +24,10 @@ proto-check:
 	tools/scripts/generate.sh
 
 check: fmt test vet verify
+
+# Keep compilers and test workers from competing for RAM on small hosts.
+.PHONY: check-console-lowmem
+check-console-lowmem:
+	GOMEMLIMIT=192MiB GOMAXPROCS=2 $(GO) test -p 1 ./internal/control ./internal/api
+	cd web && npm test -- --pool=forks --poolOptions.forks.singleFork=true --testTimeout=20000
+	cd web && npm run build

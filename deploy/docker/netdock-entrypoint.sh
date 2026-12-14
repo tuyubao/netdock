@@ -43,7 +43,13 @@ esac
 
 agent_cert="$control_tls_dir/server.crt"
 agent_key="$control_tls_dir/server.key"
-if [ ! -f "$agent_cert" ] || [ ! -f "$agent_key" ]; then
+if [ "${NETDOCK_PUBLIC_TLS:-}" = 1 ]; then
+    agent_dns=$(printf '%s' "$public_base_url" | sed -E 's#^https://##;s#/$##' | tr '[:upper:]' '[:lower:]')
+    agent_cert="/leaf/$agent_dns.crt"
+    agent_key="/leaf/$agent_dns.key"
+    echo "Waiting for HTTPS certificate for $agent_dns"
+    until [ -s "$agent_cert" ] && [ -s "$agent_key" ]; do sleep 2; done
+elif [ ! -f "$agent_cert" ] || [ ! -f "$agent_key" ]; then
     openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 \
         -subj "/CN=$agent_dns" \
         -addext "subjectAltName=DNS:$agent_dns,DNS:localhost,IP:127.0.0.1" \
@@ -61,6 +67,8 @@ jq \
 
 chmod 0600 "$config_file" "$secret_file" "$keys_dir/master.1.key" "$agent_cert" "$agent_key" 2>/dev/null || true
 chown -R netdock:netdock "$data_dir"
-rm -f /tmp/netdock-nginx.pid
-gosu netdock nginx -c /etc/netdock/nginx.conf
+if [ "${NETDOCK_PUBLIC_TLS:-}" != 1 ]; then
+    rm -f /tmp/netdock-nginx.pid
+    gosu netdock nginx -c /etc/netdock/nginx.conf
+fi
 exec gosu netdock "$@"

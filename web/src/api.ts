@@ -27,7 +27,9 @@ function loadCSRF(): string {
 
 let csrf = loadCSRF()
 let unauthorizedHandler: (() => void) | null = null
-const readCache = new Map<string, Promise<unknown>>()
+const maxReadEntries = 32
+const readTTL = 30_000
+const readCache = new Map<string, { pending: Promise<unknown>; expires: number }>()
 
 export function invalidateReadCache(prefix?: string) {
   if (!prefix) {
@@ -48,68 +50,98 @@ export class APIError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message) }
 }
 
-async function requestNetwork<T>(path: string, init: RequestInit = {}): Promise<T> {
+// Include body reads in the deadline. A timed-out write is never auto-retried.
+async function exchange<T>(path: string, init: RequestInit, decode: (response: Response) => Promise<T>): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase()
+  const read = ['GET', 'HEAD', 'OPTIONS'].includes(method)
   const headers = new Headers(init.headers)
   if (init.body) headers.set('Content-Type', 'application/json')
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+  if (!read) {
     if (csrf) headers.set('X-CSRF-Token', csrf)
     headers.set('Idempotency-Key', crypto.randomUUID())
   }
-  const response = await fetch(path, { ...init, headers, credentials: 'include' })
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
-    if (response.status === 401) {
-      clearCSRF()
-      invalidateReadCache()
-      unauthorizedHandler?.()
+  const controller = new AbortController()
+  const cancel = () => controller.abort()
+  if (init.signal?.aborted) cancel()
+  init.signal?.addEventListener('abort', cancel, { once: true })
+  const timer = setTimeout(cancel, read ? 12000 : 45000)
+  try {
+    const response = await fetch(path, { ...init, headers, credentials: 'include', signal: controller.signal })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
+      const passwordMismatch = path === '/api/v1/portal/change-password' && payload.error?.code === 'INVALID_CREDENTIALS'
+      if (response.status === 401 && !passwordMismatch) {
+        clearCSRF()
+        invalidateReadCache()
+        unauthorizedHandler?.()
+      }
+      throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
     }
-    throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
+    return await decode(response)
+  } catch (error) {
+    if (!controller.signal.aborted || init.signal?.aborted) throw error
+    if (!read) invalidateReadCache()
+    throw new APIError(408, read ? 'READ_TIMEOUT' : 'WRITE_TIMEOUT', 'Request timed out')
+  } finally {
+    clearTimeout(timer)
+    init.signal?.removeEventListener('abort', cancel)
   }
-  if (response.status === 204) return undefined as T
-  return response.json() as Promise<T>
+}
+
+function requestNetwork<T>(path: string, init: RequestInit): Promise<T> {
+  return exchange<T>(path, init, async response => response.status === 204 ? undefined : response.json())
 }
 
 function cacheableRead(path: string, init: RequestInit): boolean {
   const method = (init.method ?? 'GET').toUpperCase()
-  return method === 'GET' && (/^\/api\/v2\/nodes\/[^/]+\/(?:inbounds|users)$/.test(path) || path === '/api/v2/users' || path === '/api/v1/policies' || path.startsWith('/api/v1/traffic/series?') || path.startsWith('/api/v1/traffic/ranking?'))
+  return method === 'GET' && (path.startsWith('/api/v2/overview?') ||
+    ['/api/v1/subscription-config', '/api/v1/announcements', '/api/v1/client-downloads'].includes(path) || /^\/api\/v2\/nodes\/[^/]+\/(?:inbounds|users)$/.test(path) || path === '/api/v2/users' || path === '/api/v1/policies' || path.startsWith('/api/v1/traffic/series?') || path.startsWith('/api/v1/traffic/ranking?'))
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (cacheableRead(path, init)) {
-    const cached = readCache.get(path) as Promise<T> | undefined
-    if (cached) return cached
+    const now = Date.now()
+    for (const [key, entry] of readCache) {
+      if (entry.expires <= now) readCache.delete(key)
+    }
+    const cached = readCache.get(path)
+    if (cached) return cached.pending as Promise<T>
     const pending = requestNetwork<T>(path, init).catch((error) => {
-      if (readCache.get(path) === pending) readCache.delete(path)
+      if (readCache.get(path)?.pending === pending) readCache.delete(path)
       throw error
     })
-    readCache.set(path, pending)
+    if (readCache.size >= maxReadEntries) {
+      const oldest = readCache.keys().next()
+      if (!oldest.done) readCache.delete(oldest.value)
+    }
+    if (init.signal) {
+      // A later visit must not reuse a cancelled chart or overview request.
+      const evict = () => {
+        if (readCache.get(path)?.pending === pending) readCache.delete(path)
+      }
+      const release = () => init.signal?.removeEventListener('abort', evict)
+      init.signal.addEventListener('abort', evict, { once: true })
+      pending.then(release, release)
+    }
+    readCache.set(path, { pending, expires: now + (path.startsWith('/api/v2/overview?') ? 10000 : readTTL) })
     return pending
   }
   const result = await requestNetwork<T>(path, init)
-  if ((init.method ?? 'GET').toUpperCase() !== 'GET') invalidateReadCache()
+  if ((init.method ?? 'GET').toUpperCase() !== 'GET' &&
+      path !== '/api/v1/portal/subscriptions/current' && !path.startsWith('/api/v1/subscription-config/')) invalidateReadCache()
   return result
 }
 
-async function requestText(path: string, init: RequestInit = {}): Promise<SubscriptionPreview> {
-  const method = (init.method ?? 'GET').toUpperCase()
-  const headers = new Headers(init.headers)
-  if (init.body) headers.set('Content-Type', 'application/json')
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    if (csrf) headers.set('X-CSRF-Token', csrf)
-    headers.set('Idempotency-Key', crypto.randomUUID())
-  }
-  const response = await fetch(path, { ...init, headers, credentials: 'include' })
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
-    if (response.status === 401) { clearCSRF(); invalidateReadCache(); unauthorizedHandler?.() }
-    throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
-  }
-  return { contentType: response.headers.get('Content-Type') ?? '', warnings: Number(response.headers.get('X-NetDock-Warnings') ?? 0), text: await response.text() }
+function requestText(path: string, init: RequestInit = {}): Promise<SubscriptionPreview> {
+  return exchange(path, init, async response => ({
+    contentType: response.headers.get('Content-Type') ?? '',
+    warnings: Number(response.headers.get('X-NetDock-Warnings') ?? 0),
+    text: await response.text(),
+  }))
 }
 
 export const api = {
-	overview: (since: number, until: number) => request<Overview>(`/api/v2/overview?since_ms=${since}&until_ms=${until}`),
+	overview: (since: number, until: number, signal?: AbortSignal) => request<Overview>(`/api/v2/overview?since_ms=${since}&until_ms=${until}`, { signal }),
   async login(username: string, password: string) {
     const result = await request<{ admin: Admin; csrf_token: string }>('/api/v1/auth/login', {
       method: 'POST', body: JSON.stringify({ username, password }),
@@ -133,6 +165,7 @@ export const api = {
   updateAnnouncement: (id:string,value:unknown) => request<void>(`/api/v1/announcements/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify(value)}),
   deleteAnnouncement: (id:string) => request<void>(`/api/v1/announcements/${encodeURIComponent(id)}`,{method:'DELETE'}),
   clientDownloads: () => request<{clients:ClientDownload[]}>('/api/v1/client-downloads'),
+  saveGuide: (id:string,guide:string,enabled:boolean)=>request<void>(`/api/v1/client-downloads/${encodeURIComponent(id)}/guide`,{method:"PUT",body:JSON.stringify({guide,enabled})}),
   createClientDownload: (value:unknown) => request('/api/v1/client-downloads',{method:'POST',body:JSON.stringify(value)}),
   updateClientDownload: (id:string,value:unknown) => request<void>(`/api/v1/client-downloads/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify(value)}),
   deleteClientDownload: (id:string) => request<void>(`/api/v1/client-downloads/${encodeURIComponent(id)}`,{method:'DELETE'}),
@@ -140,12 +173,12 @@ export const api = {
   createInbound: (node: string, value: unknown) => request<InboundApplyResult>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds`, { method: 'POST', body: JSON.stringify(value) }),
   updateInbound: (node: string, id: string, value: unknown) => request<InboundApplyResult>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteInbound: (node: string, id: string, revision: number) => request<InboundApplyResult>(`/api/v2/nodes/${encodeURIComponent(node)}/inbounds/${encodeURIComponent(id)}?expected_revision=${revision}`, { method: 'DELETE' }),
-  effectiveConfig: (node: string) => request<EffectiveConfig>(`/api/v2/nodes/${encodeURIComponent(node)}/config/effective`),
+  effectiveConfig: (node: string, signal?: AbortSignal) => request<EffectiveConfig>(`/api/v2/nodes/${encodeURIComponent(node)}/config/effective`, { signal }),
   applyEffectiveConfig: (node: string, editable: unknown, desired: string, applied: string) => request<ConfigApplyOperation>(`/api/v2/nodes/${encodeURIComponent(node)}/config/apply`, { method: 'POST', body: JSON.stringify({ editable, expected_desired_sha256: desired, expected_applied_sha256: applied }) }),
   configApply: (node: string, operation: string) => request<ConfigApplyOperation>(`/api/v2/nodes/${encodeURIComponent(node)}/config/applies/${encodeURIComponent(operation)}`),
   status: () => request<SystemStatus>('/api/v1/system/status'),
   nodes: () => request<{ nodes: Node[] }>('/api/v1/nodes'),
-  controlNodes: () => request<{ control_mode: boolean; nodes: Node[] }>('/api/v2/nodes'),
+  controlNodes: () => request<{ control_mode: boolean; management_node_id?: string; nodes: Node[] }>('/api/v2/nodes'),
   createControlNode: (name: string, advertisedHost: string) => request<Node>('/api/v2/nodes', { method: 'POST', body: JSON.stringify({ name, advertised_host: advertisedHost }) }),
   updateControlNode: (id: string, value: unknown) => request<Node>(`/api/v2/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteControlNode: (id: string) => request<void>(`/api/v2/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -166,7 +199,10 @@ export const api = {
   updateNode: (id: string, advertisedHost: string) => request<Node>(`/api/v1/nodes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ advertised_host: advertisedHost }) }),
   subscriptions: (userID: string) => request<{ subscriptions: SubscriptionToken[] }>(`/api/v1/subscriptions?user_id=${encodeURIComponent(userID)}`),
   subscriptionURL: (id: string) => request<{url:string;url_complete:boolean}>(`/api/v1/subscriptions/${encodeURIComponent(id)}/url`),
-  subscriptionConfig: () => request<SubscriptionConfig>('/api/v1/subscription-config'),
+  subscriptionConfig: (refresh = false) => {
+    if (refresh) invalidateReadCache('/api/v1/subscription-config')
+    return request<SubscriptionConfig>('/api/v1/subscription-config')
+  },
   updateSubscriptionConfig: (value: unknown) => request<SubscriptionConfig>('/api/v1/subscription-config', { method: 'PUT', body: JSON.stringify(value) }),
   validateSubscriptionConfig: (value: unknown) => request<{ valid:boolean;errors:SubscriptionFieldError[];config:SubscriptionConfig }>('/api/v1/subscription-config/validate', { method: 'POST', body: JSON.stringify(value) }),
   previewSubscriptionConfig: (value: unknown, format: 'clash'|'surge'|'v2ray'|'links'|'singbox'|'netdock') => requestText(`/api/v1/subscription-config/preview?format=${format}`, { method: 'POST', body: JSON.stringify(value) }),
@@ -175,10 +211,11 @@ export const api = {
   policies: (userID = '') => request<{ policies: PolicyStatus[] }>(`/api/v1/policies${userID ? `?user_id=${encodeURIComponent(userID)}` : ''}`),
   policyActions: (userID: string) => request<{ actions: PolicyAction[] }>(`/api/v1/policies/${encodeURIComponent(userID)}/actions?limit=50`),
   updatePolicy: (userID: string, value: unknown) => request<PolicyStatus>(`/api/v1/users/${encodeURIComponent(userID)}/policy`, { method: 'PATCH', body: JSON.stringify(value) }),
-  monitorEvents: (params: { state?: string; severity?: string; kind?: string; node?: string; limit?: number } = {}) => {
+  monitorEvents: (params: { offset?: number; state?: string; severity?: string; kind?: string; node?: string; limit?: number } = {}) => {
     const query = new URLSearchParams({ limit: String(params.limit ?? 100) })
     if (params.state) query.set('state', params.state)
     if (params.severity) query.set('severity', params.severity)
+    if (params.offset) query.set('offset', String(params.offset))
     if (params.kind) query.set('kind', params.kind)
     if (params.node) query.set('node_id', params.node)
     return request<{ events: MonitorEvent[]; total: number }>(`/api/v1/monitor/events?${query.toString()}`)
@@ -195,13 +232,7 @@ export const api = {
   rotateSubscription: (id: string) => request<CreatedSubscription>(`/api/v1/subscriptions/${encodeURIComponent(id)}/rotate`, { method: 'POST' }),
   revokeSubscription: (id: string) => request<void>(`/api/v1/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   async previewSubscription(id: string, format: string): Promise<SubscriptionPreview> {
-    const response = await fetch(`/api/v1/subscriptions/${encodeURIComponent(id)}/preview?format=${encodeURIComponent(format)}`, { credentials: 'include' })
-    if (!response.ok) {
-      const payload = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } }
-      if (response.status === 401) { clearCSRF(); invalidateReadCache(); unauthorizedHandler?.() }
-      throw new APIError(response.status, payload.error?.code ?? 'REQUEST_FAILED', payload.error?.message ?? `HTTP ${response.status}`)
-    }
-    return { contentType: response.headers.get('Content-Type') ?? '', warnings: Number(response.headers.get('X-NetDock-Warnings') ?? 0), text: await response.text() }
+    return requestText(`/api/v1/subscriptions/${encodeURIComponent(id)}/preview?format=${encodeURIComponent(format)}`)
   },
   workers: () => request<{ workers: Worker[] }>('/api/v1/workers'),
   restart: (nodeID: string) => request('/api/v1/runtime/restart', { method: 'POST', body: JSON.stringify({ node_id: nodeID }) }),
@@ -209,8 +240,12 @@ export const api = {
   draft: (node: string) => request<Draft>(`/api/v1/config/draft?node_id=${encodeURIComponent(node)}`),
   saveDraft: (nodeID: string, content: unknown) => request<{ node_id: string; content_sha256: string; updated_at_ms: number }>('/api/v1/config/draft', { method: 'PUT', body: JSON.stringify({ node_id: nodeID, content }) }),
   validateDraft: (nodeID: string) => request<{ valid: boolean; semantic_valid: boolean; pinned_checked: boolean; errors: string[]; validator: string; binary_sha256?: string; content_sha256: string }>('/api/v1/config/validate', { method: 'POST', body: JSON.stringify({ node_id: nodeID }) }),
-  audits: (params: { limit?: number; action?: string; outcome?: string } = {}) => {
+  audits: (params: { offset?:number; since?:number; actor?:string; resource?:string; limit?: number; action?: string; outcome?: string } = {}) => {
     const query = new URLSearchParams({ limit: String(params.limit ?? 100) })
+    if (params.offset) query.set('offset', String(params.offset))
+    if (params.since) query.set('since_ms', String(params.since))
+    if (params.actor) query.set('actor_id', params.actor)
+    if (params.resource) query.set('resource_id', params.resource)
     if (params.action) query.set('action', params.action)
     if (params.outcome) query.set('outcome', params.outcome)
     return request<{ logs: AuditEntry[]; total: number; limit: number; offset: number }>(`/api/v1/audit-logs?${query.toString()}`)
@@ -227,7 +262,7 @@ export const api = {
   deployments: (node: string) => request<{ deployments: Deployment[] }>(`/api/v1/deployments?node_id=${encodeURIComponent(node)}`),
   deploy: (nodeID: string, expectedActiveHash: string) => request<Deployment>('/api/v1/config/deploy', { method: 'POST', body: JSON.stringify({ node_id: nodeID, expected_active_hash: expectedActiveHash }) }),
   rollback: (nodeID: string, revisionID: string, expectedActiveHash: string) => request<Deployment>('/api/v1/config/rollback', { method: 'POST', body: JSON.stringify({ node_id: nodeID, revision_id: revisionID, expected_active_hash: expectedActiveHash }) }),
-  trafficSeries: (node: string, since: number, until: number, bucketMs = 3600000) => request<TrafficReport>(`/api/v1/traffic/series?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&bucket_ms=${bucketMs}`),
+  trafficSeries: (node: string, since: number, until: number, bucketMs = 3600000, signal?: AbortSignal) => request<TrafficReport>(`/api/v1/traffic/series?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&bucket_ms=${bucketMs}`, { signal }),
   trafficRanking: (node: string, since: number, until: number) => request<TrafficReport>(`/api/v1/traffic/ranking?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&limit=50`),
   trafficExportURL: (node: string, since: number, until: number) => `/api/v1/traffic/export.csv?node_id=${encodeURIComponent(node)}&since_ms=${since}&until_ms=${until}&limit=100`,
   admins: () => request<{ admins: ManagedAdmin[] }>('/api/v1/admins'),

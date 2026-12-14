@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -65,15 +66,35 @@ func NewAgentServer(cfg AgentServerConfig) (*AgentServer, error) {
 	return &AgentServer{
 		cfg: cfg,
 		tlsConfig: &tls.Config{
-			Certificates: []tls.Certificate{certificate},
-			MinVersion:   tls.VersionTLS13,
-			ClientAuth:   tls.VerifyClientCertIfGiven,
-			ClientCAs:    caPool,
+			Certificates:   []tls.Certificate{certificate},
+			GetCertificate: rotatingCertificate(cfg.CertFile, cfg.KeyFile, certificate),
+			MinVersion:     tls.VersionTLS13,
+			ClientAuth:     tls.VerifyClientCertIfGiven,
+			ClientCAs:      caPool,
 		},
 		enrollLimit: newEnrollmentLimiter(10, time.Minute),
 		logger:      logger,
 		now:         now,
 	}, nil
+}
+
+// Keep the last working pair while the deployment replaces the leaf files.
+func rotatingCertificate(certFile, keyFile string, initial tls.Certificate) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	var mu sync.Mutex
+	current := &initial
+	var previous os.FileInfo
+	return func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		info, err := os.Stat(certFile)
+		if err == nil && (previous == nil || !os.SameFile(info, previous) || info.ModTime() != previous.ModTime()) {
+			if next, err := tls.LoadX509KeyPair(certFile, keyFile); err == nil {
+				current = &next
+				previous = info
+			}
+		}
+		return current, nil
+	}
 }
 
 // TLSConfig returns a copy of the listener configuration.

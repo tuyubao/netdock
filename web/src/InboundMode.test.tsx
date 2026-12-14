@@ -24,14 +24,24 @@ const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = n
 describe('inbound multi-node view', () => {
   afterEach(() => { cleanup(); vi.clearAllMocks() })
 
-  test('reconciles a create form selection when its node is removed', async () => {
+  test('does not silently publish the listen port', async () => {
+    render(<InboundForm locale="zh-CN" nodes={[{...node1,advertised_host:'example.org'}]} value={null} close={vi.fn()} saved={vi.fn()} fail={vi.fn()}/>)
+    expect(screen.getByText(/订阅会跳过/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button',{name:'使用监听端口'}))
+    expect(screen.getByText('example.org:443')).toBeTruthy()
+  })
+
+  test('requires explicit reselection when the chosen node disappears', async () => {
     const props = { locale: 'zh-CN' as const, value: null, close: vi.fn(), saved: vi.fn(), fail: vi.fn() }
     const { rerender } = render(<InboundForm {...props} nodes={[node1, node2]} />)
-    expect((screen.getByRole('combobox', { name: '节点' }) as HTMLSelectElement).value).toBe('node-1')
+    const select = screen.getByRole('combobox', { name: '节点' }) as HTMLSelectElement
+    expect(select.value).toBe('')
+    fireEvent.change(select, { target: { value: 'node-1' } })
     rerender(<InboundForm {...props} nodes={[node2]} />)
-    expect((screen.getByRole('combobox', { name: '节点' }) as HTMLSelectElement).value).toBe('node-2')
-    fireEvent.change(screen.getByLabelText('Tag'), { target: { value: 'new' } })
-    fireEvent.change(screen.getByLabelText('Server name (SNI)'), { target: { value: 'proxy.example.com' } })
+    expect(select.value).toBe('')
+    fireEvent.change(select, { target: { value: 'node-2' } })
+    fireEvent.change(screen.getByLabelText(/Tag/), { target: { value: 'new' } })
+    fireEvent.change(screen.getByLabelText(/SNI/), { target: { value: 'proxy.example.com' } })
     fireEvent.change(screen.getByLabelText('证书引用（tls_dir 内文件名）'), { target: { value: 'cert.pem' } })
     fireEvent.change(screen.getByLabelText('私钥引用（tls_dir 内文件名）'), { target: { value: 'key.pem' } })
     fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))

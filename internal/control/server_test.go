@@ -231,3 +231,26 @@ func poolFromFile(t *testing.T, path string) *x509.CertPool {
 	}
 	return pool
 }
+
+func TestRotatingCertificateKeepsValidPairDuringRenewal(t *testing.T) {
+	cert, key, _ := writeTestServerCertificate(t, t.TempDir())
+	nextCert, nextKey, _ := writeTestServerCertificate(t, t.TempDir())
+	first, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := rotatingCertificate(cert, key, first)
+	old, _ := load(nil)
+	if err := os.Rename(nextCert, cert); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := load(nil); got != old {
+		t.Fatal("accepted mismatched pair")
+	}
+	if err := os.Rename(nextKey, key); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := load(nil); got == old {
+		t.Fatal("new certificate not loaded")
+	}
+}
